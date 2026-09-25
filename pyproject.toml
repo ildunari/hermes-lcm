@@ -20,3 +20,12 @@ ignore = [
     # follow executable statements.
     "E402",
 ]
+
+# Minimal metadata-only project table. Stock Hermes' package manager treats a plugin
+# pyproject as a uv workspace member and needs [project].version; without it `uv lock`
+# fails and Hermes disables the plugin. No build-system, no dependencies.
+[project]
+name = "hermes-lcm"
+version = "0.19.0"
+requires-python = ">=3.11"
+dependencies = []
