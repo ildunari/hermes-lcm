@@ -142,6 +142,9 @@ from .store import MessageStore
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
+# Hermes display_kind for rows LCM synthesizes (summaries, preserved objective).
+LCM_GENERATED_DISPLAY_KIND = "hidden"
+
 logger = logging.getLogger(__name__)
 
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
@@ -6214,7 +6217,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                result.append({"role": summary_role, "content": combined})
+                # display_kind marks this LCM-generated row as model-only
+                # scaffolding. Hermes persists it (messages.display_kind) and
+                # strips it from provider payloads (PERSISTENCE_ONLY_MESSAGE_FIELDS),
+                # so clients (Desktop, WebUI, Agent Guild, Hermex) hide it
+                # instead of rendering the summary as a chat bubble.
+                result.append({
+                    "role": summary_role,
+                    "content": combined,
+                    "display_kind": LCM_GENERATED_DISPLAY_KIND,
+                })
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the

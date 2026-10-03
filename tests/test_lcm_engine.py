@@ -10695,7 +10695,12 @@ class TestEngineCompress:
         finally:
             instance.shutdown()
 
-        assert result == messages
+        # The reassembled summary row is LCM-generated, so it carries the
+        # hidden display_kind; the fresh tail is copied through untouched.
+        assert result == [
+            {**messages[0], "display_kind": "hidden"},
+            *messages[1:],
+        ]
         assert len(nodes) == 1
         assert nodes[0].node_id == node_id
         assert instance._ingest_cursor == len(result)
