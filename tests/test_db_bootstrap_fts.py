@@ -232,10 +232,10 @@ def test_trigger_disappearing_on_fast_path_reenters_repair_ownership(
         original_deep_check = db_bootstrap._fts_needs_rebuild
         trigger_dropped = False
 
-        def deep_check_then_drop_trigger(conn_arg, spec_arg, *, now=None, throttle=False):
+        def deep_check_then_drop_trigger(conn_arg, spec_arg, *, now=None, throttle=False, **kwargs):
             nonlocal trigger_dropped
             result = original_deep_check(
-                conn_arg, spec_arg, now=now, throttle=throttle
+                conn_arg, spec_arg, now=now, throttle=throttle, **kwargs
             )
             if not trigger_dropped:
                 trigger_dropped = True

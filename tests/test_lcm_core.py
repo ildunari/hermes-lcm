@@ -40,6 +40,21 @@ from hermes_lcm.message_patterns import (
 )
 
 
+
+def _prompt_text(prompt):
+    """Flatten a role-separated summary prompt into one searchable string."""
+    if isinstance(prompt, str):
+        return prompt
+    return "\n".join(str(message.get("content") or "") for message in prompt)
+
+
+def _prompt_source_content(prompt):
+    """Return the untrusted source content carried in a summary prompt envelope."""
+    if isinstance(prompt, str):
+        return prompt.split("\nCONTENT:\n", 1)[1]
+    envelope = json.loads(prompt[-1]["content"])
+    return "\n\n".join(str(source.get("content") or "") for source in envelope["sources"])
+
 class TestModelRouting:
     def _install_fake_provider_modules(self, monkeypatch, *, named_custom=None, registry=None):
         hermes_cli = ModuleType("hermes_cli")
@@ -4713,7 +4728,7 @@ class TestEscalation:
     ):
         from hermes_lcm import escalation
 
-        prompt = getattr(escalation, builder)("test content", 500, **kwargs)
+        prompt = _prompt_text(getattr(escalation, builder)("test content", 500, **kwargs))
 
         headings = [
             "## User requests verbatim",
@@ -4734,7 +4749,7 @@ class TestEscalation:
 
         constraint = "Do not modify PLAN_STATE.md."
         source = f"## User requests verbatim\n- {constraint}\n\n## Work completed\nNone."
-        prompt = _build_l1_prompt(source, 500, depth=1)
+        prompt = _prompt_text(_build_l1_prompt(source, 500, depth=1))
 
         assert constraint in prompt
         assert "When condensing prior summaries" in prompt
@@ -4759,8 +4774,8 @@ class TestEscalation:
         ]
 
         def contract_stub(prompt, max_tokens, model="", timeout=None):
-            assert "## User requests verbatim" in prompt
-            content = prompt.split("\nCONTENT:\n", 1)[1]
+            assert "## User requests verbatim" in _prompt_text(prompt)
+            content = _prompt_source_content(prompt)
             carried = re.findall(
                 r"## User requests verbatim\n(.*?)(?=\n## |\Z)",
                 content,
