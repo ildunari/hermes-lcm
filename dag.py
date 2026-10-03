@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -28,6 +28,9 @@ from .db_bootstrap import (
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
+
+_DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
+_DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
 from .search_query import (
     AGE_DECAY_RATE,
     compute_search_candidate_cap,
@@ -43,6 +46,7 @@ from .search_query import (
     normalize_search_sort,
     requires_like_fallback,
     sanitize_fts5_query,
+    sanitize_like_query,
     should_apply_directness_rank_adjustment,
 )
 from .store import _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
@@ -155,6 +159,8 @@ class SummaryNode:
 class SummaryDAG:
     """SQLite-backed DAG of summary nodes."""
 
+    DELETE_SESSION_SCOPE_TABLE = _DELETE_SESSION_SCOPE_TABLE
+
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
@@ -194,6 +200,10 @@ class SummaryDAG:
             );
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth
                 ON summary_nodes(session_id, depth, created_at);
+            CREATE INDEX IF NOT EXISTS idx_nodes_session_node
+                ON summary_nodes(session_id, node_id);
+            CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
+                ON summary_nodes(session_id, depth, node_id);
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -222,6 +232,14 @@ class SummaryDAG:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_nodes_session_latest ON summary_nodes(session_id, latest_at, created_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_session_node "
+            "ON summary_nodes(session_id, node_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node "
+            "ON summary_nodes(session_id, depth, node_id)"
         )
 
     # -- Write --------------------------------------------------------------
@@ -252,32 +270,123 @@ class SummaryDAG:
             node.node_id = cur.lastrowid
             return node.node_id
 
-    def delete_below_depth(self, session_id: str, min_depth: int) -> int:
+    @staticmethod
+    def stage_delete_session_scope(
+        conn: sqlite3.Connection,
+        session_ids: Sequence[str],
+    ) -> int:
+        """Stage an arbitrarily large caller-owned session scope in TEMP SQL."""
+        normalized = tuple(sorted({str(value) for value in session_ids if value}))
+        conn.execute(
+            f"CREATE TEMP TABLE IF NOT EXISTS {_DELETE_SESSION_SCOPE_TABLE}("
+            "session_id TEXT PRIMARY KEY) WITHOUT ROWID"
+        )
+        conn.execute(f"DELETE FROM {_DELETE_SESSION_SCOPE_TABLE}")
+        for offset in range(0, len(normalized), _DELETE_SESSION_SCOPE_INSERT_CHUNK):
+            conn.executemany(
+                f"INSERT INTO {_DELETE_SESSION_SCOPE_TABLE}(session_id) VALUES(?)",
+                ((value,) for value in normalized[offset:offset + _DELETE_SESSION_SCOPE_INSERT_CHUNK]),
+            )
+        return len(normalized)
+
+    @staticmethod
+    def delete_node_batch(
+        conn: sqlite3.Connection,
+        session_ids: Sequence[str],
+        *,
+        min_depth: int | None = None,
+        batch_size: int = 256,
+        staged_scope: bool = False,
+    ) -> list[int]:
+        """Delete and return one deterministic, SQL-bounded node-id batch.
+
+        The caller owns transaction boundaries. Temporal invalidation remains
+        trigger-owned; the returned exact ids are for external consumers such
+        as the embedding purge and are never pre-enumerated corpus-wide.
+        """
+        limit = max(1, min(256, int(batch_size)))
+        if not staged_scope and not SummaryDAG.stage_delete_session_scope(conn, session_ids):
+            return []
+        where = "1 = 1"
+        args: list[object] = []
+        order = "n.session_id, n.node_id"
+        if min_depth is not None:
+            where += " AND n.depth < ?"
+            args.append(int(min_depth))
+            order = "n.session_id, n.depth, n.node_id"
+        rows = conn.execute(
+            f"SELECT n.node_id FROM summary_nodes AS n "
+            f"JOIN {_DELETE_SESSION_SCOPE_TABLE} AS scope "
+            f"ON scope.session_id = n.session_id WHERE {where} "
+            f"ORDER BY {order} LIMIT ?",
+            (*args, limit),
+        ).fetchall()
+        node_ids = [int(row[0]) for row in rows]
+        if node_ids:
+            id_placeholders = ",".join("?" for _ in node_ids)
+            conn.execute(
+                f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
+                node_ids,
+            )
+        return node_ids
+
+    def _delete_nodes_batched(
+        self,
+        session_id: str,
+        *,
+        min_depth: int | None,
+        on_deleted_batch: Callable[[list[int]], None] | None,
+    ) -> int:
+        deleted = 0
+        while True:
+            with self._db_lock:
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    node_ids = self.delete_node_batch(
+                        self._conn,
+                        (session_id,),
+                        min_depth=min_depth,
+                    )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+            if not node_ids:
+                return deleted
+            deleted += len(node_ids)
+            if on_deleted_batch is not None:
+                on_deleted_batch(node_ids)
+
+    def delete_below_depth(
+        self,
+        session_id: str,
+        min_depth: int,
+        *,
+        on_deleted_batch: Callable[[list[int]], None] | None = None,
+    ) -> int:
         """Delete all nodes for a session with depth < min_depth.
 
         Returns the number of deleted nodes. Used during session reset
         to retain only high-level summaries across sessions.
         """
-        with self._db_lock:
-            cur = self._conn.execute(
-                """DELETE FROM summary_nodes
-                   WHERE session_id = ? AND depth < ?""",
-                (session_id, min_depth),
-            )
-            deleted = cur.rowcount
-            self._conn.commit()
-        return deleted
+        return self._delete_nodes_batched(
+            session_id,
+            min_depth=min_depth,
+            on_deleted_batch=on_deleted_batch,
+        )
 
-    def delete_session_nodes(self, session_id: str) -> int:
+    def delete_session_nodes(
+        self,
+        session_id: str,
+        *,
+        on_deleted_batch: Callable[[list[int]], None] | None = None,
+    ) -> int:
         """Delete all nodes for a session. Returns count deleted."""
-        with self._db_lock:
-            cur = self._conn.execute(
-                "DELETE FROM summary_nodes WHERE session_id = ?",
-                (session_id,),
-            )
-            deleted = cur.rowcount
-            self._conn.commit()
-        return deleted
+        return self._delete_nodes_batched(
+            session_id,
+            min_depth=None,
+            on_deleted_batch=on_deleted_batch,
+        )
 
     def reassign_session_nodes(self, old_session_id: str, new_session_id: str) -> int:
         """Move all nodes from one session_id to another.
@@ -322,6 +431,30 @@ class SummaryDAG:
                     (session_id, limit),
                 ).fetchall()
         return [self._row_to_node(r) for r in rows]
+
+    def get_session_node_ids_below_depth(
+        self, session_id: str, min_depth: int | None
+    ) -> List[int]:
+        """All node ids for a session that a reset would delete, UNBOUNDED.
+
+        ``min_depth=None`` returns every node id (the retain=0 case); otherwise it
+        returns ids with ``depth < min_depth``. Unlike :meth:`get_session_nodes`
+        (which caps at ``limit=1000``), this returns the complete set so
+        deletion-driven rollup staleness covers every removed node, not just the
+        first 1000.
+        """
+        with self._db_lock:
+            if min_depth is None:
+                rows = self._conn.execute(
+                    "SELECT node_id FROM summary_nodes WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT node_id FROM summary_nodes WHERE session_id = ? AND depth < ?",
+                    (session_id, min_depth),
+                ).fetchall()
+        return [int(r[0]) for r in rows if r[0] is not None]
 
     def count_at_depth(self, session_id: str, depth: int) -> int:
         """Count nodes at a specific depth for a session."""
@@ -432,7 +565,11 @@ class SummaryDAG:
         safe_query = sanitize_fts5_query(query)
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
-        if requires_like_fallback(query):
+        # LIKE is the fallback for text sanitization LOSES (CJK/emoji) and for a
+        # query with no term left after it. A raw natural-language question is
+        # NOT one of those: it sanitizes to a term form the index answers, so it
+        # stays on the FTS path (F31 §3).
+        if requires_like_fallback(query, safe_query):
             return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
 
         order_by = _build_search_order_by(sort, "COALESCE(n.latest_at, n.created_at)")
@@ -506,7 +643,9 @@ class SummaryDAG:
     def _search_like(self, query: str, session_id: str | None = None,
                      limit: int = 20, sort: str | None = None,
                      source: str | None = None) -> List[SummaryNode]:
-        safe_query = sanitize_fts5_query(query)
+        # LIKE keeps every character the index cannot spell (emoji, punctuation)
+        # because substring matching is the only way to find those rows.
+        safe_query = sanitize_like_query(query)
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
         if not terms:
@@ -578,6 +717,49 @@ class SummaryDAG:
             node.source_ids,
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
+
+    def source_message_ids(self, node_id: int, *, limit: int) -> List[int]:
+        """Resolve a node to the store_ids of the messages underneath it.
+
+        Walks ``source_ids`` down through nested nodes to the ``messages`` leaves,
+        so a derived (depth > 0) node resolves to real rows rather than to the
+        child nodes it was built from. Ordered by store_id and bounded by
+        ``limit`` so a node summarizing a long session cannot flood a caller.
+
+        A node's own summary text is generated prose and is never a citation for
+        these rows; this is the lineage link, used to let the source MESSAGES be
+        retrieved and cited in their own right.
+        """
+        if limit <= 0:
+            return []
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                WITH RECURSIVE source_walk(source_type, source_id) AS (
+                    SELECT n.source_type, CAST(j.value AS INTEGER)
+                    FROM summary_nodes n, json_each(n.source_ids) j
+                    WHERE n.node_id = ?
+
+                    UNION
+
+                    SELECT child.source_type, CAST(j.value AS INTEGER)
+                    FROM summary_nodes child
+                    JOIN source_walk walk
+                      ON walk.source_type = 'nodes'
+                     AND child.node_id = walk.source_id
+                    JOIN json_each(child.source_ids) j
+                )
+                SELECT DISTINCT m.store_id
+                FROM source_walk walk
+                JOIN messages m
+                  ON walk.source_type = 'messages'
+                 AND m.store_id = walk.source_id
+                ORDER BY m.store_id
+                LIMIT ?
+                """,
+                (node_id, limit),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
 
     def _node_matches_source(
         self,

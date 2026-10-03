@@ -11,11 +11,15 @@ row identity (`store_id`) for DAG/source lookup.
 
 import json
 import logging
+import math
+import os
 import sqlite3
+import stat
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -42,10 +46,16 @@ from .search_query import (
     normalize_search_sort,
     requires_like_fallback,
     sanitize_fts5_query,
+    sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
 )
 from .message_content import normalize_content_value as _normalize_content_value
+from .sqlite_util import (
+    _prepare_private_sqlite_file,
+    _restrict_existing_sqlite_artifacts,
+    _temporary_sqlite_busy_timeout,
+)
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -54,9 +64,70 @@ logger = logging.getLogger(__name__)
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
-    "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id"
+    "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, "
+    "ingested_at, observed_at, observed_at_source"
 )
+_MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
+
+
+def _same_directory_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _restrict_created_sqlite_directory(path: Path) -> None:
+    """Restrict a newly created directory without following a replacement."""
+    if os.name != "posix":  # pragma: no cover - Windows compatibility fallback
+        path.chmod(0o700)
+        return
+
+    parent = path.parent
+    expected_parent = os.stat(parent, follow_symlinks=False)
+    if not stat.S_ISDIR(expected_parent.st_mode):
+        raise OSError(f"database directory parent is not a real directory: {parent}")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(parent, flags)
+    try:
+        opened_parent = os.fstat(parent_fd)
+        if (
+            not stat.S_ISDIR(opened_parent.st_mode)
+            or not _same_directory_identity(expected_parent, opened_parent)
+        ):
+            raise OSError(f"database directory parent changed during validation: {parent}")
+
+        expected = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(expected.st_mode):
+            raise OSError(f"database directory is not a real directory: {path}")
+        fd = os.open(path.name, flags, dir_fd=parent_fd)
+        try:
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISDIR(opened.st_mode)
+                or not _same_directory_identity(expected, opened)
+            ):
+                raise OSError(f"database directory changed during validation: {path}")
+            os.fchmod(fd, 0o700)
+            current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if not _same_directory_identity(opened, current):
+                raise OSError(f"database directory changed while restricting permissions: {path}")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _prepare_private_sqlite_storage(db_path: Path) -> None:
+    """Create or tighten one SQLite database path before SQLite opens it."""
+    try:
+        db_path.parent.mkdir(parents=True, mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        _restrict_created_sqlite_directory(db_path.parent)
+
+    _prepare_private_sqlite_file(db_path)
 
 
 def _legacy_blank_source_clause(column: str) -> str:
@@ -74,6 +145,43 @@ def _normalize_source_value(source: str | None) -> str:
 
 def _normalize_conversation_id_value(conversation_id: str | None) -> str:
     return (conversation_id or "").strip()
+
+
+def _normalize_observed_at(value: Any) -> float | None:
+    """Return a trustworthy host/source timestamp without inventing one.
+
+    Numeric Unix seconds and timezone-aware ISO-8601 strings are accepted.
+    Naive wall-clock strings, booleans, non-finite values, and non-positive
+    values are rejected so LCM write time is never silently relabelled as
+    source observation time.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        observed_at = float(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            observed_at = float(raw)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            observed_at = parsed.timestamp()
+    else:
+        return None
+    if not math.isfinite(observed_at) or observed_at <= 0:
+        return None
+    try:
+        datetime.fromtimestamp(observed_at, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return observed_at
 
 
 def _source_filter_clause(column: str, source: str | None) -> tuple[str | None, list[str]]:
@@ -221,7 +329,9 @@ class MessageStore:
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = ""):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._is_memory_database = str(self.db_path) == ":memory:"
+        if not self._is_memory_database:
+            _prepare_private_sqlite_storage(self.db_path)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._conn: Optional[sqlite3.Connection] = None
@@ -248,6 +358,8 @@ class MessageStore:
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
+        if not self._is_memory_database:
+            _restrict_existing_sqlite_artifacts(self.db_path)
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -261,7 +373,10 @@ class MessageStore:
                 tool_name TEXT,
                 timestamp REAL NOT NULL,
                 token_estimate INTEGER DEFAULT 0,
-                pinned INTEGER DEFAULT 0
+                pinned INTEGER DEFAULT 0,
+                ingested_at REAL,
+                observed_at REAL,
+                observed_at_source TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_msg_session
                 ON messages(session_id, store_id);
@@ -285,6 +400,7 @@ class MessageStore:
         run_versioned_migrations(self._conn)
         self._ensure_source_column()
         self._ensure_conversation_id_column()
+        self._ensure_time_contract_columns()
         self._conn.commit()
 
     def _ensure_source_column(self) -> None:
@@ -311,6 +427,38 @@ class MessageStore:
             "CREATE INDEX IF NOT EXISTS idx_msg_conversation_session ON messages(conversation_id, session_id, store_id)"
         )
 
+    def _ensure_time_contract_columns(self) -> None:
+        """Add the backward-compatible V4.2 source-time sidecar columns.
+
+        ``timestamp`` remains the historical LCM write timestamp. Existing
+        rows receive only an ``ingested_at`` copy; their ``observed_at`` stays
+        NULL because no source timestamp can be recovered honestly.
+        """
+        columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        add_column_if_missing(
+            self._conn,
+            columns,
+            "ingested_at",
+            "ALTER TABLE messages ADD COLUMN ingested_at REAL",
+        )
+        add_column_if_missing(
+            self._conn,
+            columns,
+            "observed_at",
+            "ALTER TABLE messages ADD COLUMN observed_at REAL",
+        )
+        add_column_if_missing(
+            self._conn,
+            columns,
+            "observed_at_source",
+            "ALTER TABLE messages ADD COLUMN observed_at_source TEXT",
+        )
+        self._conn.execute(
+            "UPDATE messages SET ingested_at = timestamp WHERE ingested_at IS NULL"
+        )
+
     # -- Write operations ---------------------------------------------------
 
     def append(self, session_id: str, msg: Dict[str, Any],
@@ -325,13 +473,16 @@ class MessageStore:
         )
         tool_calls = msg.get("tool_calls")
         tc_json = json.dumps(tool_calls) if tool_calls else None
+        observed_at = _normalize_observed_at(msg.get("timestamp"))
+        ingested_at = time.time()
 
         with self._write_lock:
             cur = self._conn.execute(
                 """INSERT INTO messages
                    (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
-                    tool_name, timestamp, token_estimate, pinned)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    tool_name, timestamp, token_estimate, pinned, ingested_at,
+                    observed_at, observed_at_source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     _normalize_source_value(source),
@@ -341,9 +492,12 @@ class MessageStore:
                     msg.get("tool_call_id"),
                     tc_json,
                     msg.get("tool_name"),
-                    time.time(),
+                    ingested_at,
                     token_estimate,
                     0,
+                    ingested_at,
+                    observed_at,
+                    "host_message_timestamp" if observed_at is not None else None,
                 ),
             )
             self._conn.commit()
@@ -390,11 +544,13 @@ class MessageStore:
                 tc = msg.get("tool_calls")
                 tc_json = json.dumps(tc) if tc else None
                 ts = time.time()
+                observed_at = _normalize_observed_at(msg.get("timestamp"))
                 cur = self._conn.execute(
                     """INSERT INTO messages
                        (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
-                        tool_name, timestamp, token_estimate, pinned)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        tool_name, timestamp, token_estimate, pinned, ingested_at,
+                        observed_at, observed_at_source)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         session_id,
                         _normalize_source_value(source),
@@ -407,6 +563,9 @@ class MessageStore:
                         ts,
                         est,
                         0,
+                        ts,
+                        observed_at,
+                        "host_message_timestamp" if observed_at is not None else None,
                     ),
                 )
                 ids.append(cur.lastrowid)
@@ -435,8 +594,22 @@ class MessageStore:
             deleted = cur.rowcount if cur.rowcount is not None else 0
             return deleted
 
-    def gc_externalized_tool_result(self, store_id: int, placeholder: str) -> bool:
-        """Rewrite one unpinned tool-result row to a compact GC placeholder."""
+    def gc_externalized_tool_result(
+        self,
+        store_id: int,
+        placeholder: str,
+        *,
+        before_commit: "Callable[[sqlite3.Connection, int], None] | None" = None,
+    ) -> bool:
+        """Rewrite one unpinned tool-result row to a compact GC placeholder.
+
+        When ``before_commit`` is given it runs on this store's connection AFTER
+        the content rewrite and BEFORE the single commit, so a caller can archive
+        the row's now-stale chunks in the SAME transaction as the rewrite. Without
+        that atomicity a recall landing between the content-rewrite commit and a
+        later batch archive would slice the new (short) content at the old chunk
+        offsets, returning a garbled fragment (F2).
+        """
         with self._write_lock:
             row = self._conn.execute(
                 "SELECT role, pinned, content, tool_call_id FROM messages WHERE store_id = ?",
@@ -458,6 +631,8 @@ class MessageStore:
                 "UPDATE messages SET content = ?, token_estimate = ? WHERE store_id = ?",
                 (placeholder, placeholder_tokens, store_id),
             )
+            if before_commit is not None:
+                before_commit(self._conn, store_id)
             self._conn.commit()
             return True
 
@@ -499,6 +674,55 @@ class MessageStore:
             store_ids,
         ).fetchall()
         return {row[0]: self._row_to_dict(row) for row in rows}
+
+    def scan_evidence_rows(self, *, limit: int = 4096) -> Dict[str, Any]:
+        """Return one bounded, read-only whole-corpus evidence snapshot.
+
+        The window metadata and rows come from one SQLite statement, so a
+        caller cannot accidentally certify finite coverage from a count and a
+        row page taken at different corpus generations.  This API deliberately
+        has no query or session filter: a narrower scan is not whole-corpus
+        coverage.  Callers must treat ``truncated`` as an honest fallback.
+        """
+        bounded_limit = min(4096, max(1, int(limit)))
+        rows = self._conn.execute(
+            f"""
+            WITH snapshot AS (
+                SELECT {_MESSAGE_SELECT_COLUMNS},
+                       COUNT(*) OVER () AS snapshot_total_rows,
+                       MAX(store_id) OVER () AS snapshot_max_store_id,
+                       SUM(CASE WHEN observed_at IS NULL THEN 1 ELSE 0 END)
+                           OVER () AS snapshot_observed_at_missing_rows
+                FROM messages
+            )
+            SELECT * FROM snapshot
+            ORDER BY store_id
+            LIMIT ?
+            """,
+            (bounded_limit,),
+        ).fetchall()
+        if not rows:
+            return {
+                "rows": [],
+                "snapshot_max_store_id": 0,
+                "total_rows": 0,
+                "returned_rows": 0,
+                "truncated": False,
+                "observed_at_missing_rows": 0,
+            }
+        message_column_count = _MESSAGE_SELECT_COLUMN_COUNT
+        total_rows = int(rows[0][message_column_count] or 0)
+        snapshot_max_store_id = int(rows[0][message_column_count + 1] or 0)
+        observed_at_missing_rows = int(rows[0][message_column_count + 2] or 0)
+        messages = [self._row_to_dict(row[:message_column_count]) for row in rows]
+        return {
+            "rows": messages,
+            "snapshot_max_store_id": snapshot_max_store_id,
+            "total_rows": total_rows,
+            "returned_rows": len(messages),
+            "truncated": total_rows > len(messages),
+            "observed_at_missing_rows": observed_at_missing_rows,
+        }
 
     def get_range(self, session_id: str, start_id: int = 0,
                   end_id: int | None = None,
@@ -608,6 +832,34 @@ class MessageStore:
             args,
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
+
+    def load_session_window(
+        self,
+        session_id: str,
+        *,
+        anchor_store_id: int,
+        before: int = 2,
+        after: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """Load one bounded ordered window around an exact message anchor."""
+        before = min(12, max(0, int(before)))
+        after = min(12, max(0, int(after)))
+        prior = self._conn.execute(
+            f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                FROM messages
+                WHERE session_id = ? AND store_id < ?
+                ORDER BY store_id DESC LIMIT ?""",
+            (session_id, anchor_store_id, before),
+        ).fetchall()
+        following = self._conn.execute(
+            f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                FROM messages
+                WHERE session_id = ? AND store_id >= ?
+                ORDER BY store_id LIMIT ?""",
+            (session_id, anchor_store_id, after + 1),
+        ).fetchall()
+        rows = list(reversed(prior)) + list(following)
+        return [self._row_to_dict(row) for row in rows]
 
     def get_session_messages(self, session_id: str,
                              limit: int = 10000) -> List[Dict[str, Any]]:
@@ -915,6 +1167,132 @@ class MessageStore:
             return None
         return data if isinstance(data, dict) else None
 
+    def increment_compaction_telemetry(
+        self,
+        conversation_id: str,
+        increment: int,
+        updates: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically increment and update one conversation's telemetry record."""
+        if not conversation_id:
+            return None
+        if isinstance(increment, bool) or not isinstance(increment, int) or increment < 0:
+            raise ValueError("compaction telemetry increment must be a non-negative integer")
+        conn = self._conn
+        if conn is None:
+            return None
+
+        key = self._compaction_telemetry_key(conversation_id)
+        with self._write_lock:
+            try:
+                # Separate MessageStore instances have separate Python locks.
+                # Acquire SQLite's write reservation before reading so this
+                # read-modify-write serializes across every connection. This is
+                # best-effort telemetry on the completed-compaction hot path, so
+                # permit only a tightly bounded overlap before skipping instead
+                # of inheriting the connection's 30s wait.
+                with _temporary_sqlite_busy_timeout([conn], 100):
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT value FROM metadata WHERE key = ?",
+                        (key,),
+                    ).fetchone()
+                    try:
+                        existing = json.loads(str(row[0])) if row and row[0] else {}
+                    except (ValueError, TypeError):
+                        existing = {}
+                    if not isinstance(existing, dict):
+                        existing = {}
+
+                # Per-runtime high-water marks make a committed increment
+                # idempotent when its caller observes an ambiguous exception.
+                # Retain enough recent epochs for overlapping runtimes without
+                # allowing this diagnostic metadata row to grow forever.
+                watermarks = []
+                raw_watermarks = existing.get("counter_epoch_watermarks", [])
+                if isinstance(raw_watermarks, list):
+                    watermarks = [
+                        item
+                        for item in raw_watermarks
+                        if (
+                            isinstance(item, list)
+                            and len(item) == 2
+                            and isinstance(item[0], str)
+                            and item[0]
+                            and isinstance(item[1], int)
+                            and not isinstance(item[1], bool)
+                            and item[1] >= 0
+                        )
+                    ]
+                effective_increment = increment
+                counter_epoch = updates.get("counter_epoch")
+                target_count = updates.get("compression_count_at_record")
+                if (
+                    isinstance(counter_epoch, str)
+                    and counter_epoch
+                    and isinstance(target_count, int)
+                    and not isinstance(target_count, bool)
+                    and target_count >= 0
+                ):
+                    prior_count = next(
+                        (item[1] for item in watermarks if item[0] == counter_epoch),
+                        0,
+                    )
+                    effective_increment = max(0, target_count - prior_count)
+                    watermarks = [item for item in watermarks if item[0] != counter_epoch]
+                    watermarks.append([counter_epoch, max(prior_count, target_count)])
+                    watermarks = watermarks[-64:]
+
+                current_total = existing.get("total_compactions", 0)
+                if (
+                    isinstance(current_total, bool)
+                    or not isinstance(current_total, int)
+                    or current_total < 0
+                ):
+                    current_total = 0
+                proposed_total = updates.get("total_compactions", current_total)
+                if (
+                    isinstance(proposed_total, bool)
+                    or not isinstance(proposed_total, int)
+                    or proposed_total < 0
+                ):
+                    proposed_total = current_total
+                stale_across_compaction = (
+                    effective_increment == 0 and proposed_total < current_total
+                )
+                record = dict(existing)
+                if stale_across_compaction:
+                    compaction_sensitive = {
+                        "turns_since_leaf_compaction",
+                        "peak_prompt_tokens_since_leaf_compaction",
+                        "last_leaf_compaction_at",
+                        "last_compaction_duration_ms",
+                    }
+                    record.update(
+                        (field, value)
+                        for field, value in updates.items()
+                        if field not in compaction_sensitive
+                    )
+                else:
+                    record.update(updates)
+                record["conversation_id"] = conversation_id
+                record["counter_epoch_watermarks"] = watermarks
+                record["total_compactions"] = current_total + effective_increment
+                conn.execute(
+                    """
+                    INSERT INTO metadata(key, value)
+                    VALUES(?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, json.dumps(record, sort_keys=True)),
+                )
+                conn.commit()
+                return record
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
     def write_compaction_telemetry(self, conversation_id: str, record: Dict[str, Any]) -> None:
         """Upsert the per-conversation compaction-telemetry record.
 
@@ -937,7 +1315,8 @@ class MessageStore:
                conversation_id: str | None = None,
                role: str | None = None,
                time_from: float | None = None,
-               time_to: float | None = None) -> List[Dict[str, Any]]:
+               time_to: float | None = None,
+               allow_operators: bool = False) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
 
         Retrieval contract:
@@ -948,11 +1327,17 @@ class MessageStore:
         - ``source='unknown'`` means the explicit unknown-source bucket, with
           legacy blank-source rows treated as equivalent for back-compat
         - ``conversation_id`` limits rows to one gateway conversation/session key
+        - ``allow_operators`` marks a query the CALLER composed as FTS5 syntax,
+          keeping its bare AND/OR/NOT/NEAR. Never set it for user or agent text
         """
-        safe_query = sanitize_fts5_query(query)
+        safe_query = sanitize_fts5_query(query, allow_operators=allow_operators)
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
-        if requires_like_fallback(query):
+        # LIKE is the fallback for text sanitization LOSES (CJK/emoji) and for a
+        # query with no term left after it. A raw natural-language question is
+        # NOT one of those: it sanitizes to a term form the index answers, so it
+        # stays on the FTS path (F31 §3).
+        if requires_like_fallback(query, safe_query):
             return self._search_like(
                 query,
                 session_id=session_id,
@@ -1005,6 +1390,7 @@ class MessageStore:
                 rows = self._conn.execute(
                     f"""SELECT m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
                               m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
+                              m.ingested_at, m.observed_at, m.observed_at_source,
                               rank as search_rank,
                               snippet(messages_fts, 0, '>>>', '<<<', '...', 40) as snippet
                        FROM messages_fts fts
@@ -1031,7 +1417,7 @@ class MessageStore:
             raw_primary_values: list[float] = []
             for r in rows:
                 d = self._row_to_dict(r)
-                base_columns = 12
+                base_columns = _MESSAGE_SELECT_COLUMN_COUNT
                 d["search_rank"] = r[base_columns] if len(r) > base_columns else None
                 d["snippet"] = r[base_columns + 1] if len(r) > (base_columns + 1) else ""
                 d["_directness_score"] = _message_directness_score(d.get("role"), d.get("content"), terms, phrases)
@@ -1067,7 +1453,9 @@ class MessageStore:
                      role: str | None = None,
                      time_from: float | None = None,
                      time_to: float | None = None) -> List[Dict[str, Any]]:
-        safe_query = sanitize_fts5_query(query)
+        # LIKE keeps every character the index cannot spell (emoji, punctuation)
+        # because substring matching is the only way to find those rows.
+        safe_query = sanitize_like_query(query)
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
         if not terms:
@@ -1307,6 +1695,7 @@ class MessageStore:
         cols = [
             "store_id", "session_id", "source", "role", "content", "tool_call_id",
             "tool_calls", "tool_name", "timestamp", "token_estimate", "pinned", "conversation_id",
+            "ingested_at", "observed_at", "observed_at_source",
         ]
         d = dict(zip(cols, row[:len(cols)]))
         d["source"] = _normalize_source_value(d.get("source"))

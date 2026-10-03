@@ -4,6 +4,7 @@ Implements the ContextEngine ABC. Replaces the built-in ContextCompressor
 with a DAG-based summarization system that preserves every message.
 """
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -13,8 +14,10 @@ import re
 import sqlite3
 import threading
 import time
+from collections import deque
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
 
@@ -77,6 +80,15 @@ from .runtime_identity import (
     _git_runtime_identity,
     _plugin_metadata,
 )
+from .rollup_builder import (
+    initialize_rollup_invalidation_outbox,
+    mark_stale_for_published_summary,
+    run_rollup_maintenance,
+)
+from .assertion_extraction import ModelAssertionExtractor
+from .assertion_store import AssertionStore, SourceSnapshot
+from .adaptive_retrieval import AdaptiveRetrievalRegistry
+from .query_view_store import QueryViewStore
 from .schemas import (
     LCM_DESCRIBE,
     LCM_DOCTOR,
@@ -85,6 +97,13 @@ from .schemas import (
     LCM_GREP,
     LCM_INSPECT,
     LCM_LOAD_SESSION,
+    LCM_COMPUTE,
+    LCM_COMPILE_EVIDENCE,
+    LCM_EVIDENCE_PACK,
+    LCM_QUERY_STATE,
+    LCM_RECALL,
+    LCM_RECENT,
+    LCM_RETRIEVE,
     LCM_STATUS,
 )
 from .sanitize import (
@@ -125,8 +144,212 @@ from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
 
+_ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
+
+class _RollupMaintenanceScheduler:
+    """Run deduplicated rollup jobs on one process-wide worker.
+
+    Session binding only enqueues work. The worker is shared by every engine so
+    rapid gateway binds cannot create one thread per session. A key that is
+    already queued is ignored; a key requested while active gets at most one
+    follow-up pass, which preserves eventual progress when new staleness arrives
+    during an in-flight build without allowing concurrent duplicate builds.
+    """
+
+    def __init__(self, max_pending_jobs: int = 64) -> None:
+        self._condition = threading.Condition()
+        self._max_pending_jobs = max(1, int(max_pending_jobs))
+        self._jobs: deque[
+            tuple[tuple[str, str], Callable[[], None]]
+        ] = deque()
+        self._queued_keys: set[tuple[str, str]] = set()
+        self._active_keys: set[tuple[str, str]] = set()
+        # One worker means at most one active key. Keep its requested rerun in
+        # a literal single slot so queue saturation cannot discard the
+        # documented active-pass follow-up guarantee or grow hidden state.
+        self._follow_up_key: tuple[str, str] | None = None
+        self._follow_up_job: Callable[[], None] | None = None
+        self._running_follow_up = False
+        self._exclusive_keys: set[tuple[str, str]] = set()
+        self._owned_keys: dict[object, set[tuple[str, str]]] = {}
+        self._key_owners: dict[tuple[str, str], set[object]] = {}
+        self._worker: threading.Thread | None = None
+
+    def _track_owner_locked(
+        self,
+        key: tuple[str, str],
+        owner: object | None,
+    ) -> None:
+        if owner is None:
+            return
+        self._owned_keys.setdefault(owner, set()).add(key)
+        self._key_owners.setdefault(key, set()).add(owner)
+
+    def _release_key_owners_if_idle_locked(self, key: tuple[str, str]) -> None:
+        if (
+            key in self._queued_keys
+            or key in self._active_keys
+            or key in self._exclusive_keys
+            or self._follow_up_key == key
+        ):
+            return
+        for owner in self._key_owners.pop(key, set()):
+            owned = self._owned_keys.get(owner)
+            if owned is None:
+                continue
+            owned.discard(key)
+            if not owned:
+                self._owned_keys.pop(owner, None)
+
+    def schedule(
+        self,
+        key: tuple[str, str],
+        job: Callable[[], None],
+        *,
+        owner: object | None = None,
+    ) -> bool:
+        with self._condition:
+            if key in self._exclusive_keys:
+                logger.info(
+                    "LCM temporal rollup maintenance deferred while an operator "
+                    "rebuild owns database=%s scope=%s",
+                    key[0],
+                    key[1],
+                )
+                return False
+            if key in self._queued_keys:
+                self._track_owner_locked(key, owner)
+                return True
+            if key in self._active_keys and not self._running_follow_up:
+                self._follow_up_key = key
+                self._follow_up_job = job
+                self._track_owner_locked(key, owner)
+                self._condition.notify_all()
+                return True
+            if len(self._jobs) >= self._max_pending_jobs:
+                logger.warning(
+                    "LCM temporal rollup maintenance queue is full; "
+                    "deferring database=%s scope=%s until a later bind",
+                    key[0],
+                    key[1],
+                )
+                return False
+            if self._worker is None or not self._worker.is_alive():
+                worker = threading.Thread(
+                    target=self._run,
+                    name="lcm-rollup-maintenance",
+                    daemon=True,
+                )
+                worker.start()
+                self._worker = worker
+            self._jobs.append((key, job))
+            self._queued_keys.add(key)
+            self._track_owner_locked(key, owner)
+            self._condition.notify_all()
+            return True
+
+    def try_acquire_exclusive(self, key: tuple[str, str]) -> bool:
+        """Reserve one idle key for a synchronous operator rebuild.
+
+        This is intentionally non-blocking: a manual rebuild must not race a
+        provider-backed maintenance pass, but it also must not wait behind one
+        on the gateway thread. The caller can ask the operator to retry once the
+        background pass completes.
+        """
+        with self._condition:
+            busy_keys = self._queued_keys | self._active_keys | self._exclusive_keys
+            if key in busy_keys or self._follow_up_key == key:
+                return False
+            if len(self._exclusive_keys) >= self._max_pending_jobs:
+                return False
+            self._exclusive_keys.add(key)
+            return True
+
+    def release_exclusive(self, key: tuple[str, str]) -> None:
+        with self._condition:
+            self._exclusive_keys.discard(key)
+            self._condition.notify_all()
+
+    def drain(
+        self,
+        keys: set[tuple[str, str]],
+        timeout: float | None = None,
+    ) -> bool:
+        """Wait until none of ``keys`` is queued or active."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            while keys & (
+                self._queued_keys
+                | self._active_keys
+                | self._exclusive_keys
+                | ({self._follow_up_key} if self._follow_up_key else set())
+            ):
+                if deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+    def drain_owner(
+        self,
+        owner: object,
+        timeout: float | None = None,
+    ) -> bool:
+        """Wait until every outstanding key accepted for ``owner`` is idle."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            while self._owned_keys.get(owner):
+                if deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._jobs:
+                    self._condition.wait()
+                key, job = self._jobs.popleft()
+                self._queued_keys.discard(key)
+                self._active_keys.add(key)
+                self._running_follow_up = False
+            while True:
+                try:
+                    job()
+                except (Exception, asyncio.CancelledError):
+                    logger.warning(
+                        "LCM background temporal rollup maintenance failed for database=%s scope=%s",
+                        key[0],
+                        key[1],
+                        exc_info=True,
+                    )
+                with self._condition:
+                    if self._follow_up_key == key and self._follow_up_job is not None:
+                        job = self._follow_up_job
+                        self._follow_up_key = None
+                        self._follow_up_job = None
+                        self._running_follow_up = True
+                        self._condition.notify_all()
+                        continue
+                    self._active_keys.discard(key)
+                    self._running_follow_up = False
+                    self._release_key_owners_if_idle_locked(key)
+                    self._condition.notify_all()
+                    break
+
+
+_ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
+
 _SESSION_END_BUSY_TIMEOUT_MS = 50
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
+_TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
 # Auto-focus topic derivation: infer a compact focus hint from the most recent
 # real user turns so that summarization can prioritise current user intent.
@@ -137,6 +360,13 @@ _AUTO_FOCUS_MAX_CHARS = 700
 
 _PRESERVED_TODO_CONTEXT_PREFIX = "[Your active task list was preserved across context compression]"
 _LCM_MESSAGE_PREFIX_FINGERPRINT_LIMIT = 8
+
+
+def _normalize_total_compactions(value: Any) -> int:
+    """Return a persisted compaction total only when it is a valid counter."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -161,6 +391,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                  hermes_home: str = ""):
         self._config = config or LCMConfig.from_env()
         self._hermes_home = hermes_home
+        self._assertion_extraction_metrics_lock = threading.RLock()
+        self._assertion_extraction_idle = threading.Event()
+        self._assertion_extraction_idle.set()
+        self._assertion_extraction_batches_scheduled = 0
+        self._assertion_extraction_batches_skipped_busy = 0
+        self._assertion_extraction_sources_scheduled = 0
+        self._assertion_extraction_sources_completed = 0
+        self._assertion_extraction_sources_failed = 0
+        self._assertion_extraction_provider_calls = 0
+        self._assertion_extraction_input_tokens = 0
+        self._assertion_extraction_output_tokens = 0
+        self._assertion_extraction_last_duration_ms = 0.0
+        self._assertion_extraction_last_error = ""
+        self._assertion_extraction_last_model = ""
 
         db_path = self._resolve_db_path(hermes_home)
         self._bind_storage(db_path, hermes_home)
@@ -255,6 +499,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.last_reasoning_tokens = 0
         self.cache_metrics_available = False
         self.compression_count = 0
+        # Distinguishes this reset-scoped process counter from overlapping or
+        # previous runtimes that write the same conversation telemetry row.
+        self._compaction_telemetry_counter_epoch = uuid.uuid4().hex
+        self._compaction_telemetry_counter_rebaseline_pending = True
+        self._compaction_telemetry_turn_reset_pending = False
         # Wall-clock of the last leaf compaction (ms); surfaced via telemetry only.
         self._last_compaction_duration_ms = 0.0
         # run_agent.py reads these for preflight checks
@@ -284,6 +533,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
+        self._last_threshold_full_sweep: dict[str, Any] = {
+            "status": "never_run",
+            "leaf_passes": 0,
+            "condensation_passes": 0,
+            "total_passes": 0,
+            "duration_ms": 0.0,
+            "tokens_before": 0,
+            "tokens_after": 0,
+            "summary_prefix_tokens_before": 0,
+            "summary_prefix_tokens_after": 0,
+            "summary_prefix_target_tokens": 0,
+            "stop_reason": "",
+            "budget_exhausted": False,
+        }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
         # Ingest-failure tracking. The core promise is that nothing is ever
@@ -294,6 +557,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # not session-scoped, so it is not cleared on session reset.
         self._ingest_failure_count = 0
         self._consecutive_ingest_failures = 0
+        # Proactive-recall injection telemetry (SPEC F). Store-scoped counters so
+        # a session reset does not zero the operator's running totals; surfaced
+        # through lcm_status. injected = a block was placed this assembly;
+        # skipped = ran but nothing survived the floor/dedupe; timeout = the
+        # recall query hit its deadline (inject nothing, never block assembly).
+        self._proactive_recall_injected_count = 0
+        self._proactive_recall_skipped_count = 0
+        self._proactive_recall_timeout_count = 0
         self._last_ingest_error = ""
         self._last_ingest_error_time: float = 0
         # Cooldown timestamp to prevent compression cascade after boundary skip.
@@ -347,6 +618,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._host_fallback_compressor: Any = None
         self._host_fallback_session_id = ""
         self._host_fallback_import_warning_logged = False
+        # The scheduler associates this identity only with outstanding work, so
+        # diagnostic drains do not retain every historical session key forever.
+        self._rollup_maintenance_owner = object()
 
     def clone_for_agent(self) -> "LCMEngine":
         """Return a fresh runtime engine for one AIAgent instance.
@@ -418,17 +692,63 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
-        self._store = MessageStore(
-            db_path,
-            ingest_protection_config=self._config,
-            hermes_home=hermes_home,
-        )
-        self._dag = SummaryDAG(db_path)
-        self._lifecycle = LifecycleStateStore(db_path)
+        self._assertions = None
+        self._query_views = None
+        self._adaptive_retrieval = None
+        self._assertion_extractor = None
+        try:
+            self._store = MessageStore(
+                db_path,
+                ingest_protection_config=self._config,
+                hermes_home=hermes_home,
+            )
+            self._dag = SummaryDAG(db_path)
+            if self._config.temporal_rollups_enabled:
+                # Install the transaction-coupled summary mutation triggers before
+                # this engine can publish or delete a DAG node.
+                initialize_rollup_invalidation_outbox(self._dag)
+            self._lifecycle = LifecycleStateStore(db_path)
+            self._assertions = (
+                AssertionStore(db_path)
+                if bool(getattr(self._config, "assertions_enabled", False))
+                else None
+            )
+            self._query_views = (
+                QueryViewStore(db_path)
+                if bool(getattr(self._config, "query_views_enabled", False))
+                or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
+                else None
+            )
+            self._adaptive_retrieval = (
+                AdaptiveRetrievalRegistry(self._query_views)
+                if bool(
+                    getattr(self._config, "adaptive_retrieval_enabled", False)
+                )
+                else None
+            )
+            if (
+                self._assertions is not None
+                and bool(getattr(self._config, "assertion_extraction_enabled", False))
+            ):
+                self._assertion_extractor = ModelAssertionExtractor(
+                    self._assertions,
+                    model=self._assertion_extraction_model(),
+                    timeout_seconds=self._assertion_extraction_timeout(),
+                )
+        except Exception:
+            self._close_storage()
+            raise
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
-        for attr in ("_store", "_dag", "_lifecycle"):
+        for attr in (
+            "_adaptive_retrieval",
+            "_store",
+            "_dag",
+            "_lifecycle",
+            "_assertions",
+            "_query_views",
+        ):
             helper = getattr(self, attr, None)
             close = getattr(helper, "close", None)
             if callable(close):
@@ -437,8 +757,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 except Exception:
                     logger.debug("LCM failed closing %s during profile rebind", attr, exc_info=True)
 
+    def _assertion_extraction_model(self) -> str:
+        return str(
+            getattr(self._config, "assertion_extraction_model", "")
+            or getattr(self._config, "extraction_model", "")
+            or getattr(self._config, "summary_model", "")
+            or ""
+        )
+
+    def _assertion_extraction_timeout(self) -> float:
+        value = float(
+            getattr(self._config, "assertion_extraction_timeout_seconds", 30.0)
+        )
+        return min(120.0, max(0.1, value))
+
     def _reset_profile_runtime_state(self) -> None:
         """Clear process-local session state that cannot cross profile homes."""
+        if self._adaptive_retrieval is not None:
+            self._adaptive_retrieval.clear()
         self._unregister_active_engine_binding()
         self._session_id = ""
         self._session_platform = ""
@@ -844,14 +1180,82 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return 0.0
         return self.last_cache_read_tokens / self.last_prompt_tokens
 
+    def _compaction_telemetry_counter_delta(
+        self,
+        existing: Dict[str, Any],
+    ) -> tuple[int, bool, int]:
+        """Return persisted baseline, reset state, and unrecorded compactions."""
+        prev_count = int(existing.get("compression_count_at_record", 0) or 0)
+        epoch_baseline = None
+        watermarks = existing.get("counter_epoch_watermarks", [])
+        if isinstance(watermarks, list):
+            for item in watermarks:
+                if (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and item[0] == self._compaction_telemetry_counter_epoch
+                    and isinstance(item[1], int)
+                    and not isinstance(item[1], bool)
+                    and item[1] >= 0
+                ):
+                    epoch_baseline = item[1]
+                    break
+        if epoch_baseline is not None:
+            prev_count = epoch_baseline
+        rebaseline_pending = bool(
+            existing
+            and self._compaction_telemetry_counter_rebaseline_pending
+        )
+        delta = (
+            max(0, self.compression_count - epoch_baseline)
+            if epoch_baseline is not None
+            else self.compression_count
+            if rebaseline_pending
+            else max(0, self.compression_count - prev_count)
+        )
+        return prev_count, rebaseline_pending, delta
+
+    def _record_successful_compaction_telemetry(self) -> None:
+        """Durably count a completed leaf compaction before returning it."""
+        conversation_id = self._conversation_id
+        if not conversation_id:
+            return
+        try:
+            existing = self._store.read_compaction_telemetry(conversation_id) or {}
+            _, _, compaction_delta = self._compaction_telemetry_counter_delta(existing)
+            if compaction_delta <= 0:
+                return
+
+            updates = {
+                "conversation_id": conversation_id,
+                "counter_epoch": self._compaction_telemetry_counter_epoch,
+                "compression_count_at_record": self.compression_count,
+                "turns_since_leaf_compaction": 0,
+                "peak_prompt_tokens_since_leaf_compaction": 0,
+                "last_leaf_compaction_at": time.time(),
+                "last_compaction_duration_ms": round(self._last_compaction_duration_ms, 3),
+            }
+            self._store.increment_compaction_telemetry(
+                conversation_id,
+                compaction_delta,
+                updates,
+            )
+            self._compaction_telemetry_counter_rebaseline_pending = False
+            # The response hook still owns per-turn token/cache fields. Keep its
+            # first post-compaction snapshot at turn zero without recounting.
+            self._compaction_telemetry_turn_reset_pending = True
+        except Exception:
+            logger.debug("LCM successful compaction telemetry update failed", exc_info=True)
+
     def _record_turn_compaction_telemetry(self) -> None:
         """Persist a per-conversation compaction-telemetry snapshot for this turn.
 
         Best-effort and diagnostic only: any failure is logged at debug and never
         affects the turn. Turns with no token or cache signal are skipped so idle
         turns do not churn the record. The since-compaction accumulators reset off
-        the monotonic ``compression_count`` (which also drops to 0 on a session
-        reset) rather than instrumenting the compaction hot path.
+        the monotonic ``compression_count``. Session resets mark the next
+        telemetry write for an explicit zero-baseline comparison so compactions
+        that happen before that write are not mistaken for an old baseline.
         """
         conversation_id = self._conversation_id
         if not conversation_id:
@@ -881,9 +1285,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             elif cache_state == "cold":
                 cold_streak += 1
 
-            prev_count = int(existing.get("compression_count_at_record", 0) or 0)
-            compacted = self.compression_count > prev_count
-            rebaselined = self.compression_count != prev_count  # compaction or session reset
+            (
+                prev_count,
+                counter_rebaseline_pending,
+                compaction_delta,
+            ) = self._compaction_telemetry_counter_delta(existing)
+            compacted = compaction_delta > 0
+            rebaselined = (
+                self._compaction_telemetry_turn_reset_pending
+                or counter_rebaseline_pending
+                or self.compression_count != prev_count
+            )
             if rebaselined:
                 turns_since = 0
                 peak_tokens_since = prompt_tokens
@@ -893,9 +1305,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     int(existing.get("peak_prompt_tokens_since_leaf_compaction", 0) or 0),
                     prompt_tokens,
                 )
-            total_compactions = int(existing.get("total_compactions", 0) or 0)
+            total_compactions = _normalize_total_compactions(
+                existing.get("total_compactions", 0)
+            )
             if compacted:
-                total_compactions += self.compression_count - prev_count
+                total_compactions += compaction_delta
                 last_leaf_compaction_at = time.time()
                 last_compaction_duration_ms = round(self._last_compaction_duration_ms, 3)
             else:
@@ -920,11 +1334,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "last_leaf_compaction_at": last_leaf_compaction_at,
                 "last_compaction_duration_ms": last_compaction_duration_ms,
                 "total_compactions": total_compactions,
+                "counter_epoch": self._compaction_telemetry_counter_epoch,
                 "compression_count_at_record": self.compression_count,
             })
             if cache_state == "hot":
                 record["last_cache_hit_at"] = time.time()
-            self._store.write_compaction_telemetry(conversation_id, record)
+            # Even zero-delta snapshots use the transactional updater so an
+            # overlapping snapshot cannot overwrite a newly incremented total.
+            self._store.increment_compaction_telemetry(
+                conversation_id,
+                compaction_delta,
+                record,
+            )
+            self._compaction_telemetry_counter_rebaseline_pending = False
+            self._compaction_telemetry_turn_reset_pending = False
         except Exception:
             logger.debug("LCM compaction telemetry update failed", exc_info=True)
 
@@ -1263,6 +1686,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self,
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
         max_attempts = 3
@@ -1272,10 +1696,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             attempt_number += 1
             source_tokens = count_messages_tokens(attempt_chunk)
             serialized = self._serialize_messages(attempt_chunk)
+            source_store_ids = sorted(dict.fromkeys(
+                self._current_compress_store_ids_by_message_id[id(message)]
+                for message in attempt_chunk
+                if id(message) in self._current_compress_store_ids_by_message_id
+            ))
             token_budget = max(2000, int(source_tokens * 0.20))
             token_budget = min(token_budget, 12000)
 
             try:
+                timeout_seconds = self._config.summary_timeout_ms / 1000
+                if deadline is not None:
+                    remaining_seconds = deadline - time.monotonic()
+                    if remaining_seconds <= 0:
+                        raise TimeoutError("threshold full sweep time budget exhausted")
+                    timeout_seconds = min(timeout_seconds, remaining_seconds)
                 summary_text, level = summarize_with_escalation(
                     text=serialized,
                     source_tokens=source_tokens,
@@ -1285,11 +1720,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     fallback_models=self._config.summary_fallback_models,
                     circuit_breaker=self._summary_circuit_breaker,
                     spend_guard=self._summary_spend_guard,
-                    timeout=self._config.summary_timeout_ms / 1000,
+                    timeout=timeout_seconds,
                     l2_budget_ratio=self._config.l2_budget_ratio,
                     l3_truncate_tokens=self._config.l3_truncate_tokens,
                     focus_topic=focus_topic or "",
                     custom_instructions=self._config.custom_instructions,
+                    source_provenance={
+                        "source_type": "messages",
+                        "store_ids": source_store_ids,
+                        "message_count": len(attempt_chunk),
+                    },
                 )
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:
@@ -1311,6 +1751,76 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 
     # -- ContextEngine optional methods ------------------------------------
+
+    def _rollup_maintenance_key(self, scope: str) -> tuple[str, str]:
+        raw_database_path = str(self._dag.db_path)
+        if raw_database_path == ":memory:":
+            database_identity = f":memory:{id(self._dag)}"
+        else:
+            database_identity = str(Path(raw_database_path).resolve())
+        return database_identity, str(scope)
+
+    def try_acquire_rollup_operator_lease(
+        self,
+        scope: str,
+    ) -> tuple[str, str] | None:
+        """Reserve this database/scope for a synchronous rollup rebuild."""
+        key = self._rollup_maintenance_key(scope)
+        if not _ROLLUP_MAINTENANCE_SCHEDULER.try_acquire_exclusive(key):
+            return None
+        return key
+
+    def release_rollup_operator_lease(self, key: tuple[str, str]) -> None:
+        _ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
+
+    def _schedule_rollup_maintenance(self, scope: str) -> None:
+        """Enqueue one best-effort rollup pass using private SQLite helpers."""
+        try:
+            raw_database_path = str(self._dag.db_path)
+            if raw_database_path == ":memory:":
+                logger.warning(
+                    "LCM cannot run background temporal rollup maintenance for "
+                    "an isolated in-memory SQLite database; maintenance skipped"
+                )
+                return
+            database_path = Path(raw_database_path).resolve()
+            key = self._rollup_maintenance_key(scope)
+            config = copy.deepcopy(self._config)
+            circuit_breaker = self._summary_circuit_breaker
+            spend_guard = self._summary_spend_guard
+
+            def maintain() -> None:
+                private_dag = SummaryDAG(database_path)
+                try:
+                    run_rollup_maintenance(
+                        private_dag,
+                        config,
+                        scope,
+                        circuit_breaker=circuit_breaker,
+                        spend_guard=spend_guard,
+                    )
+                finally:
+                    private_dag.close()
+
+            _ROLLUP_MAINTENANCE_SCHEDULER.schedule(
+                key,
+                maintain,
+                owner=self._rollup_maintenance_owner,
+            )
+        except Exception:
+            # Maintenance is opportunistic; a scheduler/setup failure must never
+            # turn a successful foreground session bind into a host failure.
+            logger.warning(
+                "LCM could not schedule background temporal rollup maintenance",
+                exc_info=True,
+            )
+
+    def drain_rollup_maintenance(self, timeout: float | None = None) -> bool:
+        """Wait for rollup jobs scheduled by this engine (tests and diagnostics)."""
+        return _ROLLUP_MAINTENANCE_SCHEDULER.drain_owner(
+            self._rollup_maintenance_owner,
+            timeout=timeout,
+        )
 
     def _bind_lifecycle_state(
         self,
@@ -1354,6 +1864,37 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     deleted,
                     self._config.empty_lifecycle_gc_threshold,
                 )
+        # Bypassed/stateless sessions skip every LCM write, so they must also skip
+        # rollup maintenance — otherwise the bind-time hook would build rollups for
+        # a session whose ingest is suppressed (maintainer #388: gate on the same
+        # not-bypassed condition the ingest write uses).
+        if (
+            self._config.temporal_rollups_enabled
+            and not self._session_ignored
+            and not self._session_stateless
+        ):
+            self._schedule_rollup_maintenance(session_id)
+
+    def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
+        """Stale the rollups covering EVERY UTC day a just-published node spans.
+
+        Rollups consume published summary nodes, so publication — not raw ingest
+        — is the load-bearing staleness signal (maintainer #388 blocker 1). This
+        is called after every ``_dag.add_node`` on the engine so a later summary
+        cannot leave an older rollup ``ready`` and apparently current. The node's
+        ``earliest_at``/``latest_at`` coverage span is passed through so a summary
+        crossing midnight stales BOTH days, not only its newest (maintainer #388
+        blocker 2 / B2).
+        """
+        if not self._config.temporal_rollups_enabled:
+            return
+        mark_stale_for_published_summary(
+            self._dag,
+            str(node.session_id or ""),
+            node.latest_at,
+            node.created_at,
+            earliest_at=node.earliest_at,
+        )
 
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")
@@ -2083,6 +2624,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         boundary_reason = str(kwargs.get("boundary_reason") or "")
         old_session_id = str(kwargs.get("old_session_id") or "")
         previous_session_id = self._session_id
+        previous_conversation_id = self._conversation_id
+        requested_conversation_id = str(kwargs.get("conversation_id") or session_id)
         self._lcm_current_start_allows_bypass_lineage = False
         requested_platform = str(kwargs.get("platform") or self._session_platform or "")
         pre_reset_preserve_ambiguous_no_frame_old_session = False
@@ -2333,6 +2876,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._finalize_pending_reset_boundary(previous_session_id)
             self._reset_session_scoped_runtime_state()
         else:
+            if (
+                previous_conversation_id
+                and requested_conversation_id != previous_conversation_id
+            ):
+                self._reset_session_counters()
             self._clear_pending_reset_boundary()
             self._ingest_cursor = 0
             self._last_compacted_store_id = 0
@@ -3045,9 +3593,86 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         retain = self._config.new_session_retain_depth
         if self._session_id and retain != -1:
             if retain == 0:
-                self._dag.delete_session_nodes(self._session_id)
+                self._dag.delete_session_nodes(
+                    self._session_id,
+                    on_deleted_batch=self._purge_embeddings_for_nodes,
+                )
             else:
-                self._dag.delete_below_depth(self._session_id, retain)
+                self._dag.delete_below_depth(
+                    self._session_id,
+                    retain,
+                    on_deleted_batch=self._purge_embeddings_for_nodes,
+                )
+
+    def _purge_embeddings_for_nodes(
+        self,
+        node_ids: "list[int]",
+        *,
+        connection: "sqlite3.Connection | None" = None,
+    ) -> None:
+        """Purge stored embeddings for deleted summary nodes (best effort).
+
+        No-op unless embeddings are enabled. Opens a short-lived VectorStore on
+        the shared DB; any failure is swallowed so a purge problem never breaks
+        session reset — the summary_nodes join still keeps orphaned vectors out
+        of ranking.
+        """
+        if not node_ids:
+            return
+        if not bool(getattr(self._config, "embeddings_enabled", False)):
+            return
+        try:
+            from .vector_store import VectorStore
+
+            if connection is not None:
+                VectorStore.purge_embedding_batch_on_connection(connection, node_ids)
+                return
+            store = VectorStore(self._store.db_path, config=self._config)
+            try:
+                store.purge_embeddings_for_nodes(node_ids)
+            finally:
+                store.close()
+        except Exception:  # pragma: no cover - defensive; purge is best-effort
+            logger.debug(
+                "LCM embedding purge for deleted nodes failed", exc_info=True
+            )
+
+    def _archive_chunks_for_messages(
+        self,
+        store_ids: "list[int]",
+        *,
+        connection: "sqlite3.Connection | None" = None,
+    ) -> None:
+        """Soft-archive raw-history chunks for purged/GC'd messages (best effort).
+
+        Mirrors ``_purge_embeddings_for_nodes`` but for the chunk corpus: when a
+        message is deleted or its content is GC-rewritten, its chunks no longer
+        map to live content, so they are archived (dropped from ranking, rows
+        retained). No-op unless embeddings are enabled; any failure is swallowed
+        so a chunk-archive problem never breaks purge/GC.
+        """
+        if not store_ids:
+            return
+        if not bool(getattr(self._config, "embeddings_enabled", False)):
+            return
+        try:
+            from .vector_store import VectorStore
+
+            if connection is not None:
+                for offset in range(0, len(store_ids), 256):
+                    VectorStore.archive_chunks_for_messages_on_connection(
+                        connection, store_ids[offset:offset + 256]
+                    )
+                return
+            store = VectorStore(self._store.db_path, config=self._config)
+            try:
+                store.archive_chunks_for_messages(store_ids)
+            finally:
+                store.close()
+        except Exception:  # pragma: no cover - defensive; archive is best-effort
+            logger.debug(
+                "LCM chunk archive for purged messages failed", exc_info=True
+            )
 
     def carry_over_new_session_context(self, old_session_id: str, new_session_id: str) -> int:
         """Move retained summaries from the old session into the new one.
@@ -3057,6 +3682,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         ``session_scope='current'`` may therefore include a carried-over node in
         the new session, while ``source`` filtering still evaluates against the
         node's original descendant message sources.
+
+        Temporal rollups are deliberately NOT re-scoped here: they are keyed by
+        (period_kind, period_start, scope=session_id) with a UNIQUE constraint, so
+        rewriting scope on rollover could collide with the new session's own
+        rollups and would need a core-schema change to do safely. Rotation is the
+        documented rollup scope boundary; ``lcm_recent`` compensates at read time
+        by spanning the same current + last-finalized sessions its leaf fallback
+        uses (see ``_recent_ready_rollups``), so no window content is dropped.
         """
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
@@ -3138,6 +3771,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         return [
             LCM_GREP,
+            LCM_RECALL,
+            LCM_QUERY_STATE,
+            LCM_COMPUTE,
+            LCM_COMPILE_EVIDENCE,
+            LCM_EVIDENCE_PACK,
+            LCM_RETRIEVE,
+            LCM_RECENT,
             LCM_LOAD_SESSION,
             LCM_DESCRIBE,
             LCM_EXPAND,
@@ -3170,6 +3810,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         handlers = {
             "lcm_grep": lcm_tools.lcm_grep,
+            "lcm_recall": lcm_tools.lcm_recall,
+            "lcm_query_state": lcm_tools.lcm_query_state,
+            "lcm_compute": lcm_tools.lcm_compute,
+            "lcm_compile_evidence": lcm_tools.lcm_compile_evidence,
+            "lcm_evidence_pack": lcm_tools.lcm_evidence_pack,
+            "lcm_retrieve": lcm_tools.lcm_retrieve,
+            "lcm_recent": lcm_tools.lcm_recent,
             "lcm_load_session": lcm_tools.lcm_load_session,
             "lcm_describe": lcm_tools.lcm_describe,
             "lcm_expand": lcm_tools.lcm_expand,
@@ -3262,6 +3909,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "threshold_tokens": self.threshold_tokens,
             "last_compression_status": self._last_compression_status,
             "last_compression_noop_reason": self._last_compression_noop_reason,
+            "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "ingest_failure_count": self._ingest_failure_count,
             "consecutive_ingest_failures": self._consecutive_ingest_failures,
             "last_ingest_error": self._last_ingest_error,
@@ -3280,9 +3928,53 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "config_source_warnings": list(getattr(self._config, "config_source_warnings", []) or []),
             "ignored_config_yaml_lcm_keys": list(getattr(self._config, "ignored_config_yaml_lcm_keys", []) or []),
         })
+        with self._assertion_extraction_metrics_lock:
+            status["assertion_extraction"] = {
+                "store_enabled": self._assertions is not None,
+                "enabled": bool(
+                    getattr(self._config, "assertion_extraction_enabled", False)
+                ),
+                "model": self._assertion_extraction_model(),
+                "extractor": (
+                    getattr(self._assertion_extractor, "kind", "")
+                    if self._assertion_extractor is not None
+                    else ""
+                ),
+                "busy": not self._assertion_extraction_idle.is_set(),
+                "batches_scheduled": self._assertion_extraction_batches_scheduled,
+                "batches_skipped_busy": self._assertion_extraction_batches_skipped_busy,
+                "sources_scheduled": self._assertion_extraction_sources_scheduled,
+                "sources_completed": self._assertion_extraction_sources_completed,
+                "sources_failed": self._assertion_extraction_sources_failed,
+                "provider_calls": self._assertion_extraction_provider_calls,
+                "input_tokens": self._assertion_extraction_input_tokens,
+                "output_tokens": self._assertion_extraction_output_tokens,
+                "last_duration_ms": round(
+                    self._assertion_extraction_last_duration_ms, 3
+                ),
+                "last_error": self._assertion_extraction_last_error,
+                "last_model": self._assertion_extraction_last_model,
+            }
         session_id = self.current_session_id
         conversation_id = self.current_conversation_id
         lifecycle_state = self._lifecycle.get_by_conversation(conversation_id) if conversation_id else None
+        try:
+            telemetry = self._store.read_compaction_telemetry(conversation_id)
+        except Exception:
+            telemetry = None
+        total_compactions = _normalize_total_compactions(
+            telemetry.get("total_compactions", 0) if telemetry else 0
+        )
+        if conversation_id and conversation_id == self._conversation_id:
+            try:
+                _, _, pending_compactions = self._compaction_telemetry_counter_delta(
+                    telemetry or {}
+                )
+            except (TypeError, ValueError):
+                pending_compactions = 0
+            total_compactions += pending_compactions
+        status["total_compactions"] = total_compactions
+        status["total_compactions_scope"] = _TOTAL_COMPACTIONS_SCOPE
         status["engine"] = "lcm"
         status["runtime_identity"] = self.get_runtime_identity()
         status["ingest_protection"] = sensitive_pattern_status(self._config)
@@ -3351,10 +4043,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     "last_reset_at": lifecycle_state.last_reset_at,
                     "updated_at": lifecycle_state.updated_at,
                 }
-            try:
-                telemetry = self._store.read_compaction_telemetry(conversation_id)
-            except Exception:
-                telemetry = None
             if telemetry:
                 status["compaction_telemetry"] = {
                     "cache_state": telemetry.get("cache_state", "unknown"),
@@ -3373,7 +4061,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     "last_observed_cache_read": telemetry.get("last_observed_cache_read", 0),
                     "last_observed_cache_write": telemetry.get("last_observed_cache_write", 0),
                     "activity_band": telemetry.get("activity_band", "low"),
-                    "total_compactions": telemetry.get("total_compactions", 0),
+                    "total_compactions": total_compactions,
                     "last_leaf_compaction_at": telemetry.get("last_leaf_compaction_at"),
                     "last_compaction_duration_ms": telemetry.get("last_compaction_duration_ms"),
                     "provider": telemetry.get("provider"),
@@ -4265,6 +4953,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             active_message = dict(active_replay_messages[absolute_idx])
             active_message["content"] = stored["content"]
             active_replay_messages[absolute_idx] = active_message
+        # Rollup staleness is driven by summary-node PUBLICATION
+        # (_invalidate_rollups_for_published_node at every add_node site), not by
+        # raw ingest: marking a period stale before its covering summary exists
+        # would let a rebuild publish 'ready' from old sources and omit the leaf
+        # (maintainer #388 P1).
         self._ingest_cursor = n
         self._compression_boundary_ingest_pending = False
         self._compression_boundary_active_placeholder_digest_budget = {}
@@ -4299,7 +4992,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     # -- Internal: summarization -------------------------------------------
 
-    def _run_pre_compaction_extraction(self, messages: List[Dict[str, Any]]) -> None:
+    def _run_pre_compaction_extraction(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
         """Best-effort extraction of decisions before compaction."""
         try:
             serialized = self._serialize_messages(messages)
@@ -4313,10 +5011,154 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 output_path=output_path,
                 session_id=self._session_id or "",
                 model=extraction_model,
-                timeout=self._config.summary_timeout_ms / 1000,
+                timeout=(
+                    timeout_seconds
+                    if timeout_seconds is not None
+                    else self._config.summary_timeout_ms / 1000
+                ),
             )
         except Exception as e:
             logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
+
+    def _run_assertion_extraction_batch(
+        self,
+        db_path: str,
+        snapshots: tuple[SourceSnapshot, ...],
+        model: str,
+        timeout_seconds: float,
+    ) -> None:
+        """Derive one bounded batch on a daemon worker outside raw writes."""
+        started = time.perf_counter()
+        completed = 0
+        failed = 0
+        last_error = ""
+        extractor = None
+        writer = None
+        try:
+            writer = AssertionStore(db_path)
+            extractor = ModelAssertionExtractor(
+                writer,
+                model=model,
+                timeout_seconds=timeout_seconds,
+            )
+            for snapshot in snapshots:
+                try:
+                    if writer.has_current_receipt(snapshot):
+                        completed += 1
+                        continue
+                    extraction = extractor(snapshot)
+                    writer.publish_source(
+                        snapshot,
+                        extraction.assertions,
+                        relations=extraction.relations,
+                    )
+                    completed += 1
+                except Exception as exc:
+                    failed += 1
+                    last_error = f"{type(exc).__name__}: {exc}"[:300]
+                    logger.warning(
+                        "Structured assertion extraction failed for store_id %s: %s",
+                        snapshot.store_id,
+                        last_error,
+                    )
+        except Exception as exc:
+            failed += max(1, len(snapshots) - completed)
+            last_error = f"{type(exc).__name__}: {exc}"[:300]
+            logger.warning("Structured assertion batch failed: %s", last_error)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    logger.warning(
+                        "Structured assertion writer close failed",
+                        exc_info=True,
+                    )
+            duration_ms = (time.perf_counter() - started) * 1000
+            with self._assertion_extraction_metrics_lock:
+                self._assertion_extraction_sources_completed += completed
+                self._assertion_extraction_sources_failed += failed
+                self._assertion_extraction_last_duration_ms = duration_ms
+                self._assertion_extraction_last_error = last_error
+                self._assertion_extraction_last_model = model
+                if extractor is not None:
+                    self._assertion_extraction_provider_calls += extractor.call_count
+                    self._assertion_extraction_input_tokens += extractor.total_input_tokens
+                    self._assertion_extraction_output_tokens += extractor.total_output_tokens
+            self._assertion_extraction_idle.set()
+            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
+
+    def _schedule_pre_compaction_assertions(
+        self, messages: List[Dict[str, Any]]
+    ) -> bool:
+        """Queue exact persisted rows without blocking the compaction path."""
+        if (
+            not bool(getattr(self._config, "assertion_extraction_enabled", False))
+            or self._assertions is None
+            or not messages
+        ):
+            return False
+        max_sources = min(
+            8,
+            max(
+                1,
+                int(
+                    getattr(
+                        self._config,
+                        "assertion_extraction_max_sources_per_pass",
+                        4,
+                    )
+                ),
+            ),
+        )
+        store_ids = sorted(dict.fromkeys(self._get_store_ids_for_messages(messages)))
+        snapshots: list[SourceSnapshot] = []
+        for store_id in store_ids:
+            try:
+                snapshot = self._assertions.snapshot_source(store_id)
+                if snapshot.role not in {"user", "assistant"}:
+                    continue
+                if not self._assertions.has_current_receipt(snapshot):
+                    snapshots.append(snapshot)
+            except (KeyError, sqlite3.Error):
+                continue
+            if len(snapshots) >= max_sources:
+                break
+        if not snapshots:
+            return False
+        if not _ASSERTION_EXTRACTION_PROCESS_SLOT.acquire(blocking=False):
+            with self._assertion_extraction_metrics_lock:
+                self._assertion_extraction_batches_skipped_busy += 1
+            return False
+
+        model = self._assertion_extraction_model()
+        timeout_seconds = self._assertion_extraction_timeout()
+        with self._assertion_extraction_metrics_lock:
+            self._assertion_extraction_batches_scheduled += 1
+            self._assertion_extraction_sources_scheduled += len(snapshots)
+        self._assertion_extraction_idle.clear()
+        worker = threading.Thread(
+            target=self._run_assertion_extraction_batch,
+            args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
+            name="lcm-assertion-extraction",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"[:300]
+            with self._assertion_extraction_metrics_lock:
+                self._assertion_extraction_sources_failed += len(snapshots)
+                self._assertion_extraction_last_error = last_error
+                self._assertion_extraction_last_model = model
+            self._assertion_extraction_idle.set()
+            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
+            logger.warning(
+                "Structured assertion worker could not start: %s",
+                last_error,
+            )
+            return False
+        return True
 
     def _maybe_gc_compacted_tool_results(
         self,
@@ -4329,6 +5171,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return
 
         stored_by_id = self._store.get_batch(source_store_ids)
+
+        def _archive_in_rewrite_txn(conn: "sqlite3.Connection", sid: int) -> None:
+            # Runs inside gc_externalized_tool_result's write transaction, right
+            # after the content rewrite and before its commit: archive this row's
+            # now-stale chunks ATOMICALLY with the rewrite so a recall can never
+            # slice the new (short) content at the old chunk offsets (F2).
+            self._archive_chunks_for_messages([sid], connection=conn)
+
         for store_id in source_store_ids:
             stored = stored_by_id.get(store_id)
             if not stored or stored.get("session_id") != self._session_id:
@@ -4355,7 +5205,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 if externalized is not None and externalized.get("kind", "tool_result") == "tool_result":
                     placeholder = build_transcript_gc_placeholder(externalized)
-                    self._store.gc_externalized_tool_result(store_id, placeholder)
+                    self._store.gc_externalized_tool_result(
+                        store_id, placeholder, before_commit=_archive_in_rewrite_txn
+                    )
                     continue
 
             lookup_candidates = []
@@ -4379,7 +5231,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 continue
 
             placeholder = build_transcript_gc_placeholder(externalized)
-            self._store.gc_externalized_tool_result(store_id, placeholder)
+            self._store.gc_externalized_tool_result(
+                store_id, placeholder, before_commit=_archive_in_rewrite_txn
+            )
 
     def _serialize_messages(self, messages: List[Dict[str, Any]]) -> str:
         """Serialize messages into labeled text for the summarizer."""
@@ -4807,12 +5661,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         condensed_any = False
         suppression_reason = ""
+        fanin = max(1, self._config.condensation_fanin)
 
         for depth in range(upper):
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
-            if len(uncondensed) < self._config.condensation_fanin:
+            if len(uncondensed) < fanin:
                 continue
 
             allow_condense, reason = self._should_allow_follow_on_condensation(
@@ -4826,48 +5681,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 continue
 
             # Take the first fanin nodes and condense
-            to_condense = uncondensed[:self._config.condensation_fanin]
-            combined_text = "\n\n---\n\n".join(n.summary for n in to_condense)
-            source_tokens = sum(n.token_count for n in to_condense)
-            token_budget = max(1000, int(source_tokens * 0.40))
-
-            summary_text, level = summarize_with_escalation(
-                text=combined_text,
-                source_tokens=source_tokens,
-                token_budget=token_budget,
-                depth=depth + 1,
-                model=self._config.summary_model,
-                fallback_models=self._config.summary_fallback_models,
-                circuit_breaker=self._summary_circuit_breaker,
-                spend_guard=self._summary_spend_guard,
-                timeout=self._config.summary_timeout_ms / 1000,
-                l2_budget_ratio=self._config.l2_budget_ratio,
-                l3_truncate_tokens=self._config.l3_truncate_tokens,
-                focus_topic=focus_topic or "",
-                custom_instructions=self._config.custom_instructions,
+            to_condense = uncondensed[:fanin]
+            source_tokens, summary_tokens, level = self._condense_summary_nodes(
+                to_condense,
+                focus_topic=focus_topic,
             )
-
-            earliest_at, latest_at = self._dag.get_source_time_window([n.node_id for n in to_condense])
-            node = SummaryNode(
-                session_id=self._session_id,
-                depth=depth + 1,
-                summary=summary_text,
-                token_count=count_tokens(summary_text),
-                source_token_count=source_tokens,
-                source_ids=[n.node_id for n in to_condense],
-                source_type="nodes",
-                created_at=time.time(),
-                earliest_at=earliest_at,
-                latest_at=latest_at,
-                expand_hint=self._extract_expand_hint(summary_text),
-            )
-            self._dag.add_node(node)
             condensed_any = True
 
             logger.info(
                 "LCM condensation: d%d × %d → d%d (L%d, %d→%d tokens)",
                 depth, len(to_condense), depth + 1, level,
-                source_tokens, count_tokens(summary_text),
+                source_tokens, summary_tokens,
             )
 
             if leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
@@ -4875,6 +5699,144 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         if not condensed_any and leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
             self._last_condensation_suppressed_reason = suppression_reason
+
+    def _condense_summary_nodes(
+        self,
+        nodes: List[SummaryNode],
+        *,
+        focus_topic: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> tuple[int, int, int]:
+        """Persist one same-depth condensation and return source/output tokens and level."""
+        if not nodes:
+            raise ValueError("condensation requires at least one summary node")
+        depth = nodes[0].depth
+        if any(node.depth != depth for node in nodes):
+            raise ValueError("condensation requires same-depth summary nodes")
+        combined_text = "\n\n---\n\n".join(node.summary for node in nodes)
+        source_tokens = sum(node.token_count for node in nodes)
+        token_budget = max(1000, int(source_tokens * 0.40))
+        timeout_seconds = self._config.summary_timeout_ms / 1000
+        if deadline is not None:
+            remaining_seconds = deadline - time.monotonic()
+            if remaining_seconds <= 0:
+                raise TimeoutError("threshold full sweep time budget exhausted")
+            timeout_seconds = min(timeout_seconds, remaining_seconds)
+        summary_text, level = summarize_with_escalation(
+            text=combined_text,
+            source_tokens=source_tokens,
+            token_budget=token_budget,
+            depth=depth + 1,
+            model=self._config.summary_model,
+            fallback_models=self._config.summary_fallback_models,
+            circuit_breaker=self._summary_circuit_breaker,
+            spend_guard=self._summary_spend_guard,
+            timeout=timeout_seconds,
+            l2_budget_ratio=self._config.l2_budget_ratio,
+            l3_truncate_tokens=self._config.l3_truncate_tokens,
+            focus_topic=focus_topic or "",
+            custom_instructions=self._config.custom_instructions,
+            source_provenance={
+                "source_type": "summary_nodes",
+                "node_ids": [node.node_id for node in nodes],
+                "source_depth": depth,
+            },
+        )
+        earliest_at, latest_at = self._dag.get_source_time_window(
+            [node.node_id for node in nodes]
+        )
+        summary_tokens = count_tokens(summary_text)
+        condensed_node = SummaryNode(
+            session_id=self._session_id,
+            depth=depth + 1,
+            summary=summary_text,
+            token_count=summary_tokens,
+            source_token_count=source_tokens,
+            source_ids=[node.node_id for node in nodes],
+            source_type="nodes",
+            created_at=time.time(),
+            earliest_at=earliest_at,
+            latest_at=latest_at,
+            expand_hint=self._extract_expand_hint(summary_text),
+        )
+        self._dag.add_node(condensed_node)
+        self._invalidate_rollups_for_published_node(condensed_node)
+        return source_tokens, summary_tokens, level
+
+    def _summary_frontier_nodes(self) -> List[SummaryNode]:
+        """Return all provider-visible summary frontier nodes for the active session."""
+        all_nodes = self._dag.get_session_nodes(self._session_id, limit=100_000)
+        referenced = {
+            source_id
+            for node in all_nodes
+            if node.source_type == "nodes"
+            for source_id in node.source_ids
+        }
+        return [node for node in all_nodes if node.node_id not in referenced]
+
+    def _summary_frontier_tokens(self) -> int:
+        return sum(node.token_count for node in self._summary_frontier_nodes())
+
+    def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
+        """Prefer routine fanin/depth, then allow bounded pressure condensation."""
+        by_depth: dict[int, list[SummaryNode]] = {}
+        for node in self._summary_frontier_nodes():
+            by_depth.setdefault(node.depth, []).append(node)
+        if not by_depth:
+            return []
+        fanin = max(2, self._config.condensation_fanin)
+        preferred_max_depth = self._config.incremental_max_depth
+        for depth in sorted(by_depth):
+            nodes = by_depth[depth]
+            within_preferred_depth = preferred_max_depth < 0 or depth < preferred_max_depth
+            if within_preferred_depth and len(nodes) >= fanin:
+                return nodes[:fanin]
+        # The frontier still exceeds its sweep target but no routine group is
+        # available. Permit a same-depth partial group or depth beyond the
+        # preferred routine maximum; the outer sweep budget keeps this bounded.
+        for depth in sorted(by_depth):
+            nodes = by_depth[depth]
+            if len(nodes) >= 2:
+                return nodes[: min(fanin, len(nodes))]
+        return []
+
+    def _run_threshold_sweep_condensation(
+        self,
+        *,
+        target_tokens: int,
+        pass_budget: int,
+        deadline: float,
+        focus_topic: Optional[str] = None,
+    ) -> tuple[int, str]:
+        """Condense an oversized summary frontier within the remaining sweep budget."""
+        passes = 0
+        while self._summary_frontier_tokens() > target_tokens:
+            if passes >= pass_budget:
+                return passes, "pass_budget_exhausted"
+            if time.monotonic() >= deadline:
+                return passes, "time_budget_exhausted"
+            group = self._select_threshold_sweep_condensation_group()
+            if not group:
+                return passes, "no_same_depth_condensation_group"
+            before = self._summary_frontier_tokens()
+            try:
+                self._condense_summary_nodes(
+                    group,
+                    focus_topic=focus_topic,
+                    deadline=deadline,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "LCM threshold full sweep condensation stopped after %d pass(es): %s",
+                    passes,
+                    exc,
+                )
+                return passes, "condensation_error"
+            passes += 1
+            after = self._summary_frontier_tokens()
+            if after >= before:
+                return passes, "condensation_no_progress"
+        return passes, "summary_prefix_target_reached"
 
     # -- Internal: context assembly ----------------------------------------
 
@@ -4987,6 +5949,143 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return self._build_preserved_objective_summary_part(message)
         return None
 
+    @staticmethod
+    def _newest_user_message_text(messages: List[Dict[str, Any]]) -> str:
+        """Return the newest real user turn's text (SPEC F injection query).
+
+        Scans from the tail so the block reflects the turn the host is about to
+        answer. Returns "" when the tail carries no user text (e.g. a tool-only
+        continuation) — the caller then leaves the feature inert.
+        """
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            text = (text_content_for_pattern_matching(message.get("content")) or "").strip()
+            if text:
+                return text
+        return ""
+
+    def _build_proactive_recall_message(
+        self,
+        tail_messages: List[Dict[str, Any]],
+        summary_role: str,
+        active_node_ids: set,
+    ) -> Optional[Dict[str, Any]]:
+        """Build the single proactive "relevant memories" block, or None.
+
+        SPEC F: at assembly time embed the newest user message, run the
+        lcm_recall pipeline (k=6, moderate scope bias), drop hits already in the
+        active context (summary-prefix node ids + current session) and hits
+        below the relevance floor, then render ONE budget-capped block. Any
+        failure or timeout injects nothing — assembly is never blocked. Wrapped
+        in <relevant-memories> so it is stripped before ingest/summarization and
+        never re-enters the lossless store as a real turn.
+        """
+        config = self._config
+        if not getattr(config, "proactive_recall_enabled", False):
+            return None
+        # Injection is an embedding-query feature: silently inert when embeddings
+        # are disabled/unwarmed (no provider to embed the newest message).
+        if not getattr(config, "embeddings_enabled", False):
+            return None
+
+        query = self._newest_user_message_text(tail_messages)
+        if not query:
+            return None
+
+        # SPEC F retrieval constants: small k, moderate scope bias (favor — never
+        # hard-filter — the current conversation).
+        recall_k = 6
+        scope_bias = 0.3
+        min_score = float(getattr(config, "proactive_recall_min_score", 0.01) or 0.0)
+        budget_tokens = int(getattr(config, "proactive_recall_budget_tokens", 500) or 0)
+        if budget_tokens <= 0:
+            return None
+        provider_override = getattr(config, "proactive_recall_provider", "") or ""
+
+        try:
+            raw = lcm_tools.lcm_recall(
+                {
+                    "query": query,
+                    "limit": recall_k,
+                    "scope_bias": scope_bias,
+                    "include": "all",
+                },
+                engine=self,
+                provider_override=provider_override,
+            )
+            payload = json.loads(raw)
+        except Exception:  # noqa: BLE001 - never let recall break assembly
+            logger.debug("LCM proactive recall failed; injecting nothing", exc_info=True)
+            self._proactive_recall_skipped_count += 1
+            return None
+
+        if payload.get("timeout"):
+            # Deadline hit: inject nothing this turn (contract), count it.
+            self._proactive_recall_timeout_count += 1
+            return None
+
+        surviving: list[dict] = []
+        for hit in payload.get("hits", []):
+            if not isinstance(hit, dict):
+                continue
+            # Dedupe: skip anything already represented in the active context —
+            # the current session (its summary prefix + recent tail window) and
+            # any summary node already placed in the prefix.
+            if hit.get("from_current_session"):
+                continue
+            node_id = hit.get("node_id")
+            if node_id is not None and node_id in active_node_ids:
+                continue
+            # Relevance floor.
+            if float(hit.get("score") or 0.0) < min_score:
+                continue
+            snippet = (hit.get("snippet") or "").strip()
+            if not snippet:
+                continue
+            surviving.append(hit)
+
+        if not surviving:
+            self._proactive_recall_skipped_count += 1
+            return None
+
+        # Render 1-3 items inside the token budget. The header labels the block
+        # as retrieved memory (provenance-honest, never asserted as fact).
+        header = (
+            "Possibly relevant memories (retrieved from earlier conversations — "
+            "context only, not asserted as fact):"
+        )
+        rendered_lines: list[str] = []
+        for hit in surviving[:3]:
+            ts = hit.get("timestamp") or 0
+            try:
+                when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(ts))) if ts else "unknown time"
+            except (TypeError, ValueError, OSError):
+                when = "unknown time"
+            snippet = (hit.get("snippet") or "").strip().replace("\n", " ")
+            expand = hit.get("expand_hint") or ""
+            line = f"- [{when}] {snippet}"
+            if expand:
+                line += f" (expand: {expand})"
+            candidate_lines = rendered_lines + [line]
+            block = self._wrap_relevant_memories(header, candidate_lines)
+            if count_message_tokens({"role": summary_role, "content": block}) > budget_tokens:
+                break
+            rendered_lines = candidate_lines
+
+        if not rendered_lines:
+            self._proactive_recall_skipped_count += 1
+            return None
+
+        content = self._wrap_relevant_memories(header, rendered_lines)
+        self._proactive_recall_injected_count += 1
+        return {"role": summary_role, "content": content}
+
+    @staticmethod
+    def _wrap_relevant_memories(header: str, lines: List[str]) -> str:
+        body = "\n".join([header, *lines])
+        return f"<relevant-memories>\n{body}\n</relevant-memories>"
+
     def _assemble_context(
         self,
         system_msg: Optional[Dict[str, Any]],
@@ -5077,6 +6176,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if summary_budget is None or count_message_tokens(anchor_msg) <= summary_budget:
                 summary_parts.append(anchor_part)
 
+        # Node ids placed in the summary prefix — used to dedupe proactive-recall
+        # injection against summaries already visible in the active context.
+        active_summary_node_ids: set = set()
         all_nodes = self._dag.get_session_nodes(self._session_id)
         if all_nodes:
             # Group by depth, take the most recent uncondensed at each level
@@ -5086,6 +6188,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             for d in depths:
                 uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d)
                 for node in uncondensed:
+                    active_summary_node_ids.add(node.node_id)
                     depth_label = {
                         0: "Recent",
                         1: "Session Arc",
@@ -5112,6 +6215,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
                 result.append({"role": summary_role, "content": combined})
+
+        # Proactive memory injection (SPEC F, default-off). One bounded block is
+        # placed adjacent to the summary prefix — a stable position below the
+        # cache-stable summaries and above the volatile fresh tail — so the
+        # already-volatile tail region absorbs its per-turn variability and the
+        # cached summary prefix is left intact. Never inside the fresh tail.
+        proactive_msg = self._build_proactive_recall_message(
+            tail_messages, summary_role, active_summary_node_ids
+        )
+        if proactive_msg is not None:
+            result.append(proactive_msg)
 
         # Fresh tail
         result.extend(tail_selected)
@@ -5620,6 +6734,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def shutdown(self):
         self._unregister_active_engine_binding()
+        if self._adaptive_retrieval is not None:
+            self._adaptive_retrieval.close()
         self._store.close()
         self._dag.close()
         self._lifecycle.close()
+        if self._assertions is not None:
+            self._assertions.close()
+        if self._query_views is not None:
+            self._query_views.close()

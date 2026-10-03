@@ -27,6 +27,7 @@ OpenClaw. For an interactive visualization of the LCM idea, see
 - [LCM vs built-in compression](#lcm-vs-built-in-compression)
 - [Quick start](#quick-start)
 - [Commands and tools](#commands-and-tools)
+- [Recall skill and policy](#recall-skill-and-policy)
 - [Configuration](#configuration)
 - [Retrieval contract](#retrieval-contract)
 - [OpenClaw/lossless-claw import](#openclawlossless-claw-import)
@@ -77,9 +78,9 @@ Core capabilities:
 - **Summary DAG** - builds depth-aware summary nodes over compacted history
 - **Bounded recovery** - pages raw messages, child summaries, and externalized
   payloads instead of dumping everything into the prompt
-- **Agent tools** - `lcm_grep`, `lcm_load_session`, `lcm_describe`,
-  `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`, and
-  `lcm_doctor`
+- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_query_state`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
+  `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
+  and `lcm_doctor`
 - **Source-aware retrieval** - filters raw rows and summaries by descendant
   source lineage
 - **Session controls** - ignore noisy sessions or keep sessions read-only with
@@ -90,6 +91,17 @@ Core capabilities:
   tokens, passwords, and private keys before LCM stores or summarizes them
 - **Diagnostics** - runtime health, database checks, optional `/lcm` slash
   commands, backup-first repair/rotate paths
+
+Beyond the core loop, three opt-in (default-off) feature families extend LCM
+from a compression layer into a memory system: **large-output externalization
+and context-budget controls** (giant tool results move to recoverable refs
+instead of crowding the prompt), **temporal memory** (day/week/month rollups
+plus natural-time recall through `lcm_recent`), and **semantic retrieval**
+(embedding-backed `lcm_grep` semantic/hybrid modes with free-tier cloud or
+fully-local providers). See the
+[Feature overview](docs/features-overview.md) for what each family does and
+why, and [Agent configuration profiles](docs/agent-config-profiles.md) for
+copy-paste setups per agent type.
 
 ## LCM vs built-in compression
 
@@ -121,6 +133,11 @@ token estimates. `regex` is used if available to apply timeouts to message ignor
 patterns; without it, message-level regex filtering is disabled with a warning
 rather than running unbounded stdlib `re` matches.
 
+The versioned [host-owned dependency contract](docs/dependency-assurance.md)
+lists every shipped runtime import, supported host/Python versions, ownership,
+and the mechanical validation command. It is an assurance boundary, not a claim
+that the host's resolved environment is free of known vulnerabilities.
+
 ### Install the plugin
 
 Canonical install path: clone `hermes-lcm` as a general user plugin.
@@ -145,6 +162,11 @@ From an existing checkout, install a symlink:
 # Optional profile-aware install:
 HERMES_PROFILE=myprofile ./scripts/install.sh
 ```
+
+Run `scripts/install.sh` even when the checkout already lives at the canonical
+plugin path. It leaves that checkout in place and exposes the bundled
+`hermes-lcm` skill in the matching global/profile `skills/` directory. The
+installer preflights both paths and refuses conflicts before creating links.
 
 ### Activate it
 
@@ -201,15 +223,17 @@ Expected signals:
 
 - plugin list includes `hermes-lcm`
 - selected context engine is `lcm`
-- tool list includes `lcm_grep`, `lcm_load_session`, `lcm_describe`,
-  `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`, and
-  `lcm_doctor`
+- tool list includes `lcm_grep`, `lcm_recall`, `lcm_recent`,
+  `lcm_load_session`, `lcm_describe`, `lcm_expand`, `lcm_expand_query`,
+  `lcm_status`, `lcm_inspect`, and `lcm_doctor`
+- the normal available-skills index includes `hermes-lcm`; current hosts can
+  also resolve the explicit plugin-qualified skill `hermes-lcm:hermes-lcm`
 
 Typical output:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm v0.19.0 (8 tools)
+  ✓ hermes-lcm v1.0.0-rc.1 (15 tools)
 
 Provider Plugins:
   Context Engine: lcm
@@ -222,7 +246,7 @@ best-effort git identity:
 
 If startup logs say LCM tools are available through `context-engine schemas` or
 mention the `Path B fallback`, that is expected on older Hermes hosts such as
-Hermes Agent v0.16. The seven `lcm_*` tools remain available through the
+Hermes Agent v0.16. All 15 `lcm_*` tools remain available through the
 context-engine path; standalone plugin-registry registration is not required
 there.
 
@@ -248,6 +272,17 @@ If you installed a symlink from a separate checkout:
 
 Restart Hermes after updating.
 
+For the `v1.0.0-rc.1` line, take a normal backup of `lcm.db` before updating,
+then update the checkout and restart Hermes. No manual core migration or
+backfill is required: the core schema remains version 5. New assertion,
+query-view, and adaptive-retrieval state is additive, created only after the
+corresponding opt-in is enabled, and stored in the same profile database under
+named feature markers. The five new query/evidence tool schemas are visible in
+the tool list on stock installs, but automatic extraction, pre-answer evidence,
+assertion storage, query-view storage, and adaptive retrieval remain off. See
+[the operator upgrade and opt-in notes](docs/operator-guide.md#upgrade-from-v0200-or-v0210-rc2-to-v100-rc1)
+before enabling them.
+
 ## Commands and tools
 
 ### Agent tools
@@ -258,14 +293,46 @@ outside the LCM database.
 
 | Tool | Use |
 |------|-----|
-| `lcm_grep` | Search current-session raw messages and summaries. Opt into `session_scope='all'` or `session_scope='session'` for bounded archive recovery over rows already present in `lcm.db`; broader scopes return raw-message hits only. |
-| `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. Continues with `after_store_id` from `next_cursor`. |
+| `lcm_grep` | Search current-session raw messages and summaries. Opt into `content_scope='externalized'|'both'` for bounded active-session payload search, or `session_scope='all'|'session'` for bounded raw-message archive recovery; broader scopes return raw-message hits only. |
+| `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a soft current-conversation (`scope_bias`) and recency prior. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; works FTS-only when embeddings are disabled. |
+| `lcm_query_state` | Query the opt-in V4 assertion sidecar for bounded current or historical facts, preferences, recommendations, commitments, actions, and status. Every result carries an exact message ref/span/quote; conflicts stay visible. |
+| `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, ordering, and latest-state operations over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
+| `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
+| `lcm_evidence_pack` | Hydrate and validate bounded baseline exact refs in the same `lcm.db`, repair only unique in-window quote spans, preserve occurrence/observation time separation, and optionally emit an immutable canonical computation trace without prose. |
+| `lcm_retrieve` | Opt-in bounded controller for one continuous answerer tool turn. It tracks typed evidence slots, permits at most three targeted calls to existing retrieval tools, accepts only exact observed refs, caps the evidence context, and can finish through `lcm_compute`. It persists evidence views and traces, never final prose. |
+| `lcm_recent` | Retrieve recent summaries by natural UTC period, preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
+| `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. Continues with `after_store_id` from `next_cursor`; opt into exact slice refs with `include_exact_ref=true`. |
 | `lcm_describe` | Inspect the current-session DAG or preview an `externalized_ref` without loading full content. |
-| `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. Use `store_id` to fetch a single raw message from a cross-session `lcm_grep` result. |
+| `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. Use `store_id` to fetch a single raw message from a cross-session `lcm_grep` result and `include_exact_ref=true` when its returned slice must be cited or computed. |
 | `lcm_expand_query` | Answer a question using expanded current-session LCM context while returning a bounded answer. |
 | `lcm_status` | Show runtime health, context pressure, config, source lineage, and lifecycle stats. |
 | `lcm_inspect` | Read-only operator inventory for current-session lineage, frontier/fresh-tail metadata, externalized refs/readability, compaction skip/no-op reasons, and matched ignore/stateless patterns. Returns metadata only; use retrieval tools for content. |
 | `lcm_doctor` | Run database, FTS, lifecycle, config, and context-pressure diagnostics. |
+
+## Recall skill and policy
+
+Hermes-LCM ships `skills/hermes-lcm/SKILL.md` plus progressive-disclosure
+references for configuration, architecture, diagnostics, recall routing, and
+session lifecycle. The installer links that directory into the active Hermes
+profile so it appears in ordinary skill discovery. On hosts with plugin skill
+registration, it is also available explicitly as `hermes-lcm:hermes-lcm`.
+
+When LCM is the active context engine for a bound session, the plugin registers
+one deterministic `pre_llm_call` hook. Hermes injects the canonical policy into
+the current user-message context, not the system prompt, preserving the stable
+system-prompt cache prefix. The policy:
+
+- treats summaries as recall cues rather than exact proof;
+- prefers newer source-backed evidence and verifies contradictions;
+- teaches narrow FTS query construction and bounded scope selection;
+- routes current compacted, cross-conversation, and recent/time-bounded recall
+  through the appropriate existing tools;
+- does not force a tool call when the current context is already sufficient.
+
+The canonical bytes live in
+`skills/hermes-lcm/references/recall-policy.md`. Merely loading the plugin does
+not inject them when another context engine is serving the session. Older hosts
+without skill or hook registration keep their existing schema-driven behavior.
 
 ### Slash commands
 
@@ -347,6 +414,8 @@ lowercase setting names shown by each legacy variable below (for example,
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_MANUAL_COMPACTION_MAX_PASSES` | `8` | Maximum bounded leaf-summary passes for explicit manual `/compress`; manual compaction ignores the automatic pressure threshold and drains eligible backlog up to this cap |
+| `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `false` | At threshold, opt into one synchronous bounded sweep that drains chunked raw history before publishing one new active context |
+| `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Sweep-only summary-frontier target; `0` derives one `LCM_LEAF_CHUNK_TOKENS` budget |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `~/.hermes/hermes-lcm.db`. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
@@ -466,6 +535,16 @@ advertised window.
 Start with `LCM_CONTEXT_THRESHOLD`, `LCM_FRESH_TAIL_COUNT`, and large output
 externalization. Only tune leaf chunking after checking `lcm_status` and
 understanding whether your workload is dominated by huge raw backlog passes.
+
+`LCM_THRESHOLD_FULL_SWEEP_ENABLED=true` is an opt-in cache-shape policy. Once
+threshold pressure triggers compaction, the invocation keeps summarizing the
+oldest raw chunks outside the protected fresh tail even after pressure falls
+below the trigger. It then condenses the provider-visible summary frontier only
+when that frontier exceeds `LCM_SUMMARY_PREFIX_TARGET_TOKENS` (or one leaf
+budget when the target is `0`). One invocation is bounded to 12 total leaf plus
+condensation calls and 120 seconds between calls, persists each completed DAG
+pass, and publishes one newly assembled active context at the end. It is
+synchronous and independent of deferred/background maintenance.
 
 ### Cache policy boundary
 
@@ -703,6 +782,12 @@ This is a local archive migration path. It does not make LCM a general memory
 provider, and it does not change the current-session retrieval contract for
 agent tools.
 
+For databases that already contain large historical tool rows,
+`scripts/backfill_externalized_tool_outputs.py` can pre-create native recovery
+sidecars without rewriting SQLite. It is dry-run by default, writes a scrubbed
+digest/count manifest, is idempotent on repeat apply, and supports guarded
+manifest-based rollback. See the [operator guide](docs/operator-guide.md#historical-tool-output-sidecars).
+
 ## Troubleshooting
 
 ### `hermes plugins` shows `lcm (not found)` but LCM tools exist
@@ -713,9 +798,12 @@ Hermes host discovery/status mismatch, not an LCM storage or compaction failure.
 
 ### `/lcm status` looks unbound after restart
 
-After a fresh Hermes restart, `/lcm status` may show `session_id: (unbound)` or
-`threshold_tokens: (uninitialized)`. Send one normal Hermes message first, then
-run `lcm_status` or `/lcm status` again for live per-session fields.
+Compatible Hermes gateway hosts expose task-local lane metadata while
+dispatching `/lcm`. Once that lane has constructed an agent, `/lcm status`
+resolves the same active LCM runtime as `lcm_status`, including its foreground
+view while an ignored or stateless side channel is bound. Before the first
+normal message constructs an agent, or in a genuinely sessionless process,
+`session_id: (unbound)` and `threshold_tokens: (uninitialized)` remain expected.
 
 ## Architecture
 
@@ -741,6 +829,15 @@ exposes retrieval tools that can drill back into exact stored sources.
 
 ## Documentation
 
+- [Feature overview](docs/features-overview.md) — every feature family, what
+  it does, why it exists, and the switch that enables it
+- [Agent configuration profiles](docs/agent-config-profiles.md) — copy-paste
+  env profiles: coding agent, long-horizon assistant, fully-local, cost-guarded
+- [Operator guide](docs/operator-guide.md) — install, activation, full
+  configuration reference, diagnostics
+- [Retrieval tools reference](docs/retrieval-tools.md) — exact tool contracts
+- [Embeddings setup](docs/embeddings-setup.md) — free-tier and local embedding
+  providers, warmup, backfill
 - [LCM paper](https://papers.voltropy.com/LCM)
 - [Architecture diagram](docs/architecture.png)
 - [Standard compression diagram](docs/standard_compression.png)

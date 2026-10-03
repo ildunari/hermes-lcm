@@ -53,7 +53,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test dependencies
-        run: pip install pytest
+        run: pip install pytest numpy
 
       - name: Stub hermes-agent ABC
         run: |
@@ -91,6 +91,7 @@ jobs:
 
       - name: Run static validation
         run: |
+          python scripts/validate_dependency_contract.py
           python -m compileall -q .
           python -m py_compile scripts/import_lossless_claw.py
           bash -n scripts/install.sh scripts/update.sh
