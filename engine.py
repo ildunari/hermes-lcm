@@ -1276,9 +1276,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         try:
             existing = self._store.read_compaction_telemetry(conversation_id) or {}
 
-            if cache_read > 0 or cache_write > 0:
+            # Writes populate a new prefix; only reads prove cache reuse.
+            if cache_read > 0:
                 cache_state = "hot"
-            elif self.cache_metrics_available:
+            elif self.cache_metrics_available or cache_write > 0:
                 cache_state = "cold"
             else:
                 cache_state = "unknown"
@@ -4921,41 +4922,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             source=self._session_platform,
             conversation_id=self._conversation_id,
         )
-        # A user row that was current on the previous call becomes historical
-        # once a later user turn arrives. Re-project from durable rows so the
-        # cached active prefix does not keep that older oversized payload inline.
-        externalization_threshold = max(
-            1,
-            int(getattr(self._config, "large_output_externalization_threshold_chars", 0) or 0),
-        )
-        historical_cached_users = [
-            absolute_idx
-            for absolute_idx, original_msg in enumerate(messages[:cursor])
-            if (
-                str(original_msg.get("role") or "") == "user"
-                and absolute_idx != latest_user_index
-                and len(normalize_content_value(original_msg.get("content")) or "")
-                > externalization_threshold
-            )
-        ] if getattr(self._config, "large_output_externalization_enabled", False) else []
-        store_ids = (
-            self._get_store_id_map_for_messages(messages)
-            if historical_cached_users
-            else {}
-        )
-        for absolute_idx in historical_cached_users:
-            original_msg = messages[absolute_idx]
-            store_id = store_ids.get(id(original_msg))
-            stored = self._store.get(store_id) if store_id is not None else None
-            if not stored or not self._protected_message_uses_raw_payload_active_stub(stored):
-                continue
-            if active_replay_messages is replay_messages:
-                active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
-                    replay_messages
-                )
-            active_message = dict(active_replay_messages[absolute_idx])
-            active_message["content"] = stored["content"]
-            active_replay_messages[absolute_idx] = active_message
+        # Stored user payloads may be externalized, but an already-sent user
+        # prefix must stay byte-stable when a later turn arrives. Only pressure
+        # compaction may replace that prefix with summaries or retrieval refs.
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists
