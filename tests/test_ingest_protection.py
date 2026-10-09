@@ -1757,7 +1757,10 @@ def _create_lossless_source(db_path: Path):
         conn.close()
 
 
-def test_import_lossless_claw_externalizes_legacy_data_uri_content(tmp_path):
+def test_import_lossless_claw_externalizes_legacy_data_uri_content(tmp_path, monkeypatch):
+    # Exercise inline protection independently of the operator's whole-message
+    # externalization setting. Otherwise the recovered payload's scope varies.
+    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED", "false")
     importer = _load_importer_module()
     source_db = tmp_path / "source.db"
     target_db = tmp_path / "target.db"
@@ -1796,9 +1799,11 @@ def test_import_lossless_claw_externalizes_legacy_data_uri_content(tmp_path):
     engine.on_session_start("openclaw-lcm:agent:repro:legacy-session", platform="import", context_length=200_000)
     expanded = _expand_ref(engine, ref)
     assert expanded["content"] == DATA_URI
+    engine.shutdown()
 
 
 def test_import_lossless_claw_respects_externalization_path_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED", "false")
     importer = _load_importer_module()
     source_db = tmp_path / "source.db"
     target_db = tmp_path / "target.db"
@@ -1830,6 +1835,7 @@ def test_import_lossless_claw_respects_externalization_path_env(tmp_path, monkey
     engine.on_session_start("openclaw-lcm:agent:repro:legacy-session", platform="import", context_length=200_000)
     expanded = _expand_ref(engine, ref)
     assert expanded["content"] == DATA_URI
+    engine.shutdown()
 
 
 def test_store_id_expand_never_returns_raw_historical_tool_calls(tmp_path):

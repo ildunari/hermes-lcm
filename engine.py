@@ -502,6 +502,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.last_reasoning_tokens = 0
         self.cache_metrics_available = False
         self.compression_count = 0
+        # A detached host worker and its successor must not mutate one engine
+        # concurrently. Cancellation checks are attempt-local, not overwritten
+        # when the host installs the successor's callback on the shared engine.
+        self._compaction_run_lock = threading.RLock()
+        self._compaction_attempt_context = threading.local()
         # Distinguishes this reset-scoped process counter from overlapping or
         # previous runtimes that write the same conversation telemetry row.
         self._compaction_telemetry_counter_epoch = uuid.uuid4().hex
@@ -5515,7 +5520,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         Raw store and DAG history remain lossless. This guardrail only sanitizes
         the active context emitted back to providers, where assistant tool calls
         must be followed immediately by their contiguous tool results. Late,
-        duplicate, out-of-order, and orphan tool results are dropped; missing
+        duplicate and orphan tool results are dropped; contiguous parallel
+        results are reordered by call ID without losing payloads. Missing
         direct results get synthetic stubs.
         """
         sanitized: List[Dict[str, Any]] = []
@@ -5540,20 +5546,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if call_id
                 ]
 
-                for expected_id in expected_ids:
-                    matched_direct_result = False
-                    while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
-                        next_msg = messages[i + 1]
-                        next_id = str(next_msg.get("tool_call_id") or "").strip()
-                        if next_id == expected_id:
-                            sanitized.append(next_msg)
-                            i += 1
-                            matched_direct_result = True
-                            break
+                direct_results = {}
+                expected_set = set(expected_ids)
+                while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
+                    i += 1
+                    next_msg = messages[i]
+                    next_id = str(next_msg.get("tool_call_id") or "").strip()
+                    if next_id in expected_set and next_id not in direct_results:
+                        direct_results[next_id] = next_msg
+                    else:
                         dropped_tool_results += 1
-                        i += 1
 
-                    if not matched_direct_result and insert_missing_tool_stubs:
+                for expected_id in expected_ids:
+                    if expected_id in direct_results:
+                        sanitized.append(direct_results[expected_id])
+                    elif insert_missing_tool_stubs:
                         sanitized.append({
                             "role": "tool",
                             "content": "[Result from earlier conversation — see context summary above]",
@@ -5561,9 +5568,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         })
                         inserted_stub_results += 1
 
-                while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
-                    dropped_tool_results += 1
-                    i += 1
 
             i += 1
 
@@ -5626,7 +5630,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # the deepest existing node + 1, so condensation can always
         # create the next depth level.
         if max_depth < 0:
-            all_nodes = self._dag.get_session_nodes(self._session_id)
+            all_nodes = self._summary_frontier_nodes()
             upper = (max(n.depth for n in all_nodes) + 1) if all_nodes else 1
         else:
             upper = max_depth
@@ -5731,20 +5735,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             latest_at=latest_at,
             expand_hint=self._extract_expand_hint(summary_text),
         )
+        self._check_compaction_cancelled()
         self._dag.add_node(condensed_node)
         self._invalidate_rollups_for_published_node(condensed_node)
         return source_tokens, summary_tokens, level
 
     def _summary_frontier_nodes(self) -> List[SummaryNode]:
         """Return all provider-visible summary frontier nodes for the active session."""
-        all_nodes = self._dag.get_session_nodes(self._session_id, limit=100_000)
-        referenced = {
-            source_id
-            for node in all_nodes
-            if node.source_type == "nodes"
-            for source_id in node.source_ids
-        }
-        return [node for node in all_nodes if node.node_id not in referenced]
+        return self._dag.get_session_frontier(self._session_id)
 
     def _summary_frontier_tokens(self) -> int:
         return sum(node.token_count for node in self._summary_frontier_nodes())
@@ -6151,14 +6149,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Node ids placed in the summary prefix — used to dedupe proactive-recall
         # injection against summaries already visible in the active context.
         active_summary_node_ids: set = set()
-        all_nodes = self._dag.get_session_nodes(self._session_id)
+        all_nodes = self._summary_frontier_nodes()
         if all_nodes:
             # Group by depth, take the most recent uncondensed at each level
             # For active context, we want the highest-level summaries
             # that haven't been condensed into even higher levels
             depths = sorted(set(n.depth for n in all_nodes), reverse=True)
             for d in depths:
-                uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d)
+                uncondensed = [node for node in all_nodes if node.depth == d]
                 for node in uncondensed:
                     active_summary_node_ids.add(node.node_id)
                     depth_label = {

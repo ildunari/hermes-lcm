@@ -31,7 +31,7 @@ def test_long_active_instructions_remain_inline_with_externalized_storage(tmp_pa
         engine.shutdown()
 
 
-def test_only_latest_user_instruction_remains_inline_across_compress_calls(tmp_path):
+def test_sent_user_instruction_remains_inline_until_pressure_compaction(tmp_path):
     engine = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "lcm.db"),
         large_output_externalization_enabled=True,
@@ -56,7 +56,8 @@ def test_only_latest_user_instruction_remains_inline_across_compress_calls(tmp_p
         second_messages = [*first_messages, {"role": "assistant", "content": "Working."}, {"role": "user", "content": latest}]
         second = engine.compress(second_messages)
         assert second[0]["content"].startswith("[Externalized payload:")
-        assert second[2]["content"].startswith("[Externalized payload:")
+        assert second[2]["content"] == recovery
+        assert second[:len(first)] == first  # already-sent prefix remains stable
         assert second[-1]["content"] == latest
 
         repeated = engine.compress(second_messages)

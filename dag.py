@@ -526,6 +526,25 @@ class SummaryDAG:
             samples[int(depth)] = [self._row_to_node(row) for row in rows]
         return samples
 
+    def get_session_frontier(self, session_id: str) -> List[SummaryNode]:
+        """Enumerate the complete visible frontier, not a retrieval sample.
+
+        Budgeting belongs to context assembly. A convenience LIMIT here can
+        hide the newest summaries before the assembler even sees them.
+        """
+        with self._db_lock:
+            rows = self._conn.execute(
+                """SELECT n.* FROM summary_nodes n
+                   WHERE n.session_id = ? AND n.node_id NOT IN (
+                       SELECT refs.value FROM summary_nodes p,
+                       json_each(p.source_ids) refs
+                       WHERE p.session_id = ? AND p.source_type = 'nodes'
+                   )
+                   ORDER BY n.depth, n.created_at, n.node_id""",
+                (session_id, session_id),
+            ).fetchall()
+        return [self._row_to_node(row) for row in rows]
+
     def get_uncondensed_at_depth(self, session_id: str, depth: int,
                                   limit: int = 100) -> List[SummaryNode]:
         """Get nodes at a depth that haven't been condensed yet.

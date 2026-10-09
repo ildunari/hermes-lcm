@@ -1,8 +1,7 @@
 # Tooling configuration for the hermes-lcm plugin.
 #
-# This file exists only to pin lint settings so `ruff` behaves identically
-# locally and in CI. It intentionally declares no [build-system] or project
-# metadata: the plugin is installed via scripts/install.sh, not pip.
+# This file pins lint settings and includes metadata for the host package
+# manager. The plugin remains source-installed, not an independent pip build.
 
 [tool.ruff]
 # Match the oldest runtime CI exercises; keeps lint aligned with the 3.11 leg.
@@ -26,6 +25,6 @@ ignore = [
 # fails and Hermes disables the plugin. No build-system, no dependencies.
 [project]
 name = "hermes-lcm"
-version = "0.19.0"
+version = "1.0.0rc1"
 requires-python = ">=3.11"
 dependencies = []

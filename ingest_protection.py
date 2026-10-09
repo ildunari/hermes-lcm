@@ -1682,6 +1682,14 @@ def _extract_unescaped_externalized_payload_refs(text: str, *, ignore_quoted_spa
             ref = match.group(1).strip()
             if not _is_basename_ref(ref):
                 continue
+            # Assertion explanations contain reprs of test data, not live refs.
+            # Terminal JSON can contain escaped rather than literal newlines.
+            escaped_newline = text.rfind("\\n", 0, match.start())
+            line_start = max(text.rfind("\n", 0, match.start()) + 1,
+                             escaped_newline + 2 if escaped_newline >= 0 else 0)
+            before = text[line_start:match.start()]
+            if re.match(r"E\s+\+\s+where\b", before) and re.search(r"(?:=|where)\s+\\*['\"]", before):
+                continue
             if _looks_like_example_payload_ref(ref) and _is_escaped_placeholder_example(text, match.start()):
                 continue
             if (
@@ -1745,8 +1753,10 @@ def _refs_for_externalized_integrity_scan(value: str, *, role: str, field: str) 
                 _append_unique_refs(refs, _extract_unescaped_externalized_payload_refs(nested, ignore_quoted_spans=True))
         return refs
     if role == "tool":
-        refs = _extract_unescaped_externalized_payload_refs(value)
         parsed = _maybe_parse_json_string(value)
+        # Scan decoded values once; serialized JSON can reintroduce examples
+        # that the decoded scan correctly rejects.
+        refs = [] if parsed is not None else _extract_unescaped_externalized_payload_refs(value)
         if parsed is not None:
             for nested in _walk_string_values(parsed):
                 nested_stripped = nested.strip()

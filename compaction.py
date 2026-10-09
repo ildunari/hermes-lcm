@@ -391,22 +391,59 @@ class CompactionMixin:
                     break
         return selected
 
+    def _check_compaction_cancelled(self) -> None:
+        """Reject cancelled or superseded work before publishing derived state.
+
+        This is cooperative containment, not a cross-database host transaction:
+        already committed immutable nodes remain recoverable if cancellation
+        arrives after publication. Raw source rows are never rolled back.
+        """
+        check = getattr(self._compaction_attempt_context, "cancel_check",
+                        getattr(self, "_compression_cancelled_check", None))
+        cancelled = callable(check) and check()
+        try:
+            from agent.conversation_compression import _caller_attempt_is_current
+        except ImportError:
+            pass  # Older hosts have no attempt-generation contract.
+        else:
+            cancelled = cancelled or not _caller_attempt_is_current(self)
+        if cancelled:
+            from agent.auxiliary_client import AuxiliaryExplicitCancellation
+            raise AuxiliaryExplicitCancellation()
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
+        context = self._compaction_attempt_context
+        had_previous_check = hasattr(context, "cancel_check")
+        previous_check = getattr(context, "cancel_check", None)
+        context.cancel_check = getattr(self, "_compression_cancelled_check", None)
+        acquired = False
         try:
-            return self._compress_impl(
-                messages,
-                current_tokens=current_tokens,
-                focus_topic=focus_topic,
-                force=force,
-            )
-        except BaseException:
-            self._last_compression_status = "error"
-            self._last_compression_noop_reason = ""
-            raise
+            while not acquired:
+                self._check_compaction_cancelled()
+                acquired = self._compaction_run_lock.acquire(timeout=0.05)
+            try:
+                self._check_compaction_cancelled()
+                return self._compress_impl(
+                    messages,
+                    current_tokens=current_tokens,
+                    focus_topic=focus_topic,
+                    force=force,
+                )
+            except BaseException:
+                self._last_compression_status = "error"
+                self._last_compression_noop_reason = ""
+                raise
+        finally:
+            if had_previous_check:
+                context.cancel_check = previous_check
+            else:
+                del context.cancel_check
+            if acquired:
+                self._compaction_run_lock.release()
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
@@ -840,6 +877,7 @@ class CompactionMixin:
                 latest_at=latest_at,
                 expand_hint=self._extract_expand_hint(summary_text),
             )
+            self._check_compaction_cancelled()
             self._dag.add_node(node)
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)

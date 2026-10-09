@@ -509,6 +509,8 @@ class MessageStore:
                      source: str = "",
                      conversation_id: str = "") -> List[int]:
         """Persist multiple messages in one transaction. Returns store_ids."""
+        if token_estimates is not None and len(token_estimates) != len(messages):
+            raise ValueError("token_estimates must contain one estimate per message")
         protected_messages = protect_messages_for_ingest(
             messages,
             config=self._ingest_protection_config,
@@ -537,6 +539,8 @@ class MessageStore:
         """
         if token_estimates is None:
             token_estimates = [0] * len(messages)
+        elif len(token_estimates) != len(messages):
+            raise ValueError("token_estimates must contain one estimate per message")
 
         ids = []
         with self._write_lock, self._conn:
