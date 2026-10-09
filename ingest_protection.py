@@ -117,6 +117,13 @@ _INGEST_PLACEHOLDER_RE = re.compile(r"\[Externalized LCM ingest payload:.*?;\s*r
 _EXTERNALIZED_PAYLOAD_PLACEHOLDER_RE = re.compile(
     r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
 )
+# Diagnostic matching must not join an incomplete quoted header to a later
+# real marker in an escaped traceback. Preserve bracketed field paths, but
+# never cross the start of another externalized placeholder.
+_INTEGRITY_PLACEHOLDER_PATTERNS = (
+    re.compile(r"\[Externalized LCM ingest payload:(?:(?!\[(?:Externalized|GC'd externalized)).)*?;\s*ref=([^;\]\s]+)\]"),
+    re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):(?:(?!\[(?:Externalized|GC'd externalized)).)*?;\s*ref=([^;\]\s]+)\]"),
+)
 _PERSISTED_OUTPUT_TAG = "<persisted-output>"
 _PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
 _PERSISTED_OUTPUT_SAVED_TO_RE = re.compile(r"^Full output saved to:\s*(?P<path>.+?)\s*$", re.MULTILINE)
@@ -1677,7 +1684,7 @@ def _looks_like_example_payload_ref(ref: str) -> bool:
 
 def _extract_unescaped_externalized_payload_refs(text: str, *, ignore_quoted_spans: bool = False) -> list[str]:
     refs: list[str] = []
-    for pattern in (_INGEST_PLACEHOLDER_RE, _EXTERNALIZED_PAYLOAD_PLACEHOLDER_RE):
+    for pattern in _INTEGRITY_PLACEHOLDER_PATTERNS:
         for match in pattern.finditer(text):
             ref = match.group(1).strip()
             if not _is_basename_ref(ref):

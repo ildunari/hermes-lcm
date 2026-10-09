@@ -112,10 +112,14 @@ def test_malformed_null_parent_does_not_hide_unrelated_frontier(engine):
 
 
 @pytest.mark.parametrize("encoded", [False, True])
-def test_integrity_ignores_pytest_repr_but_keeps_real_nested_refs(encoded):
+@pytest.mark.parametrize("escaped_newlines", [False, True])
+def test_integrity_ignores_pytest_repr_but_keeps_real_nested_refs(encoded, escaped_newlines):
     ref = "20260908_213843_ingest_payload_content_36ed5b3ca06a_18d37646c4fe8248.json"
     placeholder = f"[Externalized LCM ingest payload: kind=ingest_payload; field=content; ref={ref}]"
-    log = "E    +  where 'see image " + placeholder + "'.startswith = assertion\n"
+    log = "assert content.startswith('[Externalized payload: kind=media_payload;')\n"
+    log += "E    +  where 'see image " + placeholder + "'.startswith = assertion\n"
+    if escaped_newlines:
+        log = log.replace("\n", "\\n")
     if encoded:
         log = json.dumps({"output": log, "exit_code": 1})
     assert _refs_for_externalized_integrity_scan(log, role="tool", field="content") == []

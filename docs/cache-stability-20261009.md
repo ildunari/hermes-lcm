@@ -20,11 +20,13 @@ Candidate includes previously unlanded 7cf649c (cached user replay + read/write 
 
 Interpreter: existing host PM test environment; isolated HERMES_HOME and TMPDIR under coding scratch. Missing NumPy supplied only from isolated audit venv (numpy 2.5.3); no live runtime environment changed.
 
-Full plugin suite after NULL-lineage hardening: 3084 passed, 2 skipped, 12 xfailed, 1651 warnings in 105.88s. Focused main engine/contract/new-boundary suite: 862 passed, 1 skipped. Ruff changed Python and git diff --check pass. Dependency validator passes. Relevant stock-host compaction ownership/rotation/cache tests: 146 passed in 141.16s; import hermes_bootstrap before pytest installs its real-home guard, since source-install dependency activation legitimately reads the install manifest. No guard was disabled.
+Full plugin suite after NULL-lineage and escaped-traceback hardening: 3086 passed, 2 skipped, 12 xfailed, 1651 warnings in 101.19s. Focused main engine/contract/new-boundary suite: 862 passed, 1 skipped. Ruff changed Python and git diff --check pass. Dependency validator passes. Relevant stock-host compaction ownership/rotation/cache tests: 146 passed in 141.16s; import hermes_bootstrap before pytest installs its real-home guard, since source-install dependency activation legitimately reads the install manifest. No guard was disabled.
 
 Integrated review approved 693cf91785c2fdeddc41ab7f6d33ab3231734f43 with no new P0/P1. Its additional malformed NULL-lineage finding was reproduced in a failing fixture and repaired with integer-typed, higher-depth, session-scoped NOT EXISTS reads for both frontier and routine condensation; this also avoids self/same-depth suppression. The post-review SQL-only delta has its own closure review before landing.
 
-All probes use scratch databases. No live DB/config cleanup, index deletion, GC activation, provider cache/billing measurement, service restart, or public push was performed at this checkpoint.
+All probes use scratch databases except the explicit read-only diagnostic A/B. On the real coding LCM DB, mode=ro plus PRAGMA query_only=ON: baseline counted 9687 existing refs and 1 false missing ref; final scanner counted the same 9687 existing refs and 0 missing. An incomplete quoted header in escaped test output could span to a later marker, so diagnostic-only regexes now stop at the next marker boundary. Four encoding/newline variants reproduce and cover it. No DB/config cleanup, index deletion, GC activation, provider cache/billing measurement, service restart, or public push was performed at this checkpoint.
+
+Activation gate: official restart helper busy snapshot refuses because native Desktop maintenance health is unavailable/invalid. Public /api/health is reachable on 9119/9120 but has no native maintenance counters/identity; the legacy root gateway_state observation is stale. Do not force-restart active owners or weaken the fail-closed guard to activate a caching patch.
 
 ## Deliberate limitation
 
