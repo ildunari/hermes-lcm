@@ -535,10 +535,12 @@ class SummaryDAG:
         with self._db_lock:
             rows = self._conn.execute(
                 """SELECT n.* FROM summary_nodes n
-                   WHERE n.session_id = ? AND n.node_id NOT IN (
-                       SELECT refs.value FROM summary_nodes p,
+                   WHERE n.session_id = ? AND NOT EXISTS (
+                       SELECT 1 FROM summary_nodes p,
                        json_each(p.source_ids) refs
-                       WHERE p.session_id = ? AND p.source_type = 'nodes'
+                       WHERE p.session_id = ? AND p.depth > n.depth
+                       AND p.source_type = 'nodes' AND refs.type = 'integer'
+                       AND refs.value = n.node_id
                    )
                    ORDER BY n.depth, n.created_at, n.node_id""",
                 (session_id, session_id),
@@ -556,10 +558,11 @@ class SummaryDAG:
             rows = self._conn.execute(
                 """SELECT n.* FROM summary_nodes n
                    WHERE n.session_id = ? AND n.depth = ?
-                   AND n.node_id NOT IN (
-                       SELECT json_each.value FROM summary_nodes p,
-                       json_each(p.source_ids)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM summary_nodes p,
+                       json_each(p.source_ids) refs
                        WHERE p.session_id = ? AND p.depth > ? AND p.source_type = 'nodes'
+                       AND refs.type = 'integer' AND refs.value = n.node_id
                    )
                    ORDER BY n.created_at LIMIT ?""",
                 (session_id, depth, session_id, depth, limit),

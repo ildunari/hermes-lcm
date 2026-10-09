@@ -99,6 +99,18 @@ def test_batch_none_estimates_preserves_all_messages(engine):
     assert len(engine._store.append_batch(engine._session_id, messages)) == 2
 
 
+def test_malformed_null_parent_does_not_hide_unrelated_frontier(engine):
+    leaf = SummaryNode(session_id=engine._session_id, depth=0, summary="NULL_CANARY_END",
+                       token_count=2, source_ids=[], source_type="messages")
+    engine._dag.add_node(leaf)
+    malformed = SummaryNode(session_id=engine._session_id, depth=1, summary="malformed parent",
+                            token_count=2, source_ids=[None], source_type="nodes")
+    engine._dag.add_node(malformed)
+    assert {node.node_id for node in engine._summary_frontier_nodes()} == {leaf.node_id, malformed.node_id}
+    result = engine._assemble_context(None, [{"role": "user", "content": "Current turn"}])
+    assert any("NULL_CANARY_END" in row.get("content", "") for row in result)
+
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_integrity_ignores_pytest_repr_but_keeps_real_nested_refs(encoded):
     ref = "20260908_213843_ingest_payload_content_36ed5b3ca06a_18d37646c4fe8248.json"
