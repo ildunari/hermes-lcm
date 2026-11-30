@@ -79,6 +79,14 @@ def _chmod_sqlite_artifact_at(
         expected = None
     if expected is not None:
         _validate_sqlite_artifact(path, expected)
+        if stat.S_IMODE(expected.st_mode) & 0o077 == 0:
+            # Already private: do not open it. POSIX fcntl locks belong to the
+            # process, and closing *any* descriptor for the inode drops every
+            # lock this process's live SQLite connections hold on it. Another
+            # process then believes it is the last connection, checkpoints and
+            # unlinks the WAL while this process keeps writing to the orphan,
+            # which corrupts the database (Studio gpt lcm.db, Nov 2026).
+            return True
 
     flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
