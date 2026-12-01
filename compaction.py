@@ -144,15 +144,26 @@ class CompactionMixin:
                 # summary hundreds of thousands of tokens before the configured
                 # threshold. At/over threshold the host calls compress()
                 # directly, without this preflight-only flag.
-                if (
-                    not force_overflow_requested
-                    and (
-                        self._compression_boundary_cooldown_active()
-                        or self.threshold_tokens <= 0
+                # Sub-threshold deferred maintenance is the exception: the same
+                # history without a replay diff would already request it below,
+                # so a deterministic cleanup (for example a sensitive-redaction
+                # marker) must not suppress that already-due compaction.
+                if not force_overflow_requested:
+                    if self._compression_boundary_cooldown_active():
+                        self._preflight_cleanup_only = True
+                    elif (
+                        self.threshold_tokens <= 0
                         or max(rough, replay_rough) < self.threshold_tokens
-                    )
-                ):
-                    self._preflight_cleanup_only = True
+                    ):
+                        self._refresh_raw_backlog_debt(
+                            replay_messages,
+                            observed_tokens=replay_rough,
+                        )
+                        if not self._should_run_deferred_maintenance(
+                            replay_messages,
+                            observed_tokens=replay_rough,
+                        ):
+                            self._preflight_cleanup_only = True
                 return self._mark_preflight_compression_requested()
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()

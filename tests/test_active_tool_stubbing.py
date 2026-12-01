@@ -393,6 +393,32 @@ def test_flag_off_replay_cleanup_preflight_outranks_boundary_cooldown(
     assert engine._preflight_cleanup_only is True
 
 
+@pytest.mark.parametrize("maintenance_due", [False, True], ids=["cleanup_only", "maintenance_due"])
+def test_subthreshold_replay_cleanup_keeps_already_due_deferred_maintenance(
+    make_engine,
+    monkeypatch,
+    maintenance_due,
+):
+    """A replay cleanup must not suppress deferred maintenance that is already due.
+
+    Without the replay diff, sub-threshold preflight would request compression
+    for due deferred maintenance; a deterministic cleanup such as a sensitive
+    redaction marker must not downgrade that to a cleanup-only pass.
+    """
+    engine = make_engine(large_output_active_replay_stubbing_enabled=False)
+    engine.threshold_tokens = 100_000
+    messages, cleanup_messages = externalized_raw_cleanup_messages()
+    monkeypatch.setattr(engine, "_ingest_messages", lambda _messages: cleanup_messages)
+    monkeypatch.setattr(
+        engine,
+        "_should_run_deferred_maintenance",
+        lambda _messages, *, observed_tokens=None: maintenance_due,
+    )
+
+    assert engine.should_compress_preflight(messages) is True
+    assert engine._preflight_cleanup_only is (not maintenance_due)
+
+
 def test_flag_off_replay_cleanup_cooldown_publishes_without_summary_llm(
     make_engine,
     monkeypatch,
