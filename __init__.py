@@ -405,7 +405,9 @@ def register(ctx):
         from hermes_constants import get_hermes_home
         hermes_home = str(get_hermes_home())
     except Exception:
-        hermes_home = os.path.expanduser("~/.hermes")
+        # Outside a Hermes host (isolated tests, scripts) HERMES_HOME still names the profile;
+        # ignoring it would silently write into the real ~/.hermes/lcm.db.
+        hermes_home = os.environ.get("HERMES_HOME", "").strip() or os.path.expanduser("~/.hermes")
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
 
