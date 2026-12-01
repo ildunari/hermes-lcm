@@ -889,6 +889,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return Path(self._config.database_path)
         if hermes_home:
             return Path(hermes_home) / "lcm.db"
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if env_home:
+            return Path(env_home).expanduser() / "lcm.db"
         return Path.home() / ".hermes" / "lcm.db"
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:

@@ -258,6 +258,23 @@ def test_plugin_manifest_lists_all_registered_tools():
         assert f"  - {tool_name}\n" in manifest
 
 
+def test_register_without_hermes_constants_honors_hermes_home(tmp_path, monkeypatch):
+    """Outside a Hermes host, HERMES_HOME (not the real ~/.hermes) must own lcm.db."""
+    fake_user_home = tmp_path / "user-home"
+    fake_user_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_user_home))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)  # import raises ImportError
+    engine = _register_plugin_engine("hermes_lcm_home_fallback")
+    try:
+        assert Path(engine._store.db_path) == tmp_path / "profile" / "lcm.db"
+        assert not (fake_user_home / ".hermes").exists()
+        assert engine._resolve_db_path("") == tmp_path / "profile" / "lcm.db"
+    finally:
+        engine.shutdown()
+
+
 def test_normal_plugin_registration_uses_context_settings_and_owned_hook(
     tmp_path, monkeypatch
 ):
