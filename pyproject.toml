@@ -1,7 +1,22 @@
 # Tooling configuration for the hermes-lcm plugin.
 #
-# This file pins lint settings and includes metadata for the host package
-# manager. The plugin remains source-installed, not an independent pip build.
+# This file pins lint settings so `ruff` behaves identically locally and in
+# CI. It intentionally declares no [build-system]: the plugin is installed via
+# scripts/install.sh, not pip.
+#
+# The minimal [project] table below is required because the Hermes package
+# manager treats every enabled plugin that ships a pyproject.toml as a uv
+# workspace member. uv rejects a [project] table without `version`, so the
+# whole `uv lock` fails and the plugin gets dropped from the environment.
+# Without a build backend the member is metadata-only (virtual): Hermes
+# rewrites `name` to a per-profile key, and `version` is a placeholder that
+# never has to track plugin.yaml.
+
+[project]
+name = "hermes-lcm"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = []
 
 [tool.ruff]
 # Match the oldest runtime CI exercises; keeps lint aligned with the 3.11 leg.
@@ -20,11 +35,3 @@ ignore = [
     "E402",
 ]
 
-# Minimal metadata-only project table. Stock Hermes' package manager treats a plugin
-# pyproject as a uv workspace member and needs [project].version; without it `uv lock`
-# fails and Hermes disables the plugin. No build-system, no dependencies.
-[project]
-name = "hermes-lcm"
-version = "1.0.0rc1"
-requires-python = ">=3.11"
-dependencies = []
