@@ -658,7 +658,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._session_end_evidence: _SessionEndEvidence | None = None
         self._session_end_preflight: tuple[object, _SessionEndEvidence] | None = None
         self._session_end_compaction_pending: tuple[_NativeSaveAttempt, _SessionEndEvidence] | None = None
+        # Set by compress(); lets the host's in-place compaction session-end
+        # flush of the pre-compaction list skip rows compress() stored (#645).
+        self._compress_boundary_marker: dict[str, Any] | None = None
         self._ingest_cursor_needs_reconcile = False
+        # When multiset reconciliation runs, it returns cursor=0 (there is no
+        # contiguous prefix to advance) and records the exact incoming indexes
+        # that are genuinely new.  _ingest_messages consumes and clears this on
+        # the same call.
+        self._reconcile_multiset_persist_indices: list[int] | None = None
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
             "reason": "not run",
@@ -3888,10 +3896,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
                     # that must not wait through SQLite's normal busy timeout.
-                    if bound:
-                        self._ingest_messages(messages, _on_close_accounted=account_raw)
-                    else:
-                        self._ingest_messages(messages)
+                    boundary_cursor = self._take_compress_boundary_flush_cursor(session_id, messages)
+                    if boundary_cursor is not None:
+                        # In-place compaction boundary: compress() already
+                        # stored this exact pre-compaction list.  Flush it as
+                        # fully ingested, then restore compress()'s cursor for
+                        # the shorter list the host continues with (#645).
+                        self._ingest_cursor = len(messages)
+                    try:
+                        if bound:
+                            self._ingest_messages(messages, _on_close_accounted=account_raw)
+                        else:
+                            self._ingest_messages(messages)
+                    finally:
+                        if boundary_cursor is not None:
+                            self._ingest_cursor = boundary_cursor
                     raw_ok = False
                     raw_committed = False
                     if raw_completion is not None and binding_matches():
@@ -5043,6 +5062,43 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         _SAVE_PREFLIGHT_TICKET.set(ticket)
         self._session_end_preflight = ticket, evidence
 
+    def _take_compress_boundary_flush_cursor(
+        self,
+        session_id: str,
+        messages: List[Dict[str, Any]],
+    ) -> int | None:
+        """Return compress()'s cursor when this session end flushes its exact input.
+
+        One-shot.  Only matches when the bound session, conversation, list
+        length and last message identity equal what compress() consumed and
+        nothing was ingested since; anything else takes the normal flush.
+        """
+        marker = self._compress_boundary_marker
+        self._compress_boundary_marker = None
+        if not marker or self._ingest_cursor_needs_reconcile:
+            return None
+        if not (session_id and session_id == self._session_id == marker.get("session_id")):
+            return None
+        if marker.get("conversation_id") != self._conversation_id:
+            return None
+        if len(messages) != marker.get("input_len") or not messages:
+            return None
+        cursor_after = marker.get("cursor_after")
+        if not isinstance(cursor_after, int) or cursor_after != self._ingest_cursor:
+            return None
+        try:
+            if self._message_replay_identity(messages[-1]) != marker.get("input_last_identity"):
+                return None
+        except Exception:  # pragma: no cover - defensive only
+            return None
+        logger.debug(
+            "LCM treated in-place compaction session-end flush as already stored: session=%s messages=%d cursor=%d",
+            session_id,
+            len(messages),
+            cursor_after,
+        )
+        return cursor_after
+
     def _take_session_end_preflight(self, messages: list[dict[str, Any]]) -> _NativeSaveAttempt | None:
         handoff = self._session_end_preflight
         if handoff is None or handoff[0] is not _SAVE_PREFLIGHT_TICKET.get():
@@ -5282,8 +5338,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._session_id, cursor, n,
         )
 
-        new_messages = replay_messages[cursor:] if cursor < n else []
-        original_new_messages = messages[cursor:] if cursor < n else []
+        pending_persist_indices = self._reconcile_multiset_persist_indices
+        self._reconcile_multiset_persist_indices = None
+        if pending_persist_indices is None:
+            new_message_indices = list(range(cursor, n))
+        else:
+            # Multiset reconciliation selected non-prefix messages: persist
+            # only those, in incoming order.  Everything else in the replay is
+            # already durable.  The cursor still advances to n at the end.
+            new_message_indices = [
+                idx for idx in pending_persist_indices if cursor <= idx < n
+            ]
+        new_messages = [replay_messages[idx] for idx in new_message_indices]
+        original_new_messages = [messages[idx] for idx in new_message_indices]
 
         if not new_messages:
             if _on_close_accounted is not None and n:
@@ -5311,8 +5378,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 empty_session_placeholder_budget = {}
                 empty_session_placeholder_ordinals = {}
         messages_to_store_with_index: list[tuple[int, Dict[str, Any]]] = [
-            (cursor + offset, replay_msg)
-            for offset, replay_msg in enumerate(new_messages)
+            (idx, replay_messages[idx]) for idx in new_message_indices
         ]
         if messages_to_store_with_index:
             kept: list[tuple[int, Dict[str, Any]]] = []
@@ -5367,8 +5433,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     for msg in new_messages
                 )
             )
-            for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
-                absolute_idx = cursor + offset
+            for absolute_idx, original_msg, replay_msg in zip(
+                new_message_indices, original_new_messages, new_messages
+            ):
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
