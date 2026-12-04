@@ -7262,7 +7262,7 @@ class TestExtraction:
             hermes_home=str(hermes_home),
         )
 
-        content = "tool-output:" + ("x" * 5000)
+        content = "tool-output:" + ("x" * 20000)
         serialized = engine._serialize_messages([
             {
                 "role": "tool",
@@ -7272,7 +7272,7 @@ class TestExtraction:
         ])
 
         assert "[Externalized tool output" not in serialized
-        assert "...[truncated]..." in serialized
+        assert "[LCM source truncated:" in serialized
         assert not (hermes_home / "lcm-large-outputs").exists()
 
     def test_serialize_messages_falls_back_to_truncation_when_externalization_path_is_unwritable(self, tmp_path):
@@ -7290,7 +7290,7 @@ class TestExtraction:
             )
         )
 
-        content = "tool-output:" + ("x" * 5000)
+        content = "tool-output:" + ("x" * 20000)
         serialized = engine._serialize_messages([
             {
                 "role": "tool",
@@ -7300,7 +7300,7 @@ class TestExtraction:
         ])
 
         assert "[Externalized tool output" not in serialized
-        assert "...[truncated]..." in serialized
+        assert "[LCM source truncated:" in serialized
 
     def test_serialize_messages_externalized_payloads_do_not_collide_for_same_second_same_tool_id(self, tmp_path, monkeypatch):
         from hermes_lcm.config import LCMConfig

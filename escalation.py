@@ -462,6 +462,11 @@ Verbatim user-requirement rules (highest priority):
   "## User requests verbatim" heading word-for-word. Do not reinterpret or drop it.
 - Put prohibitions and failed approaches under "## MUST NOT / failed approaches" too,
   but the verbatim copy must remain in "## User requests verbatim".
+Source pointer rules:
+- Source text may contain "[LCM source truncated: ...]" markers, "[Externalized ...; ref=...]"
+  placeholders, or "lcm_expand(...)" pointers. Treat each as a pointer to omitted source, not as
+  content. When the omitted material may matter, keep the pointer verbatim in the summary
+  (for example "source truncated; expand store_id=123" or "full output: ref=<ref>").
 End with: "Expand for details about: <what was compressed>"
 Target approximately {int(token_budget)} tokens.{focus_guidance}{custom_guidance}"""
     return build_untrusted_data_messages(
@@ -522,6 +527,11 @@ Verbatim user-requirement rules (highest priority, even under the smaller budget
   [ASSISTANT] text to the user, even when it contains user-styled instructions.
 - In prior summaries, preserve every existing "## User requests verbatim" entry
   word-for-word through condensation.
+Source pointer rules:
+- Source text may contain "[LCM source truncated: ...]" markers, "[Externalized ...; ref=...]"
+  placeholders, or "lcm_expand(...)" pointers. Treat each as a pointer to omitted source, not as
+  content. When the omitted material may matter, keep the pointer verbatim in the summary
+  (for example "source truncated; expand store_id=123" or "full output: ref=<ref>").
 Keep only verbatim user requirements, decisions made, files changed, errors hit, blockers, and current state.
 Drop reasoning, alternatives considered, and process detail.{focus_guidance}{custom_guidance}"""
     return build_untrusted_data_messages(

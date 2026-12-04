@@ -5986,8 +5986,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     content = externalized["placeholder"]
                 else:
                     content = sanitize_pre_compaction_content(content)
-                    if len(content) > 3000:
-                        content = content[:2000] + "\n...[truncated]...\n" + content[-800:]
+                    content = self._truncate_summary_input(content, msg)
                 parts.append(f"[TOOL RESULT {tool_id}]: {content}")
                 continue
 
@@ -6003,8 +6002,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if not matched_tool_calls:
                         continue
                     content = ""
-                if len(content) > 3000:
-                    content = content[:2000] + "\n...[truncated]...\n" + content[-800:]
+                content = self._truncate_summary_input(content, msg)
                 if matched_tool_calls:
                     tc_parts = []
                     for tc in matched_tool_calls:
@@ -6025,11 +6023,38 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parts.append(f"[ASSISTANT]: {content}")
                 continue
 
-            if len(content) > 3000:
-                content = content[:2000] + "\n...[truncated]...\n" + content[-800:]
+            if role != "user":
+                # User-authored text is never cut: the summary must be able to
+                # copy user requirements verbatim.
+                content = self._truncate_summary_input(content, msg)
             parts.append(f"[{role.upper()}]: {content}")
 
         return "\n\n".join(parts)
+
+    def _truncate_summary_input(self, content: str, msg: Dict[str, Any]) -> str:
+        """Bound one non-user message for the summarizer, leaving a pointer.
+
+        Content longer than ``summary_input_max_chars`` keeps a proportional
+        head (70%) and tail (30%). The omitted middle is replaced by a marker
+        that names the immutable store row, so the summary can record that the
+        source was truncated and where to expand it.
+        """
+        limit = int(getattr(self._config, "summary_input_max_chars", 12_000) or 0)
+        if limit <= 0 or len(content) <= limit:
+            return content
+        head_chars = max(1, (limit * 7) // 10)
+        tail_chars = max(1, limit - head_chars)
+        omitted = len(content) - head_chars - tail_chars
+        store_id = getattr(self, "_current_compress_store_ids_by_message_id", {}).get(id(msg))
+        if store_id:
+            pointer = f"full text: lcm_expand(store_id={int(store_id)})"
+        else:
+            pointer = "full text retained in the LCM message store"
+        marker = (
+            f"\n...[LCM source truncated: {omitted} of {len(content)} chars omitted; "
+            f"{pointer}]...\n"
+        )
+        return content[:head_chars] + marker + content[-tail_chars:]
 
     # -- Internal: tool-pair sanitization ------------------------------------
 
