@@ -645,7 +645,7 @@ def summarize_with_escalation(
     model: str = "",
     timeout: float | None = None,
     l2_budget_ratio: float = 0.50,
-    l3_truncate_tokens: int = 512,
+    l3_truncate_tokens: int = 2000,
     focus_topic: str = "",
     custom_instructions: str = "",
     fallback_models: list[str] | tuple[str, ...] | None = None,

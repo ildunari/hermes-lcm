@@ -6694,6 +6694,13 @@ def lcm_inspect(args: Dict[str, Any], **kwargs) -> str:
     return _bounded_inspect_json(response)
 
 
+def _safe_degraded_node_count(engine, session_id: str) -> int:
+    try:
+        return int(engine._dag.count_degraded_nodes(session_id))
+    except Exception:
+        return 0
+
+
 def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     """Quick health overview of the LCM engine for the current session."""
     engine = _require_engine(kwargs)
@@ -6785,6 +6792,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "depths": {
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
+            "degraded_nodes": _safe_degraded_node_count(engine, session_id),
         },
         "config": {
             "fresh_tail_count": engine._config.fresh_tail_count,
@@ -7173,6 +7181,33 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
     except Exception as e:
         checks.append({
             "check": "lifecycle_fragmentation",
+            "status": "fail",
+            "detail": str(e),
+        })
+
+    # 6b. Degraded (deterministic L3 fallback) summary nodes
+    try:
+        degraded_total = engine._dag.count_degraded_nodes()
+        degraded_session = engine._dag.count_degraded_nodes(session_id) if session_id else 0
+        checks.append({
+            "check": "degraded_summaries",
+            "status": "warn" if degraded_total else "pass",
+            "detail": (
+                {
+                    "degraded_nodes_total": degraded_total,
+                    "degraded_nodes_session": degraded_session,
+                    "note": (
+                        "nodes hold a deterministic truncation instead of a model "
+                        "summary; one is re-summarized per later successful compaction"
+                    ),
+                }
+                if degraded_total
+                else "no degraded summary nodes"
+            ),
+        })
+    except Exception as e:
+        checks.append({
+            "check": "degraded_summaries",
             "status": "fail",
             "detail": str(e),
         })

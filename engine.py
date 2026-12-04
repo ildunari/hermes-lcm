@@ -6519,8 +6519,112 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._check_compaction_cancelled()
         self._dag.add_node(condensed_node)
+        self._record_summary_level(condensed_node, level)
         self._invalidate_rollups_for_published_node(condensed_node)
         return source_tokens, summary_tokens, level
+
+    def _record_summary_level(self, node: SummaryNode, level: int) -> None:
+        """Persist a degraded marker when a node holds the L3 fallback."""
+        if int(level or 0) < 3 or not node.node_id:
+            return
+        try:
+            self._dag.mark_node_degraded(node.node_id, level=int(level))
+            logger.warning(
+                "LCM summary node %d stored deterministic L3 fallback (degraded); "
+                "it will be re-summarized on a later successful compaction",
+                node.node_id,
+            )
+        except Exception:  # pragma: no cover - marker is best-effort
+            logger.debug("LCM degraded-summary marker write failed", exc_info=True)
+
+    def _degraded_summary_source_text(self, node: SummaryNode) -> tuple[str, int]:
+        """Rebuild summarizer input for ``node`` from its stored sources."""
+        if node.source_type == "nodes":
+            children = self._dag.get_source_nodes(node)
+            if not children:
+                return "", 0
+            text = "\n\n---\n\n".join(child.summary for child in children)
+            return text, sum(child.token_count for child in children)
+        rows = self._store.get_batch(list(node.source_ids or []))
+        messages = [self._store.to_openai_msg(rows[sid]) for sid in node.source_ids if sid in rows]
+        if not messages:
+            return "", 0
+        previous_map = self._current_compress_store_ids_by_message_id
+        self._current_compress_store_ids_by_message_id = {
+            id(msg): sid for msg, sid in zip(messages, [s for s in node.source_ids if s in rows])
+        }
+        try:
+            text = self._serialize_messages(messages)
+        finally:
+            self._current_compress_store_ids_by_message_id = previous_map
+        return text, count_messages_tokens(messages)
+
+    def _maybe_repair_degraded_summary(self) -> bool:
+        """Re-summarize at most one degraded node from its stored sources.
+
+        Runs only after a successful compaction, never when the summary spend
+        guard or circuit breaker would refuse a call, and gives up on a node
+        after a bounded number of attempts. Returns True when a node was fixed.
+        """
+        if not self._config.degraded_summary_repair_enabled or not self._session_id:
+            return False
+        if not self._summary_spend_guard.allows():
+            return False
+        if not self._summary_circuit_breaker.allows(self._config.summary_model):
+            return False
+        try:
+            node = self._dag.next_degraded_node(self._session_id)
+        except Exception:
+            logger.debug("LCM degraded-summary lookup failed", exc_info=True)
+            return False
+        if node is None:
+            return False
+        try:
+            text, source_tokens = self._degraded_summary_source_text(node)
+            if not text or source_tokens <= 0:
+                self._dag.record_repair_attempt(node.node_id)
+                return False
+            if node.source_type == "nodes":
+                token_budget = max(1000, int(source_tokens * 0.40))
+            else:
+                token_budget = min(max(2000, int(source_tokens * 0.20)), 12000)
+            summary_text, level = summarize_with_escalation(
+                text=text,
+                source_tokens=source_tokens,
+                token_budget=token_budget,
+                depth=node.depth,
+                model=self._config.summary_model,
+                fallback_models=self._config.summary_fallback_models,
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                timeout=self._config.summary_timeout_ms / 1000,
+                l2_budget_ratio=self._config.l2_budget_ratio,
+                l3_truncate_tokens=self._config.l3_truncate_tokens,
+                custom_instructions=self._config.custom_instructions,
+                source_provenance={
+                    "source_type": "summary_nodes" if node.source_type == "nodes" else "messages",
+                    ("node_ids" if node.source_type == "nodes" else "store_ids"): list(node.source_ids),
+                    "repair_of_node_id": node.node_id,
+                },
+            )
+        except Exception as exc:
+            logger.warning("LCM degraded-summary repair of node %d failed: %s", node.node_id, exc)
+            self._dag.record_repair_attempt(node.node_id)
+            return False
+        if int(level) >= 3:
+            self._dag.record_repair_attempt(node.node_id)
+            return False
+        self._dag.replace_degraded_summary(
+            node.node_id,
+            summary=summary_text,
+            token_count=count_tokens(summary_text),
+            expand_hint=self._extract_expand_hint(summary_text),
+            level=int(level),
+        )
+        self._purge_embeddings_for_nodes([node.node_id])
+        self._invalidate_rollups_for_published_node(node)
+        logger.info("LCM re-summarized degraded node %d (L%d)", node.node_id, level)
+        return True
 
     def _summary_frontier_nodes(self) -> List[SummaryNode]:
         """Return all provider-visible summary frontier nodes for the active session."""

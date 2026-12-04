@@ -25,9 +25,18 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    mark_migration_step_complete,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
+
+# Sidecar recording summary nodes produced by the deterministic L3 fallback.
+# Created lazily on the first degraded write (named migration step), so a
+# database that never degraded keeps the plain v5 core shape. A sidecar is used
+# instead of a summary_nodes column because ``SELECT n.*, rank`` readers index
+# the FTS rank at a fixed column position.
+SUMMARY_QUALITY_TABLE = "lcm_summary_quality"
+SUMMARY_QUALITY_MIGRATION_STEP = "summary_quality_v1"
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
@@ -269,6 +278,157 @@ class SummaryDAG:
             self._conn.commit()
             node.node_id = cur.lastrowid
             return node.node_id
+
+    # -- Summary quality (degraded L3 fallback markers) ----------------------
+
+    def _summary_quality_table_exists(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+            (SUMMARY_QUALITY_TABLE,),
+        ).fetchone()
+        return row is not None
+
+    def _ensure_summary_quality_table(self) -> None:
+        self._conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {SUMMARY_QUALITY_TABLE} (
+                node_id INTEGER PRIMARY KEY,
+                summary_level INTEGER NOT NULL,
+                degraded INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                recorded_at REAL NOT NULL,
+                repair_attempts INTEGER NOT NULL DEFAULT 0,
+                repaired_at REAL
+            )"""
+        )
+        self._conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{SUMMARY_QUALITY_TABLE}_degraded "
+            f"ON {SUMMARY_QUALITY_TABLE}(degraded, node_id)"
+        )
+        mark_migration_step_complete(self._conn, SUMMARY_QUALITY_MIGRATION_STEP)
+
+    def mark_node_degraded(
+        self, node_id: int, *, level: int, reason: str = "l3_deterministic_truncation"
+    ) -> None:
+        """Persist that ``node_id`` holds a deterministic fallback, not a summary."""
+        if not node_id or node_id <= 0:
+            return
+        with self._db_lock:
+            self._ensure_summary_quality_table()
+            self._conn.execute(
+                f"""INSERT INTO {SUMMARY_QUALITY_TABLE}
+                    (node_id, summary_level, degraded, reason, recorded_at)
+                    VALUES (?, ?, 1, ?, ?)
+                    ON CONFLICT(node_id) DO UPDATE SET
+                        summary_level = excluded.summary_level,
+                        degraded = 1,
+                        reason = excluded.reason,
+                        recorded_at = excluded.recorded_at""",
+                (int(node_id), int(level), str(reason), time.time()),
+            )
+            self._conn.commit()
+
+    def count_degraded_nodes(self, session_id: str | None = None) -> int:
+        """Count live degraded nodes, optionally for one session."""
+        with self._db_lock:
+            if self._conn is None or not self._summary_quality_table_exists():
+                return 0
+            sql = (
+                f"SELECT COUNT(*) FROM {SUMMARY_QUALITY_TABLE} q "
+                "JOIN summary_nodes n ON n.node_id = q.node_id WHERE q.degraded = 1"
+            )
+            args: tuple[Any, ...] = ()
+            if session_id is not None:
+                sql += " AND n.session_id = ?"
+                args = (session_id,)
+            return int(self._conn.execute(sql, args).fetchone()[0])
+
+    def is_node_degraded(self, node_id: int) -> bool:
+        with self._db_lock:
+            if not self._summary_quality_table_exists():
+                return False
+            row = self._conn.execute(
+                f"SELECT degraded FROM {SUMMARY_QUALITY_TABLE} WHERE node_id = ?",
+                (int(node_id),),
+            ).fetchone()
+            return bool(row and row[0])
+
+    def next_degraded_node(
+        self, session_id: str, *, max_attempts: int = 3
+    ) -> Optional[SummaryNode]:
+        """Return the oldest live degraded node with repair attempts left."""
+        with self._db_lock:
+            if not self._summary_quality_table_exists():
+                return None
+            row = self._conn.execute(
+                f"""SELECT n.* FROM {SUMMARY_QUALITY_TABLE} q
+                    JOIN summary_nodes n ON n.node_id = q.node_id
+                    WHERE q.degraded = 1 AND n.session_id = ?
+                      AND q.repair_attempts < ?
+                    ORDER BY n.depth, n.node_id LIMIT 1""",
+                (session_id, int(max_attempts)),
+            ).fetchone()
+        return self._row_to_node(row) if row else None
+
+    def record_repair_attempt(self, node_id: int) -> None:
+        with self._db_lock:
+            if not self._summary_quality_table_exists():
+                return
+            self._conn.execute(
+                f"UPDATE {SUMMARY_QUALITY_TABLE} SET repair_attempts = repair_attempts + 1 "
+                "WHERE node_id = ?",
+                (int(node_id),),
+            )
+            self._conn.commit()
+
+    def replace_degraded_summary(
+        self,
+        node_id: int,
+        *,
+        summary: str,
+        token_count: int,
+        expand_hint: str,
+        level: int,
+    ) -> bool:
+        """Swap a degraded node's text for a real summary, keeping FTS in sync.
+
+        Node identity, depth, lineage and time window are unchanged, so parents
+        and source mappings stay valid.
+        """
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT summary FROM summary_nodes WHERE node_id = ?", (int(node_id),)
+            ).fetchone()
+            if row is None:
+                return False
+            old_summary = row[0]
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    "UPDATE summary_nodes SET summary = ?, token_count = ?, expand_hint = ? "
+                    "WHERE node_id = ?",
+                    (summary, int(token_count), expand_hint, int(node_id)),
+                )
+                # nodes_fts is external-content with insert/delete triggers only.
+                self._conn.execute(
+                    "INSERT INTO nodes_fts(nodes_fts, rowid, summary) VALUES('delete', ?, ?)",
+                    (int(node_id), old_summary),
+                )
+                self._conn.execute(
+                    "INSERT INTO nodes_fts(rowid, summary) VALUES (?, ?)",
+                    (int(node_id), summary),
+                )
+                self._ensure_summary_quality_table()
+                self._conn.execute(
+                    f"""UPDATE {SUMMARY_QUALITY_TABLE}
+                        SET degraded = 0, summary_level = ?, repaired_at = ?
+                        WHERE node_id = ?""",
+                    (int(level), time.time(), int(node_id)),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return True
 
     @staticmethod
     def stage_delete_session_scope(

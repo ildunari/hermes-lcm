@@ -5679,6 +5679,8 @@ class TestMessageFiltering:
 
         def _init(self, *args, **kwargs):
             kwargs.setdefault("enforce_compaction_threshold", False)
+            # Captured-summary assertions expect one summarizer call per pass.
+            kwargs.setdefault("degraded_summary_repair_enabled", False)
             original_init(self, *args, **kwargs)
 
         monkeypatch.setattr(LCMConfig, "__init__", _init)

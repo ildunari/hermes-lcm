@@ -373,6 +373,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("enforce_compaction_threshold", "LCM_ENFORCE_COMPACTION_THRESHOLD", bool),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
+    _EnvFieldSpec("degraded_summary_repair_enabled", "LCM_DEGRADED_SUMMARY_REPAIR_ENABLED", bool),
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
     _EnvFieldSpec("reserve_tokens_floor", "LCM_RESERVE_TOKENS_FLOOR", int),
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
@@ -665,7 +666,10 @@ class LCMConfig:
     # L2 bullet budget as fraction of L1
     l2_budget_ratio: float = 0.50
     # L3 deterministic truncate token limit
-    l3_truncate_tokens: int = 512
+    l3_truncate_tokens: int = 2000
+    # Re-summarize at most one node that holds the deterministic L3 fallback
+    # after a later successful compaction (spend guard and breaker respected).
+    degraded_summary_repair_enabled: bool = True
 
     # -- Assembly guardrails ---
     # Hard cap for the assembled active context (0 = disabled)

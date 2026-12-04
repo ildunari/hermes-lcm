@@ -986,6 +986,7 @@ class CompactionMixin:
             )
             self._check_compaction_cancelled()
             self._dag.add_node(node)
+            self._record_summary_level(node, _level)
             if save_leaf_inputs:
                 expected_sources = [
                     entry[1] for msg in source_lineage_chunk
@@ -1150,6 +1151,10 @@ class CompactionMixin:
                 force_overflow=force_overflow,
                 critical_budget_pressure=critical_budget_pressure,
             )
+        if not force_overflow and not threshold_full_sweep_active:
+            # Bounded opportunistic repair of an earlier deterministic-fallback
+            # node now that the summarizer just succeeded.
+            self._maybe_repair_degraded_summary()
 
         # Step 7: Assemble new active context
         self._refresh_raw_backlog_debt(
