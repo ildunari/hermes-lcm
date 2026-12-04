@@ -5760,6 +5760,7 @@ class TestMessageFiltering:
             fresh_tail_count=1,
             leaf_chunk_tokens=10,
             ignore_message_patterns=["SECRET"],
+            auto_focus_leaf_enabled=True,
         )
         captured: dict[str, str] = {}
 
@@ -9559,6 +9560,7 @@ class TestMessageFiltering:
             fresh_tail_count=1,
             leaf_chunk_tokens=10,
             ignore_message_patterns=["SECRET"],
+            auto_focus_leaf_enabled=True,
         )
         captured: dict[str, str] = {}
 

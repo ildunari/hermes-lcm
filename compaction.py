@@ -826,6 +826,15 @@ class CompactionMixin:
             # chunk itself.
             if not explicit_focus_topic:
                 focus_topic = self._derive_auto_focus_topic(working_messages)
+            # The derived focus comes from the newest user turns while a leaf
+            # pass summarizes the OLDEST chunk; applying it there biases old
+            # summaries toward the current topic. Leaf auto-focus is opt-in;
+            # an explicit focus topic always applies.
+            leaf_focus_topic = (
+                focus_topic
+                if explicit_focus_topic or self._config.auto_focus_leaf_enabled
+                else None
+            )
 
             candidate_raw = working_messages[leading_anchor_count:fresh_tail_start]
             if not candidate_raw:
@@ -913,7 +922,7 @@ class CompactionMixin:
                     self._schedule_pre_compaction_assertions(summary_input_chunk)
 
                 try:
-                    summary_kwargs: dict[str, Any] = {"focus_topic": focus_topic}
+                    summary_kwargs: dict[str, Any] = {"focus_topic": leaf_focus_topic}
                     if threshold_full_sweep_active:
                         summary_kwargs["deadline"] = sweep_deadline
                     (

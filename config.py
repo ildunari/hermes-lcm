@@ -369,6 +369,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
+    _EnvFieldSpec("auto_focus_leaf_enabled", "LCM_AUTO_FOCUS_LEAF_ENABLED", bool),
     _EnvFieldSpec("enforce_compaction_threshold", "LCM_ENFORCE_COMPACTION_THRESHOLD", bool),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
@@ -655,6 +656,10 @@ class LCMConfig:
     # for replay-diff preflight. Disable only to restore the legacy eager
     # behaviour.
     enforce_compaction_threshold: bool = True
+    # Apply the focus topic auto-derived from the newest user turns to leaf
+    # summaries of the oldest chunk. Off by default: it biases old summaries
+    # toward the current topic. An explicit focus topic always applies.
+    auto_focus_leaf_enabled: bool = False
 
     # -- Escalation ---
     # L2 bullet budget as fraction of L1

@@ -317,3 +317,65 @@ class TestDeriveAutoFocusTopic:
             assert focus.count("-") == 1
         finally:
             engine.shutdown()
+
+
+class TestLeafAutoFocusGate:
+    """Leaf summaries of the oldest chunk do not get the newest-turn focus by default."""
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, *, focus_topic=None, **config_overrides):
+        import hermes_lcm.engine as lcm_engine
+        from hermes_lcm.config import LCMConfig
+        from hermes_lcm.tokens import count_messages_tokens
+
+        config = LCMConfig(
+            database_path=str(tmp_path / "focus.db"),
+            fresh_tail_count=1,
+            leaf_chunk_tokens=10,
+            **config_overrides,
+        )
+        engine = LCMEngine(config=config)
+        engine.on_session_start("focus-session", platform="cli", context_length=1000)
+        captured = {}
+
+        def capture_summary(**kwargs):
+            captured["focus_topic"] = kwargs["focus_topic"]
+            return "summary\nExpand for details about: old", 1
+
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", capture_summary)
+        messages = [
+            {"role": "user", "content": "old topic alpha " + "a" * 400},
+            {"role": "assistant", "content": "old answer " + "b" * 400},
+            {"role": "user", "content": "newest topic omega"},
+        ]
+        try:
+            engine.compress(
+                messages,
+                current_tokens=count_messages_tokens(messages),
+                focus_topic=focus_topic,
+                force=True,
+            )
+        finally:
+            engine.shutdown()
+        return captured
+
+    def test_leaf_auto_focus_disabled_by_default(self, tmp_path, monkeypatch):
+        captured = self._run(tmp_path, monkeypatch)
+        assert "focus_topic" in captured
+        assert not captured["focus_topic"]
+
+    def test_leaf_auto_focus_opt_in(self, tmp_path, monkeypatch):
+        captured = self._run(tmp_path, monkeypatch, auto_focus_leaf_enabled=True)
+        assert "old topic alpha" in captured["focus_topic"]
+
+    def test_explicit_focus_applies_to_leaf_when_auto_disabled(self, tmp_path, monkeypatch):
+        captured = self._run(tmp_path, monkeypatch, focus_topic="deploy pipeline")
+        assert captured["focus_topic"] == "deploy pipeline"
+
+    def test_auto_focus_leaf_env(self, monkeypatch):
+        from hermes_lcm.config import LCMConfig
+
+        monkeypatch.setenv("LCM_AUTO_FOCUS_LEAF_ENABLED", "true")
+        assert LCMConfig.from_env().auto_focus_leaf_enabled is True
+        monkeypatch.delenv("LCM_AUTO_FOCUS_LEAF_ENABLED")
+        assert LCMConfig.from_env().auto_focus_leaf_enabled is False
