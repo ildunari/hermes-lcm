@@ -8998,6 +8998,7 @@ class TestMessageFiltering:
                 large_output_externalization_enabled=True,
                 large_output_externalization_threshold_chars=40,
                 large_output_externalization_path=str(tmp_path / "externalized"),
+                large_output_active_text_stubbing_enabled=True,
             )
         )
         try:

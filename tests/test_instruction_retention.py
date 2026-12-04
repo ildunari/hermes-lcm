@@ -47,7 +47,9 @@ def test_sent_user_instruction_remains_inline_until_pressure_compaction(tmp_path
             {"role": "user", "content": recovery},
         ]
         first = engine.compress(first_messages)
-        assert first[0]["content"].startswith("[Externalized payload:")
+        # Long user text is externalized for storage only; the live context
+        # keeps the full text until pressure compaction.
+        assert first[0]["content"] == earlier
         assert first[-1]["content"] == recovery
         assert first_messages[0]["content"] == earlier
         assert first_messages[-1]["content"] == recovery
@@ -55,7 +57,7 @@ def test_sent_user_instruction_remains_inline_until_pressure_compaction(tmp_path
         latest = "Current task boundary: inspect the new failure. " + "n" * 9000
         second_messages = [*first_messages, {"role": "assistant", "content": "Working."}, {"role": "user", "content": latest}]
         second = engine.compress(second_messages)
-        assert second[0]["content"].startswith("[Externalized payload:")
+        assert second[0]["content"] == earlier
         assert second[2]["content"] == recovery
         assert second[:len(first)] == first  # already-sent prefix remains stable
         assert second[-1]["content"] == latest

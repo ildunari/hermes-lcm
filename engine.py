@@ -5637,6 +5637,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if self._protected_message_uses_raw_payload_active_stub(
                 protected_msg,
                 preserve_current_user=absolute_idx == latest_user_index,
+                keep_conversational_text=not self._config.large_output_active_text_stubbing_enabled,
             ):
                 if active_replay_messages is replay_messages:
                     active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
@@ -5701,12 +5702,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     @staticmethod
     def _protected_message_uses_raw_payload_active_stub(
         message: Dict[str, Any], *, preserve_current_user: bool = False,
+        keep_conversational_text: bool = False,
     ) -> bool:
         # Ingest may externalize instructions for durable storage, but the
         # model must read active instructions before it can choose retrieval.
         if message.get("role") in {"system", "developer"}:
             return False
         if message.get("role") == "user" and preserve_current_user:
+            return False
+        # Long user requests and assistant replies are conversation, not bulk
+        # payloads: externalize them for storage only and keep the full text
+        # live. Only pressure compaction may replace them with summaries.
+        if keep_conversational_text and message.get("role") in {"user", "assistant"}:
             return False
         content = message.get("content")
         return isinstance(content, str) and content.startswith(

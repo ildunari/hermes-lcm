@@ -6941,7 +6941,9 @@ class TestIngestExternalization:
         import hermes_lcm.tools as lcm_tools
         from hermes_lcm.engine import LCMEngine
 
-        engine, output_dir = self._engine(tmp_path)
+        engine, output_dir = self._engine(
+            tmp_path, large_output_active_text_stubbing_enabled=True
+        )
         content = "ACTIVE_RAW_NEEDLE:" + ("r" * 5000)
         messages = [{"role": "assistant", "content": content}]
 
@@ -6983,7 +6985,9 @@ class TestIngestExternalization:
         assert rows[-1]["content"] == "followup"
 
     def test_preflight_requests_cleanup_for_oversized_raw_payload_stub(self, tmp_path):
-        engine, _output_dir = self._engine(tmp_path)
+        engine, _output_dir = self._engine(
+            tmp_path, large_output_active_text_stubbing_enabled=True
+        )
         content = "PREFLIGHT_RAW_NEEDLE:" + ("r" * 5000)
         messages = [{"role": "assistant", "content": content}]
 
@@ -6994,6 +6998,58 @@ class TestIngestExternalization:
         assert "PREFLIGHT_RAW_NEEDLE" not in active_context[0]["content"]
         assert engine._last_compression_status == "sanitized"
         assert engine._last_compression_noop_reason == ""
+
+    def test_long_assistant_reply_stays_live_but_is_externalized_for_storage(self, tmp_path):
+        import hermes_lcm.tools as lcm_tools
+
+        engine, output_dir = self._engine(tmp_path)
+        content = "LIVE_ASSISTANT_NEEDLE:" + ("r" * 5000)
+        messages = [{"role": "assistant", "content": content}]
+
+        assert engine.should_compress_preflight(messages) is False
+        active_context = engine.compress(messages)
+
+        assert active_context[0]["content"] == content
+        stored = engine._store.get_session_messages("ingest-session")
+        assert stored[0]["content"].startswith("[Externalized payload: kind=raw_payload;")
+        payload_path = next(output_dir.glob("*.json"))
+        expanded = json.loads(
+            lcm_tools.lcm_expand(
+                {"externalized_ref": payload_path.name, "max_tokens": 20_000},
+                engine=engine,
+            )
+        )
+        assert expanded["content"] == content
+
+    def test_long_older_user_message_stays_live(self, tmp_path):
+        engine, _output_dir = self._engine(tmp_path)
+        older = "OLDER_USER_NEEDLE:" + ("u" * 5000)
+        messages = [
+            {"role": "user", "content": older},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "latest"},
+        ]
+        active_context = engine.compress(messages)
+        assert active_context[0]["content"] == older
+        stored = engine._store.get_session_messages("ingest-session")
+        assert stored[0]["content"].startswith("[Externalized payload: kind=raw_payload;")
+
+    def test_long_tool_result_still_uses_externalized_stub(self, tmp_path):
+        engine, _output_dir = self._engine(tmp_path)
+        messages = [
+            {"role": "user", "content": "run it"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_big", "type": "function", "function": {"name": "t", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_big", "content": "TOOL_NEEDLE:" + ("t" * 5000)},
+        ]
+        engine._ingest_messages(messages)
+        stored = engine._store.get_session_messages("ingest-session")
+        assert stored[-1]["content"].startswith("[Externalized tool output:")
 
     def test_non_tool_externalized_placeholder_sanitizes_role_metadata_for_ref_parsing(self, tmp_path):
         import hermes_lcm.tools as lcm_tools

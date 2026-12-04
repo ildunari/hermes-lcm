@@ -405,6 +405,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("large_output_active_replay_stubbing_enabled", "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED", bool),
     _EnvFieldSpec("large_output_active_replay_stub_threshold_tokens", "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS", int),
     _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool),
+    _EnvFieldSpec("large_output_active_text_stubbing_enabled", "LCM_LARGE_OUTPUT_ACTIVE_TEXT_STUBBING_ENABLED", bool),
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
     _EnvFieldSpec("summary_input_max_chars", "LCM_SUMMARY_INPUT_MAX_CHARS", int),
     _EnvFieldSpec("summary_circuit_breaker_failure_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD", int),
@@ -747,6 +748,11 @@ class LCMConfig:
     # When enabled, already-externalized summarized tool-result transcript rows may
     # be rewritten to compact GC placeholders after successful leaf compaction.
     large_output_transcript_gc_enabled: bool = False
+    # When true, restore the legacy behaviour of replacing long user/assistant
+    # text in the live context with an externalized-payload stub. Default
+    # false: such text is externalized for storage only and stays live in full
+    # (tool results are unaffected).
+    large_output_active_text_stubbing_enabled: bool = False
 
     # -- Models ---
     summary_model: str = ""       # empty = use Hermes auxiliary model
