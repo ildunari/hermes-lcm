@@ -226,7 +226,12 @@ def test_sensitive_patterns_redact_before_large_payload_externalization(tmp_path
 
 
 def test_sensitive_patterns_redact_before_summary_serialization(tmp_path, monkeypatch):
-    engine = _sensitive_engine(tmp_path, fresh_tail_count=1, leaf_chunk_tokens=1)
+    engine = _sensitive_engine(
+        tmp_path,
+        fresh_tail_count=1,
+        leaf_chunk_tokens=1,
+        enforce_compaction_threshold=False,
+    )
     secret = "sk-summary1234567890abcdef"
     captured = {}
 

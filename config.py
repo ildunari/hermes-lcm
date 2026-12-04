@@ -369,6 +369,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
+    _EnvFieldSpec("enforce_compaction_threshold", "LCM_ENFORCE_COMPACTION_THRESHOLD", bool),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
@@ -647,6 +648,11 @@ class LCMConfig:
     threshold_full_sweep_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
+    # Refuse summary-producing leaf compaction below threshold_tokens for
+    # normal (non-forced, non-overflow, non-maintenance) compress() calls and
+    # for replay-diff preflight. Disable only to restore the legacy eager
+    # behaviour.
+    enforce_compaction_threshold: bool = True
 
     # -- Escalation ---
     # L2 bullet budget as fraction of L1

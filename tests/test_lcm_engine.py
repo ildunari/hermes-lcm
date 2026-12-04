@@ -5671,6 +5671,18 @@ class TestMessageFiltering:
 
         monkeypatch.setattr(message_patterns_mod, "_regex_engine", _FakeTimeoutRegexEngine)
 
+    @pytest.fixture(autouse=True)
+    def _legacy_sub_threshold_compaction(self, monkeypatch):
+        # These tests drive compress() with tiny, sub-threshold histories to
+        # exercise message filtering; opt out of the normal-call threshold gate.
+        original_init = LCMConfig.__init__
+
+        def _init(self, *args, **kwargs):
+            kwargs.setdefault("enforce_compaction_threshold", False)
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(LCMConfig, "__init__", _init)
+
     def _make_engine(self, tmp_path, db_name, **config_kwargs):
         config = LCMConfig(
             database_path=str(tmp_path / db_name),

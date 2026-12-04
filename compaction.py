@@ -190,19 +190,31 @@ class CompactionMixin:
                 self._last_compression_noop_reason = pre_ingest_noop_reason
                 logger.info("LCM preflight compression no-op: %s", pre_ingest_noop_reason)
                 return False
-            eligible, reason = self._leaf_compaction_candidate_status(
-                replay_messages,
-                allow_partial_leaf=bool(
-                    self._config.threshold_full_sweep_enabled
-                    and self.threshold_tokens > 0
-                    and replay_rough >= self.threshold_tokens
-                ),
+            # A replay diff alone (without a deterministic cleanup above) must
+            # not let summary-producing leaf compaction run below the configured
+            # threshold: the host reaches this hook only after its own threshold
+            # path declined, so requesting leaf work here would summarize far
+            # below ``threshold_tokens``. Mirror the no-diff branch below.
+            replay_over_threshold = (
+                self.threshold_tokens > 0 and replay_rough >= self.threshold_tokens
             )
-            if eligible:
-                return self._mark_preflight_compression_requested()
+            if (
+                self.threshold_tokens <= 0
+                or replay_over_threshold
+                or not self._config.enforce_compaction_threshold
+            ):
+                eligible, reason = self._leaf_compaction_candidate_status(
+                    replay_messages,
+                    allow_partial_leaf=bool(
+                        self._config.threshold_full_sweep_enabled
+                        and replay_over_threshold
+                    ),
+                )
+                if eligible:
+                    return self._mark_preflight_compression_requested()
             if self._has_ignored_backlog_outside_fresh_tail(replay_messages):
                 return self._mark_preflight_compression_requested()
-            if self.threshold_tokens > 0 and replay_rough >= self.threshold_tokens:
+            if replay_over_threshold:
                 if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
                     return self._mark_preflight_compression_requested()
                 self._last_compression_status = "noop"
@@ -669,6 +681,18 @@ class CompactionMixin:
         elif deferred_maintenance_active:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
 
+        below_threshold_leaf_gate = bool(
+            self._config.enforce_compaction_threshold
+            and not force
+            and not force_overflow
+            and not deferred_maintenance_active
+            and not threshold_full_sweep_active
+            and observed_prompt_tokens is not None
+            and observed_prompt_tokens > 0
+            and self.threshold_tokens > 0
+            and estimated_active_tokens < self.threshold_tokens
+        )
+
         explicit_focus_topic = focus_topic is not None
 
         noop_reason = "no eligible raw backlog outside fresh tail"
@@ -844,6 +868,14 @@ class CompactionMixin:
 
             if not to_compact:
                 noop_reason = "no eligible leaf chunk selected"
+                break
+
+            if below_threshold_leaf_gate:
+                # Normal (non-forced, non-overflow, non-maintenance) calls are
+                # threshold-gated: deterministic cleanup above (ignored-backlog
+                # and replayed-scaffold drops) still runs, but no summary is
+                # produced while the active context is below threshold_tokens.
+                noop_reason = "active context is below compaction threshold"
                 break
 
             selected_raw_chunk = to_compact
