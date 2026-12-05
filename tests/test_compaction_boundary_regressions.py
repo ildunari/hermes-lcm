@@ -132,6 +132,7 @@ def test_integrity_ignores_pytest_repr_but_keeps_real_nested_refs(encoded, escap
 @pytest.mark.parametrize("phase", ["before_dispatch", "during_summary"])
 def test_host_cancelled_dispatch_does_not_publish_frontier(tmp_path, monkeypatch, phase):
     from types import SimpleNamespace
+    pytest.importorskip("agent.conversation_compression", reason="needs the hermes-agent host")
     from agent.auxiliary_client import AuxiliaryExplicitCancellation
     from agent.conversation_compression import (
         CompressionCommitFence, _claim_compressor_attempt, _run_summary_dispatch,
@@ -180,6 +181,7 @@ def test_cancelled_worker_cannot_publish_after_successor_dispatch(tmp_path, monk
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from types import SimpleNamespace
+    pytest.importorskip("agent.conversation_compression", reason="needs the hermes-agent host")
     from agent.auxiliary_client import AuxiliaryExplicitCancellation
     from agent.conversation_compression import (
         CompressionCommitFence, _claim_compressor_attempt, _run_summary_dispatch,

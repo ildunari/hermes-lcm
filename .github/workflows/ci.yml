@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, "live/**"]
 
 permissions:
   contents: read
@@ -53,7 +53,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test dependencies
-        run: pip install pytest numpy
+        run: pip install pytest numpy jsonschema
 
       - name: Stub hermes-agent ABC
         run: |
