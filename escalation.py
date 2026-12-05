@@ -602,11 +602,12 @@ _L3_MAX_SOURCE_RATIO = 0.5
 def _l3_target_tokens(text: str, source_tokens: int, ceiling: int) -> int:
     """Token target for the L3 fallback: the ceiling, capped below the source.
 
-    Bounded by both the serialized text and the caller's raw ``source_tokens``
-    (whichever is smaller), so the fallback is strictly shorter than either.
+    Sized from the caller's ``source_tokens`` (the raw size being replaced),
+    not the serialized text: serialization may already have shrunk large
+    outputs to compact externalized pointers, which must stay intact when
+    the text is already under the target.
     """
-    text_tokens = count_tokens(text)
-    source_size = min(text_tokens, source_tokens) if source_tokens > 0 else text_tokens
+    source_size = source_tokens if source_tokens > 0 else count_tokens(text)
     return max(1, min(int(ceiling), int(source_size * _L3_MAX_SOURCE_RATIO)))
 
 

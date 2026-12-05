@@ -418,6 +418,15 @@ def verify_summary_quality_schema(conn: sqlite3.Connection) -> list[str]:
         f"unexpected-index:{name}"
         for name in sorted(indexes - _SUMMARY_QUALITY_INDEXES)
     )
+    # This build owns no triggers for the sidecar; any present belong to a newer one.
+    findings.extend(
+        f"unexpected-trigger:{row[0]}"
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+            "AND (tbl_name = ? OR name LIKE 'lcm_summary_quality%') ORDER BY name",
+            (_SUMMARY_QUALITY_TABLE,),
+        )
+    )
     return findings
 
 

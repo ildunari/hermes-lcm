@@ -628,7 +628,7 @@ class CompactionMixin:
             observed_prompt_tokens
             if observed_prompt_tokens is not None and observed_prompt_tokens > 0
             else 0,
-            count_messages_tokens(messages),
+            count_messages_tokens(working_messages),
         )
         threshold_full_sweep_active = bool(
             self._config.threshold_full_sweep_enabled

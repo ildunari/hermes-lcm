@@ -538,6 +538,11 @@ def test_f3_repair_skips_node_when_raw_payload_is_missing(tmp_path, monkeypatch)
         target = engine._dag.get_session_nodes(SESSION)[0]
         shutil.rmtree(ext_dir)
         assert engine._degraded_summary_source_text(target) == ("", 0)
+        # Unrepairable: attempts are exhausted at once so it stops holding
+        # condensation and is never retried.
+        assert engine._maybe_repair_degraded_summary() is False
+        assert _repair_attempts(engine, target.node_id) == 3
+        assert engine._dag.next_degraded_node(SESSION) is None
     finally:
         engine.shutdown()
 
@@ -625,3 +630,67 @@ def test_f2_cancellation_during_repair_write_still_propagates(tmp_path, monkeypa
             raise AssertionError("cancellation was swallowed by the repair write guard")
     finally:
         engine.shutdown()
+
+
+def test_f2_repair_bookkeeping_lock_error_does_not_abort_compress(tmp_path, monkeypatch):
+    """Neon re-review: record_repair_attempt itself can hit SQLITE_BUSY."""
+    engine = _engine(tmp_path)
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        first = engine.compress(_messages("one"), force=True)
+
+        def summarizer(**kwargs):
+            if _is_repair_call(kwargs):
+                return "STILL_TRUNC", 3
+            return "good summary\nExpand for details about: x", 1
+
+        def locked(*a, **kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarizer)
+        monkeypatch.setattr(engine._dag, "record_repair_attempt", locked)
+        engine.compress(first + _messages("two"), force=True)
+        assert engine._last_compression_status == "compacted"
+    finally:
+        engine.shutdown()
+
+
+def test_f4_degraded_hold_is_bounded_during_summarizer_outage(tmp_path, monkeypatch):
+    """While every pass is L3 no repair runs; condensation must resume once two
+    full groups wait behind the degraded node."""
+    engine = _engine(tmp_path, condensation_fanin=2, incremental_max_depth=3)
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        history = _messages("t0")
+        for i in range(1, 6):
+            history = engine.compress(history, force=True) + _messages(f"t{i}")
+            if any(n.depth == 1 for n in engine._dag.get_session_nodes(SESSION)):
+                break
+        depth0_frontier = [n for n in engine._dag.get_session_frontier(SESSION) if n.depth == 0]
+        assert any(n.depth == 1 for n in engine._dag.get_session_nodes(SESSION)), (
+            f"no condensation after outage; depth-0 frontier={len(depth0_frontier)}"
+        )
+        assert len(depth0_frontier) < 4
+    finally:
+        engine.shutdown()
+
+
+def test_next_degraded_node_prefers_frontier_nodes(tmp_path):
+    db = tmp_path / "order.db"
+    dag = SummaryDAG(db)
+    try:
+        def leaf(text):
+            node = SummaryNode(session_id=SESSION, depth=0, summary=text, token_count=2,
+                               source_ids=[], source_type="messages", created_at=1.0)
+            dag.add_node(node)
+            dag.mark_node_degraded(node.node_id, level=3)
+            return node.node_id
+
+        absorbed = leaf("old degraded")
+        sibling = leaf("sibling")
+        frontier = leaf("frontier degraded")
+        dag.add_node(SummaryNode(session_id=SESSION, depth=1, summary="parent", token_count=1,
+                                 source_ids=[absorbed, sibling], source_type="nodes", created_at=2.0))
+        assert dag.next_degraded_node(SESSION).node_id == frontier
+    finally:
+        dag.close()

@@ -217,6 +217,29 @@ def test_l3_target_never_exceeds_configured_ceiling():
     assert escalation._deterministic_truncate(short, 2000) == short
 
 
+def test_l3_keeps_compact_externalized_pointer_intact():
+    pointer = "[Externalized tool output: kind=tool_result; chars=100000; ref=abc_1a2b.json]"
+    # Serialization already shrank a 25k-token tool output to this pointer;
+    # L3 must size from source_tokens and leave the pointer whole.
+    target = escalation._l3_target_tokens(pointer, 25_000, 2000)
+    assert escalation._deterministic_truncate(pointer, target) == pointer
+
+
+def test_quality_sidecar_with_unknown_trigger_is_genuinely_newer(make_engine):
+    dag = make_engine(context_length=1000)._dag
+    node = SummaryNode(session_id="verification", depth=0, summary="Degraded", token_count=2)
+    dag.add_node(node)
+    dag.mark_node_degraded(node.node_id, level=3)
+    conn = dag.connection
+    with conn:
+        conn.execute("UPDATE metadata SET value = '6' WHERE key = 'schema_version'")
+        conn.execute(
+            f"CREATE TRIGGER lcm_summary_quality_future AFTER DELETE ON {SUMMARY_QUALITY_TABLE} "
+            "BEGIN SELECT 1; END"
+        )
+    assert classify_version_mismatch(conn) == VERSION_MISMATCH_GENUINELY_NEWER
+
+
 def _overflow_engine(make_engine, *, tail_limit, reserve=0):
     return make_engine(
         context_length=500_000,

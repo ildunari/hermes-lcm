@@ -7198,9 +7198,18 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
                     "degraded_nodes_total": degraded_total,
                     "degraded_nodes_session": degraded_session,
                     "orphan_quality_rows": orphan_quality_rows,
-                    "note": (
-                        "nodes hold a deterministic truncation instead of a model "
-                        "summary; one is re-summarized per later successful compaction"
+                    "note": "; ".join(
+                        part
+                        for part in (
+                            "nodes hold a deterministic truncation instead of a model "
+                            "summary; one is re-summarized per later successful compaction"
+                            if degraded_total
+                            else "",
+                            "summary-quality rows remain for deleted nodes (inert bookkeeping)"
+                            if orphan_quality_rows
+                            else "",
+                        )
+                        if part
                     ),
                 }
                 if (degraded_total or orphan_quality_rows)

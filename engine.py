@@ -562,6 +562,11 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
+def _is_compaction_cancellation(exc: BaseException) -> bool:
+    """True for the host's cooperative-cancellation exception (never swallow it)."""
+    return type(exc).__name__ == "AuxiliaryExplicitCancellation"
+
+
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
@@ -2367,10 +2372,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if self.context_length <= 0:
             return None
         token_count: int | None = None
-        if observed_tokens is not None and observed_tokens > 0:
+        if messages is not None:
+            # A stale positive observation must not hide a larger counted prompt.
+            token_count = max(
+                observed_tokens if observed_tokens is not None and observed_tokens > 0 else 0,
+                count_messages_tokens(messages),
+            )
+        elif observed_tokens is not None and observed_tokens > 0:
             token_count = observed_tokens
-        elif messages is not None:
-            token_count = count_messages_tokens(messages)
         elif self.last_prompt_tokens > 0:
             token_count = self.last_prompt_tokens
         if token_count is None or token_count <= 0:
@@ -6425,17 +6434,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
-            if (
-                self._config.degraded_summary_repair_enabled
-                and not force_overflow
-                and not critical_budget_pressure
-            ):
-                uncondensed = self._condensable_prefix_before_degraded(uncondensed)
+            total_uncondensed = len(uncondensed)
+            if not force_overflow and not critical_budget_pressure:
+                uncondensed = self._condensable_prefix_before_degraded(uncondensed, fanin)
             if len(uncondensed) < fanin:
                 continue
 
             allow_condense, reason = self._should_allow_follow_on_condensation(
-                uncondensed_count=len(uncondensed),
+                uncondensed_count=total_uncondensed,
                 leaf_compacted_this_turn=leaf_compacted_this_turn,
                 force_overflow=force_overflow,
                 critical_budget_pressure=critical_budget_pressure,
@@ -6465,7 +6471,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._last_condensation_suppressed_reason = suppression_reason
 
     def _condensable_prefix_before_degraded(
-        self, nodes: List[SummaryNode]
+        self, nodes: List[SummaryNode], fanin: int
     ) -> List[SummaryNode]:
         """Stop a condensation group at the first still-repairable degraded node.
 
@@ -6473,8 +6479,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         forever, and once the child has a parent it leaves the frontier, so a
         later repair could never reach the context. Hold condensation behind
         the node (keeping chronological order) until it is repaired or out of
-        repair attempts. Overflow and critical pressure bypass this.
+        repair attempts. The hold is bounded: once two full groups are waiting
+        at this depth (for example during a summarizer outage, when every pass
+        is L3 and no repair runs), condensation proceeds anyway so the
+        frontier cannot grow without limit. Callers bypass it entirely under
+        overflow or critical pressure.
         """
+        if not self._config.degraded_summary_repair_enabled:
+            return nodes
+        if len(nodes) >= 2 * max(1, fanin):
+            return nodes
         try:
             repairable = self._dag.repairable_degraded_node_ids(
                 [node.node_id for node in nodes]
@@ -6611,6 +6625,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         because the leaf pass saw those stubs too. Returns None when a
         raw_payload stub cannot be loaded.
         """
+        if "kind=raw_payload" not in content:
+            return content
         ref = extract_externalized_ref(content.strip())
         payload = (
             load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home)
@@ -6618,7 +6634,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             else None
         )
         if payload is None:
-            return None if "kind=raw_payload" in content else content
+            return None
         if payload.get("kind") != "raw_payload":
             return content
         session_id = str(row.get("session_id") or self._session_id or "")
@@ -6651,9 +6667,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._check_compaction_cancelled()
         try:
             text, source_tokens = self._degraded_summary_source_text(node)
-            if not text or source_tokens <= 0:
-                self._dag.record_repair_attempt(node.node_id)
-                return False
+        except Exception as exc:
+            if _is_compaction_cancellation(exc):
+                raise
+            logger.warning("LCM degraded-summary source read for node %d failed: %s", node.node_id, exc)
+            self._record_repair_attempt_safe(node.node_id)
+            return False
+        if not text or source_tokens <= 0:
+            # No usable source (rows or externalized payload gone): it can
+            # never be repaired, so stop retrying it and stop holding
+            # condensation behind it.
+            self._record_repair_attempt_safe(node.node_id, exhaust=True)
+            return False
+        try:
             if node.source_type == "nodes":
                 token_budget = max(1000, int(source_tokens * 0.40))
             else:
@@ -6678,11 +6704,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 },
             )
         except Exception as exc:
+            if _is_compaction_cancellation(exc):
+                raise
             logger.warning("LCM degraded-summary repair of node %d failed: %s", node.node_id, exc)
-            self._dag.record_repair_attempt(node.node_id)
+            self._record_repair_attempt_safe(node.node_id)
             return False
         if int(level) >= 3:
-            self._dag.record_repair_attempt(node.node_id)
+            self._record_repair_attempt_safe(node.node_id)
             return False
         # The new leaf is already committed; a failure here (SQLITE_BUSY from
         # another process, disk errors) must not abort compress() before it
@@ -6703,16 +6731,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._purge_embeddings_for_nodes([node.node_id])
             self._invalidate_rollups_for_published_node(node)
         except Exception as exc:
-            if type(exc).__name__ == "AuxiliaryExplicitCancellation":
+            if _is_compaction_cancellation(exc):
                 raise
             logger.warning("LCM degraded-summary repair write for node %d failed: %s", node.node_id, exc)
-            try:
-                self._dag.record_repair_attempt(node.node_id)
-            except Exception:
-                logger.debug("LCM repair-attempt bookkeeping failed", exc_info=True)
+            self._record_repair_attempt_safe(node.node_id)
             return False
         logger.info("LCM re-summarized degraded node %d (L%d)", node.node_id, level)
         return True
+
+    def _record_repair_attempt_safe(self, node_id: int, *, exhaust: bool = False) -> None:
+        """Best-effort repair bookkeeping; a lock error must not abort compress()."""
+        try:
+            if exhaust:
+                self._dag.exhaust_repair_attempts(node_id)
+            else:
+                self._dag.record_repair_attempt(node_id)
+        except Exception:
+            logger.debug("LCM repair-attempt bookkeeping for node %d failed", node_id, exc_info=True)
 
     def _summary_frontier_nodes(self) -> List[SummaryNode]:
         """Return all provider-visible summary frontier nodes for the active session."""
@@ -6731,7 +6766,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         fanin = max(2, self._config.condensation_fanin)
         preferred_max_depth = self._config.incremental_max_depth
         for depth in sorted(by_depth):
-            nodes = by_depth[depth]
+            nodes = self._condensable_prefix_before_degraded(by_depth[depth], fanin)
             within_preferred_depth = preferred_max_depth < 0 or depth < preferred_max_depth
             if within_preferred_depth and len(nodes) >= fanin:
                 return nodes[:fanin]

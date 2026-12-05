@@ -357,7 +357,11 @@ class SummaryDAG:
     def next_degraded_node(
         self, session_id: str, *, max_attempts: int = DEGRADED_REPAIR_MAX_ATTEMPTS
     ) -> Optional[SummaryNode]:
-        """Return the oldest live degraded node with repair attempts left."""
+        """Return the next live degraded node with repair attempts left.
+
+        Frontier (not yet condensed) nodes come first: they are what the
+        provider sees, and they hold back condensation until repaired.
+        """
         with self._db_lock:
             if not self._summary_quality_table_exists():
                 return None
@@ -366,10 +370,29 @@ class SummaryDAG:
                     JOIN summary_nodes n ON n.node_id = q.node_id
                     WHERE q.degraded = 1 AND n.session_id = ?
                       AND q.repair_attempts < ?
-                    ORDER BY n.depth, n.node_id LIMIT 1""",
+                    ORDER BY EXISTS (
+                        SELECT 1 FROM summary_nodes p, json_each(p.source_ids) refs
+                        WHERE p.session_id = n.session_id AND p.depth > n.depth
+                          AND p.source_type = 'nodes'
+                          AND refs.type = 'integer' AND refs.value = n.node_id
+                    ), n.depth, n.node_id LIMIT 1""",
                 (session_id, int(max_attempts)),
             ).fetchone()
         return self._row_to_node(row) if row else None
+
+    def exhaust_repair_attempts(
+        self, node_id: int, *, max_attempts: int = DEGRADED_REPAIR_MAX_ATTEMPTS
+    ) -> None:
+        """Mark a degraded node as out of repair attempts (it has no usable source)."""
+        with self._db_lock:
+            if not self._summary_quality_table_exists():
+                return
+            self._conn.execute(
+                f"UPDATE {SUMMARY_QUALITY_TABLE} SET repair_attempts = MAX(repair_attempts, ?) "
+                "WHERE node_id = ?",
+                (int(max_attempts), int(node_id)),
+            )
+            self._conn.commit()
 
     def record_repair_attempt(self, node_id: int) -> None:
         with self._db_lock:
