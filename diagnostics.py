@@ -140,6 +140,35 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             warning_only = True
         else:
             rationale = "summary-quality diagnostic failures mean doctor could not read DAG quality state reliably"
+    elif name == "degraded_summaries":
+        live_degraded = 0
+        orphan_rows = 0
+        if isinstance(detail, dict):
+            live_degraded = int(detail.get("degraded_nodes_total", 0) or 0)
+            orphan_rows = int(detail.get("orphan_quality_rows", 0) or 0)
+        if status == "warn":
+            parts = []
+            if live_degraded:
+                parts.append(
+                    "degraded nodes are re-summarized one per later successful compaction "
+                    "(up to 3 attempts each); check the summary model/provider if the count stays high"
+                )
+            if orphan_rows:
+                parts.append(
+                    "lcm_summary_quality rows whose node_id no longer exists in summary_nodes are inert "
+                    "bookkeeping left by an older build; do not delete them by hand without a backup"
+                )
+            command = "; ".join(parts) or "inspect the degraded_summaries detail"
+            warning_only = True
+            if orphan_rows and live_degraded:
+                rationale = "orphan sidecar rows do not affect recall; live degraded nodes are repaired automatically"
+            elif orphan_rows:
+                rationale = "orphan sidecar rows do not affect recall"
+            else:
+                action = DOCTOR_ACTION_SAFE_IGNORE
+                rationale = "degraded nodes hold a bounded deterministic truncation and are repaired automatically"
+        else:
+            rationale = "degraded-summary diagnostic failures mean doctor could not read the summary-quality sidecar"
     elif name == "config_validation":
         command = "inspect LCM_* environment/config values and adjust only intentional operator overrides"
     elif name == "source_lineage_hygiene" and status == "warn":

@@ -109,7 +109,8 @@ def test_restricted_doctor_does_not_expose_global_metadata(tmp_path):
         engine.on_session_start('mine',conversation_id='contact:mine',platform='bluebubbles')
         for response in (lcm_doctor({},engine=engine),engine.handle_tool_call('lcm_doctor',{})):
             assert json.loads(response)=={'error':'LCM database diagnostics require operator access'}
-    finally:engine.shutdown()
+    finally:
+        engine.shutdown()
 
 
 def test_all_restricted_maintenance_commands_are_denied():
@@ -137,9 +138,11 @@ def test_restricted_status_never_calls_global_diagnostics(tmp_path,monkeypatch):
             assert 'FOREIGN-SESSION-CANARY' not in output
             assert data['store']['messages']==1
     finally:
-        engine.shutdown();foreign.shutdown()
+        engine.shutdown()
+        foreign.shutdown()
     unbound=_engine(tmp_path/'unbound-status.db')
     try:
         for command in ['', 'status']:
             assert 'unbound' in json.loads(handle_lcm_command(command,unbound))['error']
-    finally:unbound.shutdown()
+    finally:
+        unbound.shutdown()
