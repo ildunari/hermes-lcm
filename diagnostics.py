@@ -140,6 +140,27 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             warning_only = True
         else:
             rationale = "summary-quality diagnostic failures mean doctor could not read DAG quality state reliably"
+    elif name == "degraded_summaries":
+        orphan_rows = 0
+        if isinstance(detail, dict):
+            orphan_rows = int(detail.get("orphan_quality_rows", 0) or 0)
+        if status == "warn" and not orphan_rows:
+            action = DOCTOR_ACTION_SAFE_IGNORE
+            command = (
+                "no action needed: degraded nodes are re-summarized one per later successful "
+                "compaction (up to 3 attempts each); check the summary model/provider if the count stays high"
+            )
+            warning_only = True
+            rationale = "degraded nodes hold a bounded deterministic truncation and are repaired automatically"
+        elif status == "warn":
+            command = (
+                "inspect lcm_summary_quality rows whose node_id no longer exists in summary_nodes; "
+                "they are inert bookkeeping left by an older build and are not counted as live degraded nodes"
+            )
+            warning_only = True
+            rationale = "orphan sidecar rows do not affect recall, but should not be deleted by hand without a backup"
+        else:
+            rationale = "degraded-summary diagnostic failures mean doctor could not read the summary-quality sidecar"
     elif name == "config_validation":
         command = "inspect LCM_* environment/config values and adjust only intentional operator overrides"
     elif name == "source_lineage_hygiene" and status == "warn":

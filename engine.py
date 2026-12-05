@@ -6425,6 +6425,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
+            if (
+                self._config.degraded_summary_repair_enabled
+                and not force_overflow
+                and not critical_budget_pressure
+            ):
+                uncondensed = self._condensable_prefix_before_degraded(uncondensed)
             if len(uncondensed) < fanin:
                 continue
 
@@ -6457,6 +6463,29 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         if not condensed_any and leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
             self._last_condensation_suppressed_reason = suppression_reason
+
+    def _condensable_prefix_before_degraded(
+        self, nodes: List[SummaryNode]
+    ) -> List[SummaryNode]:
+        """Stop a condensation group at the first still-repairable degraded node.
+
+        A parent condensed from a deterministic fallback would keep that text
+        forever, and once the child has a parent it leaves the frontier, so a
+        later repair could never reach the context. Hold condensation behind
+        the node (keeping chronological order) until it is repaired or out of
+        repair attempts. Overflow and critical pressure bypass this.
+        """
+        try:
+            repairable = self._dag.repairable_degraded_node_ids(
+                [node.node_id for node in nodes]
+            )
+        except Exception:
+            logger.debug("LCM degraded-node lookup for condensation failed", exc_info=True)
+            return nodes
+        for index, node in enumerate(nodes):
+            if node.node_id in repairable:
+                return nodes[:index]
+        return nodes
 
     def _condense_summary_nodes(
         self,
@@ -6546,7 +6575,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             text = "\n\n---\n\n".join(child.summary for child in children)
             return text, sum(child.token_count for child in children)
         rows = self._store.get_batch(list(node.source_ids or []))
-        messages = [self._store.to_openai_msg(rows[sid]) for sid in node.source_ids if sid in rows]
+        messages = []
+        for sid in node.source_ids:
+            if sid not in rows:
+                continue
+            msg = self._store.to_openai_msg(rows[sid])
+            content = msg.get("content")
+            if isinstance(content, str) and is_externalized_placeholder(content):
+                # The leaf pass summarized the full message the host sent; the
+                # store keeps a raw_payload stub. Hydrate it so the repair sees
+                # the same text and source_tokens reflects the real size.
+                hydrated = self._hydrate_raw_payload_stub(content, rows[sid])
+                if hydrated is None:
+                    # Payload gone (GC'd or missing): a summary of the stub
+                    # would be worthless, so report no usable source.
+                    return "", 0
+                msg["content"] = hydrated
+            messages.append(msg)
         if not messages:
             return "", 0
         previous_map = self._current_compress_store_ids_by_message_id
@@ -6558,6 +6603,30 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         finally:
             self._current_compress_store_ids_by_message_id = previous_map
         return text, count_messages_tokens(messages)
+
+    def _hydrate_raw_payload_stub(self, content: str, row: Dict[str, Any]) -> Optional[str]:
+        """Return the externalized ``raw_payload`` text behind ``content``.
+
+        Other placeholder kinds (tool results, media) are returned unchanged,
+        because the leaf pass saw those stubs too. Returns None when a
+        raw_payload stub cannot be loaded.
+        """
+        ref = extract_externalized_ref(content.strip())
+        payload = (
+            load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home)
+            if ref
+            else None
+        )
+        if payload is None:
+            return None if "kind=raw_payload" in content else content
+        if payload.get("kind") != "raw_payload":
+            return content
+        session_id = str(row.get("session_id") or self._session_id or "")
+        payload_session_id = str(payload.get("session_id") or "")
+        if session_id and payload_session_id and payload_session_id != session_id:
+            return None
+        payload_content = payload.get("content")
+        return payload_content if isinstance(payload_content, str) else None
 
     def _maybe_repair_degraded_summary(self) -> bool:
         """Re-summarize at most one degraded node from its stored sources.
@@ -6579,6 +6648,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return False
         if node is None:
             return False
+        self._check_compaction_cancelled()
         try:
             text, source_tokens = self._degraded_summary_source_text(node)
             if not text or source_tokens <= 0:
@@ -6614,15 +6684,33 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if int(level) >= 3:
             self._dag.record_repair_attempt(node.node_id)
             return False
-        self._dag.replace_degraded_summary(
-            node.node_id,
-            summary=summary_text,
-            token_count=count_tokens(summary_text),
-            expand_hint=self._extract_expand_hint(summary_text),
-            level=int(level),
-        )
-        self._purge_embeddings_for_nodes([node.node_id])
-        self._invalidate_rollups_for_published_node(node)
+        # The new leaf is already committed; a failure here (SQLITE_BUSY from
+        # another process, disk errors) must not abort compress() before it
+        # assembles the active context.
+        try:
+            self._check_compaction_cancelled()
+            replaced = self._dag.replace_degraded_summary(
+                node.node_id,
+                summary=summary_text,
+                token_count=count_tokens(summary_text),
+                expand_hint=self._extract_expand_hint(summary_text),
+                level=int(level),
+            )
+            if not replaced:
+                # Another process repaired or deleted the node meanwhile.
+                logger.info("LCM degraded node %d changed during repair; skipped", node.node_id)
+                return False
+            self._purge_embeddings_for_nodes([node.node_id])
+            self._invalidate_rollups_for_published_node(node)
+        except Exception as exc:
+            if type(exc).__name__ == "AuxiliaryExplicitCancellation":
+                raise
+            logger.warning("LCM degraded-summary repair write for node %d failed: %s", node.node_id, exc)
+            try:
+                self._dag.record_repair_attempt(node.node_id)
+            except Exception:
+                logger.debug("LCM repair-attempt bookkeeping failed", exc_info=True)
+            return False
         logger.info("LCM re-summarized degraded node %d (L%d)", node.node_id, level)
         return True
 

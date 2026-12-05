@@ -594,6 +594,22 @@ def _truncate_text_to_tokens(text: str, max_tokens: int, *, from_end: bool = Fal
     return text[-char_budget:] if from_end else text[:char_budget]
 
 
+# L3 never keeps more than this fraction of its source, so a fallback always
+# shrinks the input even when the source is already under l3_truncate_tokens.
+_L3_MAX_SOURCE_RATIO = 0.5
+
+
+def _l3_target_tokens(text: str, source_tokens: int, ceiling: int) -> int:
+    """Token target for the L3 fallback: the ceiling, capped below the source.
+
+    Bounded by both the serialized text and the caller's raw ``source_tokens``
+    (whichever is smaller), so the fallback is strictly shorter than either.
+    """
+    text_tokens = count_tokens(text)
+    source_size = min(text_tokens, source_tokens) if source_tokens > 0 else text_tokens
+    return max(1, min(int(ceiling), int(source_size * _L3_MAX_SOURCE_RATIO)))
+
+
 def _deterministic_truncate(text: str, max_tokens: int) -> str:
     """Level 3: no LLM, just truncate deterministically.
 
@@ -709,7 +725,11 @@ def summarize_with_escalation(
         logger.debug("L2 summarization succeeded (%d tokens)", count_tokens(l2_result))
         return l2_result, 2
 
-    # Level 3: deterministic truncation — guaranteed convergence
-    l3_result = _deterministic_truncate(text, l3_truncate_tokens)
+    # Level 3: deterministic truncation — guaranteed convergence. The configured
+    # ceiling alone would return any source at or under it unchanged, which
+    # makes no progress, so also bound the result to a fraction of the source.
+    l3_result = _deterministic_truncate(
+        text, _l3_target_tokens(text, source_tokens, l3_truncate_tokens)
+    )
     logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
     return l3_result, 3

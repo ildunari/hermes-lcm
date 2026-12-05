@@ -349,7 +349,76 @@ _INTERIM_FEATURE_FAMILIES: tuple[dict[str, str], ...] = (
     },
 )
 
-_PRESERVED_FEATURE_FAMILIES = ("lcm_query", "lcm_trajectory")
+# Preserved families must match this build's shape exactly before a downgrade.
+# ``lcm_summary_quality`` records which summaries are deterministic fallbacks;
+# that cannot be rebuilt from other state, so it is never dropped.
+_PRESERVED_FEATURE_FAMILIES = ("lcm_query", "lcm_trajectory", "lcm_summary_quality")
+
+_SUMMARY_QUALITY_TABLE = "lcm_summary_quality"
+_SUMMARY_QUALITY_COLUMNS = frozenset(
+    {
+        "node_id",
+        "summary_level",
+        "degraded",
+        "reason",
+        "recorded_at",
+        "repair_attempts",
+        "repaired_at",
+    }
+)
+_SUMMARY_QUALITY_INDEXES = frozenset({"idx_lcm_summary_quality_degraded"})
+
+
+def verify_summary_quality_schema(conn: sqlite3.Connection) -> list[str]:
+    """Return findings for a summary-quality sidecar that is not this build's shape.
+
+    Extra tables, columns or indexes are reported with ``unexpected-`` prefixes
+    (a newer build owns them); missing pieces are reported as ``table:`` /
+    ``column:`` / ``index:``. An empty list means the sidecar matches exactly.
+    """
+    findings: list[str] = []
+    tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name LIKE 'lcm_summary_quality%'"
+        )
+    }
+    findings.extend(
+        f"unexpected-table:{table}"
+        for table in sorted(tables - {_SUMMARY_QUALITY_TABLE})
+    )
+    if _SUMMARY_QUALITY_TABLE not in tables:
+        findings.append(f"table:{_SUMMARY_QUALITY_TABLE}")
+        return findings
+    actual = {
+        str(row[1])
+        for row in conn.execute(f"PRAGMA table_info({_SUMMARY_QUALITY_TABLE})")
+    }
+    findings.extend(
+        f"column:{_SUMMARY_QUALITY_TABLE}.{column}"
+        for column in sorted(_SUMMARY_QUALITY_COLUMNS - actual)
+    )
+    findings.extend(
+        f"unexpected-column:{_SUMMARY_QUALITY_TABLE}.{column}"
+        for column in sorted(actual - _SUMMARY_QUALITY_COLUMNS)
+    )
+    indexes = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
+            "AND name NOT LIKE 'sqlite_autoindex_%'",
+            (_SUMMARY_QUALITY_TABLE,),
+        )
+    }
+    findings.extend(
+        f"index:{name}" for name in sorted(_SUMMARY_QUALITY_INDEXES - indexes)
+    )
+    findings.extend(
+        f"unexpected-index:{name}"
+        for name in sorted(indexes - _SUMMARY_QUALITY_INDEXES)
+    )
+    return findings
 
 
 def _family_verifier(prefix: str):
@@ -372,6 +441,8 @@ def _family_verifier(prefix: str):
         from .trajectory_store import _verify_trajectory_schema
 
         return _verify_trajectory_schema
+    if prefix == "lcm_summary_quality":
+        return verify_summary_quality_schema
     return None
 
 

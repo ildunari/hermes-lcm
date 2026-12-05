@@ -259,6 +259,13 @@ def test_f2_inner_purge_and_rollup_errors_are_already_contained(tmp_path, monkey
     import hermes_lcm.rollup_builder as rollup_builder
     import hermes_lcm.vector_store as vector_store
 
+    import hermes_lcm.escalation as escalation
+
+    # Background rollup maintenance (started at session bind) makes a real
+    # summarizer call on its own thread; without a host it fails, opens the
+    # shared circuit breaker, and the repair then correctly declines to run.
+    # Stub the LLM chain so this control is deterministic.
+    monkeypatch.setattr(escalation, "_invoke_summary_llm_chain", lambda *a, **kw: "Rollup summary.")
     engine = _engine(tmp_path, temporal_rollups_enabled=True)
     try:
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
@@ -500,5 +507,121 @@ def test_f4_d1_condensation_does_not_absorb_degraded_d0_before_repair(tmp_path, 
             f"session degraded count={engine._dag.count_degraded_nodes(SESSION)}); "
             f"D0 on frontier={degraded_id in frontier_ids}"
         )
+    finally:
+        engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Regressions for the fixes (fix/neon-2f98be6)
+# ---------------------------------------------------------------------------
+
+
+def test_f3_repair_skips_node_when_raw_payload_is_missing(tmp_path, monkeypatch):
+    """A GC'd raw_payload must not be summarized as a stub; the node is skipped."""
+    import shutil
+
+    ext_dir = tmp_path / "externalized"
+    engine = _engine(
+        tmp_path,
+        large_output_externalization_enabled=True,
+        large_output_externalization_threshold_chars=200,
+        large_output_externalization_path=str(ext_dir),
+    )
+    messages = [
+        {"role": "user", "content": "needle " + ("requirement detail " * 300)},
+        {"role": "assistant", "content": "ack " + "a" * 400},
+        {"role": "user", "content": "fresh one"},
+    ]
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        engine.compress(messages, force=True)
+        target = engine._dag.get_session_nodes(SESSION)[0]
+        shutil.rmtree(ext_dir)
+        assert engine._degraded_summary_source_text(target) == ("", 0)
+    finally:
+        engine.shutdown()
+
+
+def test_f4_repair_runs_before_condensation_and_parent_gets_repaired_text(tmp_path, monkeypatch):
+    engine = _engine(tmp_path, condensation_fanin=2, incremental_max_depth=3)
+    calls = []
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        first = engine.compress(_messages("one"), force=True)
+        degraded_id = engine._dag.get_session_nodes(SESSION)[0].node_id
+
+        def good(**kwargs):
+            calls.append(kwargs)
+            prov = kwargs.get("source_provenance") or {}
+            if _is_repair_call(kwargs):
+                return "REPAIRED_D0 summary\nExpand for details about: old", 1
+            if prov.get("source_type") == "summary_nodes":
+                return "D1_CONDENSED summary\nExpand for details about: both", 1
+            return "GOOD_D0 summary\nExpand for details about: two", 1
+
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", good)
+        engine.compress(first + _messages("two"), force=True)
+        order = [
+            "repair" if _is_repair_call(c)
+            else ("condense" if (c.get("source_provenance") or {}).get("source_type") == "summary_nodes" else "leaf")
+            for c in calls
+        ]
+        assert order == ["leaf", "repair", "condense"], order
+        condense_text = next(c["text"] for c in calls if order[calls.index(c)] == "condense")
+        assert "REPAIRED_D0" in condense_text and "TRUNC_FALLBACK" not in condense_text
+        assert not engine._dag.is_node_degraded(degraded_id)
+    finally:
+        engine.shutdown()
+
+
+def test_f4_unrepairable_degraded_node_is_held_out_of_condensation(tmp_path, monkeypatch):
+    """While a degraded D0 still has attempts left and the repair fails, the
+    D1 condensation must not absorb it."""
+    engine = _engine(tmp_path, condensation_fanin=2, incremental_max_depth=3)
+    calls = []
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        first = engine.compress(_messages("one"), force=True)
+        degraded_id = engine._dag.get_session_nodes(SESSION)[0].node_id
+
+        def repair_fails(**kwargs):
+            calls.append(kwargs)
+            if _is_repair_call(kwargs):
+                return "STILL_TRUNC", 3
+            return "GOOD summary\nExpand for details about: x", 1
+
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", repair_fails)
+        engine.compress(first + _messages("two"), force=True)
+        assert _repair_attempts(engine, degraded_id) == 1
+        assert not [n for n in engine._dag.get_session_nodes(SESSION) if degraded_id in (n.source_ids or []) and n.depth == 1]
+        assert degraded_id in {n.node_id for n in engine._dag.get_session_frontier(SESSION)}
+    finally:
+        engine.shutdown()
+
+
+def test_f2_cancellation_during_repair_write_still_propagates(tmp_path, monkeypatch):
+    """The try/except around the repair write must not swallow cancellation."""
+
+    class AuxiliaryExplicitCancellation(Exception):
+        pass
+
+    engine = _engine(tmp_path)
+    try:
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kw: ("TRUNC_FALLBACK", 3))
+        engine.compress(_messages("one"), force=True)
+        monkeypatch.setattr(
+            lcm_engine, "summarize_with_escalation", lambda **kw: ("good summary\nExpand for details about: x", 1)
+        )
+
+        def cancel(*a, **kw):
+            raise AuxiliaryExplicitCancellation()
+
+        monkeypatch.setattr(engine._dag, "replace_degraded_summary", cancel)
+        try:
+            engine._maybe_repair_degraded_summary()
+        except AuxiliaryExplicitCancellation:
+            pass
+        else:
+            raise AssertionError("cancellation was swallowed by the repair write guard")
     finally:
         engine.shutdown()

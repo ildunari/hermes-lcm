@@ -1,7 +1,8 @@
 """Offline regressions for the gate, L3, and quality sidecar on 2f98be6.
 
-Strict xfails assert the desired behavior. Run with --runxfail to see the
-failures on the verification branch; remove each mark when fixing its cause.
+Findings 5, 6 and 7 are fixed and their tests run normally. Finding 8 (an
+oversized newest user turn) was only PARTIAL and is out of scope for this fix;
+its strict xfail stays as a marker until a split-input guard lands.
 """
 
 import pytest
@@ -43,15 +44,7 @@ def make_engine(tmp_path):
 @pytest.mark.parametrize(
     "observed",
     [
-        pytest.param(
-            10,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="#5: a stale positive count vetoes a leaf pass",
-            ),
-            id="stale",
-        ),
+        pytest.param(10, id="stale"),
         pytest.param(None, id="no-observation"),
     ],
 )
@@ -89,18 +82,11 @@ def test_eligible_leaf_compacts_when_counted_prompt_exceeds_threshold(
     assert nodes and count_messages_tokens(result) < counted, evidence
 
 
-_L3_NO_PROGRESS = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="#6: L3 returns the source unchanged",
-)
-
-
 @pytest.mark.parametrize(
     "input_tokens",
     [
-        pytest.param(400, marks=_L3_NO_PROGRESS, id="below-limit"),
-        pytest.param(2000, marks=_L3_NO_PROGRESS, id="at-limit"),
+        pytest.param(400, id="below-limit"),
+        pytest.param(2000, id="at-limit"),
         pytest.param(2200, id="above-limit"),
     ],
 )
@@ -131,9 +117,6 @@ def test_l3_fallback_shrinks_even_when_source_is_at_or_below_limit(
     assert output_tokens < input_tokens
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="#7: node deletion leaks a quality row"
-)
 def test_delete_node_batch_removes_only_deleted_nodes_quality_rows(make_engine):
     engine = make_engine(context_length=1000)
     dag = engine._dag
@@ -164,11 +147,6 @@ def test_delete_node_batch_removes_only_deleted_nodes_quality_rows(make_engine):
     assert remaining == [retained.node_id], evidence
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="#7: classifier ignores the quality schema shape",
-)
 def test_newer_quality_schema_is_not_classified_as_interim(make_engine):
     dag = make_engine(context_length=1000)._dag
     node = SummaryNode(
@@ -186,6 +164,57 @@ def test_newer_quality_schema_is_not_classified_as_interim(make_engine):
     classification = classify_version_mismatch(conn)
     print(f"future quality column on stamped schema 6: classification={classification}")
     assert classification == VERSION_MISMATCH_GENUINELY_NEWER
+
+
+def test_doctor_reports_orphan_quality_rows_with_dedicated_guidance(make_engine):
+    import json
+
+    from hermes_lcm.tools import lcm_doctor
+
+    engine = make_engine(context_length=1000)
+    dag = engine._dag
+    node = SummaryNode(session_id="verification", depth=0, summary="Degraded", token_count=2)
+    dag.add_node(node)
+    dag.mark_node_degraded(node.node_id, level=3)
+    # Simulate a row left behind by a build without the cascade.
+    with dag.connection as conn:
+        conn.execute("DELETE FROM summary_nodes WHERE node_id = ?", (node.node_id,))
+    assert dag.count_degraded_nodes() == 0
+    assert dag.count_orphan_quality_rows() == 1
+    payload = json.loads(lcm_doctor({}, engine=engine))
+    check = next(c for c in payload["checks"] if c["check"] == "degraded_summaries")
+    assert check["status"] == "warn"
+    assert check["detail"]["orphan_quality_rows"] == 1
+    guidance = next(g for g in payload["guidance"] if g["check"] == "degraded_summaries")
+    assert "lcm_summary_quality" in guidance["operator_action"]
+    assert guidance["warning_only"] is True
+
+
+def test_current_quality_schema_still_classifies_as_interim(make_engine):
+    from hermes_lcm.db_bootstrap import verify_summary_quality_schema
+
+    dag = make_engine(context_length=1000)._dag
+    node = SummaryNode(session_id="verification", depth=0, summary="Degraded", token_count=2)
+    dag.add_node(node)
+    dag.mark_node_degraded(node.node_id, level=3)
+    conn = dag.connection
+    assert verify_summary_quality_schema(conn) == []
+    with conn:
+        conn.execute("UPDATE metadata SET value = '6' WHERE key = 'schema_version'")
+    assert classify_version_mismatch(conn) == VERSION_MISMATCH_INTERIM_STAMP
+    with conn:
+        conn.execute("UPDATE metadata SET value = '5' WHERE key = 'schema_version'")
+
+
+def test_l3_target_never_exceeds_configured_ceiling():
+    text = " red" * 10_000
+    result = escalation._deterministic_truncate(
+        text, escalation._l3_target_tokens(text, count_tokens(text), 2000)
+    )
+    assert count_tokens(result) <= 2000
+    # The helper itself keeps pass-through semantics for other callers.
+    short = " red" * 10
+    assert escalation._deterministic_truncate(short, 2000) == short
 
 
 def _overflow_engine(make_engine, *, tail_limit, reserve=0):

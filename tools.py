@@ -7189,19 +7189,21 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
     try:
         degraded_total = engine._dag.count_degraded_nodes()
         degraded_session = engine._dag.count_degraded_nodes(session_id) if session_id else 0
+        orphan_quality_rows = engine._dag.count_orphan_quality_rows()
         checks.append({
             "check": "degraded_summaries",
-            "status": "warn" if degraded_total else "pass",
+            "status": "warn" if (degraded_total or orphan_quality_rows) else "pass",
             "detail": (
                 {
                     "degraded_nodes_total": degraded_total,
                     "degraded_nodes_session": degraded_session,
+                    "orphan_quality_rows": orphan_quality_rows,
                     "note": (
                         "nodes hold a deterministic truncation instead of a model "
                         "summary; one is re-summarized per later successful compaction"
                     ),
                 }
-                if degraded_total
+                if (degraded_total or orphan_quality_rows)
                 else "no degraded summary nodes"
             ),
         })

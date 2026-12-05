@@ -37,6 +37,8 @@ from .db_bootstrap import (
 # the FTS rank at a fixed column position.
 SUMMARY_QUALITY_TABLE = "lcm_summary_quality"
 SUMMARY_QUALITY_MIGRATION_STEP = "summary_quality_v1"
+# Bounded repair attempts per degraded node (see engine repair path).
+DEGRADED_REPAIR_MAX_ATTEMPTS = 3
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
@@ -353,7 +355,7 @@ class SummaryDAG:
             return bool(row and row[0])
 
     def next_degraded_node(
-        self, session_id: str, *, max_attempts: int = 3
+        self, session_id: str, *, max_attempts: int = DEGRADED_REPAIR_MAX_ATTEMPTS
     ) -> Optional[SummaryNode]:
         """Return the oldest live degraded node with repair attempts left."""
         with self._db_lock:
@@ -393,21 +395,38 @@ class SummaryDAG:
 
         Node identity, depth, lineage and time window are unchanged, so parents
         and source mappings stay valid.
+
+        Another process may repair or delete the node between the caller's
+        read and this write, so the row is re-read inside the write
+        transaction. Returns False (and changes nothing) when the node is gone
+        or no longer degraded.
         """
         with self._db_lock:
-            row = self._conn.execute(
-                "SELECT summary FROM summary_nodes WHERE node_id = ?", (int(node_id),)
-            ).fetchone()
-            if row is None:
+            if not self._summary_quality_table_exists():
                 return False
-            old_summary = row[0]
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
-                self._conn.execute(
+                # Re-read under the write lock: the FTS 'delete' below must be
+                # fed the exact text currently indexed, or the external-content
+                # index is corrupted.
+                row = self._conn.execute(
+                    f"""SELECT n.summary FROM summary_nodes n
+                        JOIN {SUMMARY_QUALITY_TABLE} q ON q.node_id = n.node_id
+                        WHERE n.node_id = ? AND q.degraded = 1""",
+                    (int(node_id),),
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return False
+                old_summary = row[0]
+                cur = self._conn.execute(
                     "UPDATE summary_nodes SET summary = ?, token_count = ?, expand_hint = ? "
                     "WHERE node_id = ?",
                     (summary, int(token_count), expand_hint, int(node_id)),
                 )
+                if cur.rowcount != 1:
+                    self._conn.rollback()
+                    return False
                 # nodes_fts is external-content with insert/delete triggers only.
                 self._conn.execute(
                     "INSERT INTO nodes_fts(nodes_fts, rowid, summary) VALUES('delete', ?, ?)",
@@ -417,18 +436,50 @@ class SummaryDAG:
                     "INSERT INTO nodes_fts(rowid, summary) VALUES (?, ?)",
                     (int(node_id), summary),
                 )
-                self._ensure_summary_quality_table()
-                self._conn.execute(
+                cur = self._conn.execute(
                     f"""UPDATE {SUMMARY_QUALITY_TABLE}
                         SET degraded = 0, summary_level = ?, repaired_at = ?
-                        WHERE node_id = ?""",
+                        WHERE node_id = ? AND degraded = 1""",
                     (int(level), time.time(), int(node_id)),
                 )
+                if cur.rowcount != 1:
+                    self._conn.rollback()
+                    return False
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
         return True
+
+    def repairable_degraded_node_ids(
+        self, node_ids: Sequence[int], *, max_attempts: int = DEGRADED_REPAIR_MAX_ATTEMPTS
+    ) -> set[int]:
+        """Return the subset of ``node_ids`` that are degraded with repair attempts left."""
+        ids = [int(node_id) for node_id in node_ids if node_id]
+        if not ids:
+            return set()
+        with self._db_lock:
+            if not self._summary_quality_table_exists():
+                return set()
+            placeholders = ",".join("?" for _ in ids)
+            rows = self._conn.execute(
+                f"SELECT node_id FROM {SUMMARY_QUALITY_TABLE} "
+                f"WHERE degraded = 1 AND repair_attempts < ? AND node_id IN ({placeholders})",
+                (int(max_attempts), *ids),
+            ).fetchall()
+        return {int(row[0]) for row in rows}
+
+    def count_orphan_quality_rows(self) -> int:
+        """Count summary-quality sidecar rows whose summary node no longer exists."""
+        with self._db_lock:
+            if self._conn is None or not self._summary_quality_table_exists():
+                return 0
+            return int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) FROM {SUMMARY_QUALITY_TABLE} q WHERE NOT EXISTS "
+                    "(SELECT 1 FROM summary_nodes n WHERE n.node_id = q.node_id)"
+                ).fetchone()[0]
+            )
 
     @staticmethod
     def stage_delete_session_scope(
@@ -488,6 +539,16 @@ class SummaryDAG:
                 f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
                 node_ids,
             )
+            # The summary-quality sidecar is created lazily and has no FK, so
+            # drop its rows for these nodes in the caller's transaction.
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+                (SUMMARY_QUALITY_TABLE,),
+            ).fetchone():
+                conn.execute(
+                    f"DELETE FROM {SUMMARY_QUALITY_TABLE} WHERE node_id IN ({id_placeholders})",
+                    node_ids,
+                )
         return node_ids
 
     def _delete_nodes_batched(

@@ -619,12 +619,16 @@ class CompactionMixin:
         anchor_source_messages = list(working_messages)
         pressure_messages = messages if len(messages) == len(working_messages) else working_messages
         leaf_compacted_this_turn = False
+        leaf_l3_this_call = False
         dropped_replayed_scaffold_messages = False
         leaf_passes = 0
-        estimated_active_tokens = (
+        # A host observation can lag (it describes the previous request), so
+        # never let a smaller stale observation hide a larger counted prompt.
+        estimated_active_tokens = max(
             observed_prompt_tokens
             if observed_prompt_tokens is not None and observed_prompt_tokens > 0
-            else count_messages_tokens(messages)
+            else 0,
+            count_messages_tokens(messages),
         )
         threshold_full_sweep_active = bool(
             self._config.threshold_full_sweep_enabled
@@ -987,6 +991,8 @@ class CompactionMixin:
             self._check_compaction_cancelled()
             self._dag.add_node(node)
             self._record_summary_level(node, _level)
+            if int(_level or 0) >= 3:
+                leaf_l3_this_call = True
             if save_leaf_inputs:
                 expected_sources = [
                     entry[1] for msg in source_lineage_chunk
@@ -1130,6 +1136,13 @@ class CompactionMixin:
         # condenses after the eligible raw prefix has been drained, and shares
         # the same total pass/deadline budget as its leaf work.
         condensation_passes = 0
+        if not force_overflow and not threshold_full_sweep_active and not leaf_l3_this_call:
+            # Bounded opportunistic repair of an earlier deterministic-fallback
+            # node, now that the summarizer just succeeded. It runs before
+            # condensation so a repairable degraded node is fixed before it can
+            # be folded into a parent, and is skipped (without spending an
+            # attempt) when this call's own leaf pass fell back to L3.
+            self._maybe_repair_degraded_summary()
         if threshold_full_sweep_active:
             if sweep_raw_drained:
                 remaining_passes = max(
@@ -1151,10 +1164,6 @@ class CompactionMixin:
                 force_overflow=force_overflow,
                 critical_budget_pressure=critical_budget_pressure,
             )
-        if not force_overflow and not threshold_full_sweep_active:
-            # Bounded opportunistic repair of an earlier deterministic-fallback
-            # node now that the summarizer just succeeded.
-            self._maybe_repair_degraded_summary()
 
         # Step 7: Assemble new active context
         self._refresh_raw_backlog_debt(
