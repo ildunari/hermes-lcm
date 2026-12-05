@@ -694,3 +694,51 @@ def test_next_degraded_node_prefers_frontier_nodes(tmp_path):
         assert dag.next_degraded_node(SESSION).node_id == frontier
     finally:
         dag.close()
+
+
+def test_f4_hold_survives_cache_friendly_gate_opening(tmp_path):
+    """With cache-friendly condensation (min_debt_groups=2), the hold must
+    still protect a degraded node when the backlog reaches the gate."""
+    engine = _engine(
+        tmp_path,
+        condensation_fanin=2,
+        cache_friendly_condensation_enabled=True,
+        cache_friendly_min_debt_groups=2,
+    )
+    try:
+        dag = engine._dag
+        ids = []
+        for i in range(4):
+            node = SummaryNode(session_id=SESSION, depth=0, summary=f"leaf {i}", token_count=2,
+                               source_ids=[], source_type="messages", created_at=float(i + 1))
+            dag.add_node(node)
+            ids.append(node.node_id)
+        dag.mark_node_degraded(ids[1], level=3)
+        nodes = dag.get_uncondensed_at_depth(SESSION, 0)
+        held = engine._condensable_prefix_before_degraded(nodes, hold_limit=2 * 3)
+        assert [n.node_id for n in held] == ids[:1]
+    finally:
+        engine.shutdown()
+
+
+def test_threshold_sweep_prefers_healthy_group_over_releasing_degraded_hold(tmp_path):
+    engine = _engine(tmp_path, condensation_fanin=2, incremental_max_depth=3)
+    try:
+        dag = engine._dag
+        d0 = []
+        for i in range(4):
+            node = SummaryNode(session_id=SESSION, depth=0, summary=f"leaf {i}", token_count=2,
+                               source_ids=[], source_type="messages", created_at=float(i + 1))
+            dag.add_node(node)
+            d0.append(node.node_id)
+        dag.mark_node_degraded(d0[0], level=3)
+        d1 = []
+        for i in range(2):
+            node = SummaryNode(session_id=SESSION, depth=1, summary=f"mid {i}", token_count=2,
+                               source_ids=[], source_type="nodes", created_at=float(10 + i))
+            dag.add_node(node)
+            d1.append(node.node_id)
+        group = engine._select_threshold_sweep_condensation_group()
+        assert [n.node_id for n in group] == d1
+    finally:
+        engine.shutdown()

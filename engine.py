@@ -6436,7 +6436,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             total_uncondensed = len(uncondensed)
             if not force_overflow and not critical_budget_pressure:
-                uncondensed = self._condensable_prefix_before_degraded(uncondensed, fanin)
+                # Release the hold one group above whatever backlog the
+                # cache-friendly gate itself waits for, so the hold still
+                # protects a degraded node at the moment that gate opens.
+                hold_groups = 2
+                if leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
+                    hold_groups = max(1, self._config.cache_friendly_min_debt_groups) + 1
+                uncondensed = self._condensable_prefix_before_degraded(
+                    uncondensed, hold_limit=fanin * hold_groups
+                )
             if len(uncondensed) < fanin:
                 continue
 
@@ -6471,7 +6479,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._last_condensation_suppressed_reason = suppression_reason
 
     def _condensable_prefix_before_degraded(
-        self, nodes: List[SummaryNode], fanin: int
+        self, nodes: List[SummaryNode], *, hold_limit: Optional[int]
     ) -> List[SummaryNode]:
         """Stop a condensation group at the first still-repairable degraded node.
 
@@ -6479,15 +6487,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         forever, and once the child has a parent it leaves the frontier, so a
         later repair could never reach the context. Hold condensation behind
         the node (keeping chronological order) until it is repaired or out of
-        repair attempts. The hold is bounded: once two full groups are waiting
-        at this depth (for example during a summarizer outage, when every pass
-        is L3 and no repair runs), condensation proceeds anyway so the
-        frontier cannot grow without limit. Callers bypass it entirely under
-        overflow or critical pressure.
+        repair attempts. The hold is bounded by ``hold_limit``: once that many
+        nodes wait at this depth (for example during a summarizer outage, when
+        every pass is L3 and no repair runs), condensation proceeds anyway so
+        the frontier cannot grow without limit. ``None`` means no bound, for
+        callers that have their own progress fallback. Callers bypass the hold
+        entirely under overflow or critical pressure.
         """
         if not self._config.degraded_summary_repair_enabled:
             return nodes
-        if len(nodes) >= 2 * max(1, fanin):
+        if hold_limit is not None and len(nodes) >= hold_limit:
             return nodes
         try:
             repairable = self._dag.repairable_degraded_node_ids(
@@ -6766,9 +6775,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         fanin = max(2, self._config.condensation_fanin)
         preferred_max_depth = self._config.incremental_max_depth
         for depth in sorted(by_depth):
-            nodes = self._condensable_prefix_before_degraded(by_depth[depth], fanin)
             within_preferred_depth = preferred_max_depth < 0 or depth < preferred_max_depth
-            if within_preferred_depth and len(nodes) >= fanin:
+            if not within_preferred_depth:
+                continue
+            # No hold bound here: the pressure pass below guarantees progress
+            # once no healthy routine group exists at any preferred depth.
+            nodes = self._condensable_prefix_before_degraded(by_depth[depth], hold_limit=None)
+            if len(nodes) >= fanin:
                 return nodes[:fanin]
         # The frontier still exceeds its sweep target but no routine group is
         # available. Permit a same-depth partial group or depth beyond the

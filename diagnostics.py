@@ -160,8 +160,10 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
                 )
             command = "; ".join(parts) or "inspect the degraded_summaries detail"
             warning_only = True
-            if orphan_rows:
+            if orphan_rows and live_degraded:
                 rationale = "orphan sidecar rows do not affect recall; live degraded nodes are repaired automatically"
+            elif orphan_rows:
+                rationale = "orphan sidecar rows do not affect recall"
             else:
                 action = DOCTOR_ACTION_SAFE_IGNORE
                 rationale = "degraded nodes hold a bounded deterministic truncation and are repaired automatically"
