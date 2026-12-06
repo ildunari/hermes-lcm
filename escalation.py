@@ -12,6 +12,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import textwrap
 import threading
 import time
 from dataclasses import dataclass, field
@@ -336,6 +337,7 @@ def _invoke_summary_llm_chain(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     accepts_result: Callable[[str], bool] | None = None,
+    transform_result: Callable[[str], str] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
@@ -365,6 +367,10 @@ def _invoke_summary_llm_chain(
         except Exception as exc:
             logger.warning("LLM summarization failed: %s", exc)
             result = None
+        if result and transform_result is not None:
+            # Deterministic post-processing (the d1+ verbatim cap) runs before
+            # acceptance so a capped result is judged, not the raw one.
+            result = transform_result(result)
         if result and (accepts_result is None or accepts_result(result)):
             if circuit_breaker is not None:
                 circuit_breaker.record_success(candidate_model)
@@ -480,39 +486,60 @@ the raw user messages stay stored and searchable, so this section is a bounded i
 
 
 _VERBATIM_SECTION_RE = re.compile(
-    r"(^## User requests verbatim[ \t]*\n)(.*?)(?=^## |\Z)",
+    r"(^## User requests verbatim[ \t]*\r?\n)(.*?)(?=^## |^Expand for details about:|\Z)",
     re.DOTALL | re.MULTILINE,
 )
 _PROHIBITION_RE = re.compile(
     r"\b(never|do not|don't|dont|must not|mustn't|no longer|stop|avoid|without)\b",
     re.IGNORECASE,
 )
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 
 def _verbatim_blocks(body: str) -> list[str]:
-    """Split a verbatim section body into top-level items (bullet plus continuation)."""
+    """Split a verbatim section body into top-level items (bullet plus continuation).
+
+    The body is dedented first so a uniformly indented list still splits per
+    item, and lines inside a fenced block always continue the current item.
+    """
     blocks: list[str] = []
     current: list[str] = []
-    for line in body.splitlines():
-        top_level = bool(line.strip()) and not line[:1].isspace()
+    in_fence = False
+    for line in textwrap.dedent(body.replace("\r\n", "\n")).splitlines():
+        top_level = (not in_fence) and bool(line.strip()) and not line[:1].isspace()
         if top_level and current:
             blocks.append("\n".join(current).rstrip())
             current = []
         if line.strip() or current:
             current.append(line)
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
     if current:
         blocks.append("\n".join(current).rstrip())
     return [block for block in blocks if block.strip()]
+
+
+def _close_fences(text: str) -> str:
+    """Close a fenced block a truncation cut open, so it cannot swallow later headings."""
+    fences = sum(1 for line in text.splitlines() if _FENCE_RE.match(line))
+    return text + "\n```" if fences % 2 else text
+
+
+def _assemble_verbatim(kept: list[str]) -> str:
+    return "\n".join([*kept, DEEP_VERBATIM_POINTER])
 
 
 def cap_deep_verbatim_section(summary: str, token_budget: int) -> str:
     """Enforce the depth >= 1 verbatim cap deterministically.
 
     The prompt asks the summarizer to stay under the cap; this guarantees it.
-    Items are kept newest-first (sources are concatenated oldest to newest) and
-    whole; a single item larger than the cap is cut and marked. Dropped wording
-    is still in lcm.db, which the pointer line names. Summaries without the
-    section, or already under the cap, are returned unchanged.
+    Whole items are chosen standing prohibitions first, then newest first
+    (sources are concatenated oldest to newest), and written back in source
+    order as exact copies. Each addition is checked against the assembled
+    section, so the bound holds under the non-additive fallback estimator.
+    Only when no whole item fits is the top-priority item cut and marked.
+    Dropped wording is still in lcm.db, which the pointer line names.
+    Summaries without the section, or already under the cap, are unchanged.
     """
     match = _VERBATIM_SECTION_RE.search(summary or "")
     if match is None:
@@ -525,29 +552,31 @@ def cap_deep_verbatim_section(summary: str, token_budget: int) -> str:
         block for block in _verbatim_blocks(body)
         if block.strip() != DEEP_VERBATIM_POINTER
     ]
-    pointer_tokens = count_tokens(DEEP_VERBATIM_POINTER) + 1
-    room = max(1, cap - pointer_tokens)
-    # Standing prohibitions first, then newest first; output keeps source order.
     order = sorted(
         range(len(blocks)),
         key=lambda i: (bool(_PROHIBITION_RE.search(blocks[i])), i),
         reverse=True,
     )
     chosen: dict[int, str] = {}
-    used = 0
     for index in order:
-        block = blocks[index]
-        size = count_tokens(block) + 1
-        if used + size > room:
-            if not chosen and room > 4:
-                cut = _truncate_text_to_tokens(block, room - 3).rstrip()
-                chosen[index] = cut + " …"
-                used = room
-            continue
-        chosen[index] = block
-        used += size
+        trial = {**chosen, index: blocks[index]}
+        if count_tokens(_assemble_verbatim([trial[i] for i in sorted(trial)])) <= cap:
+            chosen = trial
+    if not chosen and order:
+        # No whole item fits: keep the top-priority one, cut to fit.
+        block = blocks[order[0]]
+        low, high, best = 1, max(1, count_tokens(block)), None
+        while low <= high:
+            mid = (low + high) // 2
+            cut = _close_fences(_truncate_text_to_tokens(block, mid).rstrip() + " …")
+            if count_tokens(_assemble_verbatim([cut])) <= cap:
+                best, low = cut, mid + 1
+            else:
+                high = mid - 1
+        if best is not None:
+            chosen = {order[0]: best}
     kept = [chosen[i] for i in sorted(chosen)]
-    new_body = "\n".join([*kept, DEEP_VERBATIM_POINTER]) + "\n\n"
+    new_body = _assemble_verbatim(kept) + "\n\n"
     logger.info(
         "LCM deep summary verbatim section capped: %d -> %d tokens (%d of %d items kept)",
         count_tokens(body.strip()), count_tokens(new_body.strip()), len(kept), len(blocks),
@@ -823,10 +852,12 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        transform_result=(
+            (lambda result: cap_deep_verbatim_section(result, token_budget))
+            if depth >= 1 else None
+        ),
     )
 
-    if l1_result and depth >= 1:
-        l1_result = cap_deep_verbatim_section(l1_result, token_budget)
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
@@ -851,10 +882,12 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        transform_result=(
+            (lambda result: cap_deep_verbatim_section(result, l2_budget))
+            if depth >= 1 else None
+        ),
     )
 
-    if l2_result and depth >= 1:
-        l2_result = cap_deep_verbatim_section(l2_result, l2_budget)
     if l2_result:
         logger.debug("L2 summarization succeeded (%d tokens)", count_tokens(l2_result))
         return l2_result, 2

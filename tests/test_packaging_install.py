@@ -738,6 +738,38 @@ def test_recall_policy_once_keeps_per_turn_evidence(tmp_path, monkeypatch):
     assert out["context"].startswith(policy + "\n\n[Hermes-LCM selective")
 
 
+def test_recall_policy_carrier_rules_follow_wire_and_fresh_tail(tmp_path, monkeypatch):
+    """Neon #2/#3: api_content replaces content on the wire; hidden LCM summary rows
+    never count; a carrier outside the engine's fresh tail may be compacted away
+    this turn (the hook runs before turn-start compaction), so it does not count."""
+    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_policy_wire")
+    policy = module.get_recall_policy()
+    live = module._policy_already_live
+
+    shadow = {"role": "user", "content": "x\n\n" + policy, "api_content": "x"}
+    assert not live({"conversation_history": [shadow]}, policy)
+    hidden = {"role": "user", "content": policy, "display_kind": "hidden"}
+    assert not live({"conversation_history": [hidden]}, policy)
+    carrier = {"role": "user", "content": "x", "api_content": "x\n\n" + policy}
+
+    class _Engine:
+        def __init__(self, start):
+            self.start = start
+
+        def _fresh_tail_start(self, messages):
+            return self.start
+
+    history = [carrier, {"role": "assistant", "content": "a"}, {"role": "user", "content": "b"}]
+    assert live({"conversation_history": history}, policy, _Engine(0))
+    assert not live({"conversation_history": history}, policy, _Engine(1))
+
+    class _Broken:
+        def _fresh_tail_start(self, messages):
+            raise RuntimeError("boom")
+
+    assert not live({"conversation_history": history}, policy, _Broken())
+
+
 def test_pre_llm_hook_disabled_toolset_is_identical_and_routed_adds_exact_session_evidence(
     tmp_path, monkeypatch
 ):
