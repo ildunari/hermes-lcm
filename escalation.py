@@ -60,6 +60,38 @@ _REASONING_START_RE = re.compile(
 _DEFAULT_ROUTE_KEY = "<task-default>"
 
 
+class SummaryDeadlineExhausted(TimeoutError):
+    """A deadline-bound summary call was not started: too little time was left.
+
+    Raised before any provider request, so it costs nothing, never counts as a
+    route failure and never produces a degraded fallback summary. Callers that
+    own a wall-clock budget (the threshold full sweep) stop cleanly on it.
+    """
+
+
+def _deadline_call_timeout(
+    timeout: float | None,
+    deadline: float | None,
+    min_call_seconds: float = 0.0,
+) -> float | None:
+    """Per-call timeout under an absolute monotonic ``deadline``.
+
+    Raises :class:`SummaryDeadlineExhausted` instead of returning a timeout
+    shorter than ``min_call_seconds``: a request that cannot finish wastes
+    spend and can get the provider marked unhealthy by the host.
+    """
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    floor = max(0.0, float(min_call_seconds or 0.0))
+    if remaining <= 0 or remaining < floor:
+        raise SummaryDeadlineExhausted(
+            f"summary deadline leaves {max(0.0, remaining):.1f}s, "
+            f"below the {floor:.1f}s minimum for one call"
+        )
+    return remaining if timeout is None else min(timeout, remaining)
+
+
 @dataclass
 class SummaryCircuitBreaker:
     """In-process circuit breaker for summary model routes.
@@ -338,10 +370,15 @@ def _invoke_summary_llm_chain(
     spend_guard: "SummarySpendGuard | None" = None,
     accepts_result: Callable[[str], bool] | None = None,
     transform_result: Callable[[str], str] | None = None,
+    deadline: float | None = None,
+    min_call_seconds: float = 0.0,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
     for candidate_model in chain:
+        # Re-derive the per-call timeout from the absolute deadline before
+        # every route: a later fallback must not start a doomed request.
+        call_timeout = _deadline_call_timeout(timeout, deadline, min_call_seconds)
         if circuit_breaker is not None and not circuit_breaker.allows(candidate_model):
             skipped += 1
             logger.warning(
@@ -362,7 +399,7 @@ def _invoke_summary_llm_chain(
                 prompt,
                 max_tokens,
                 model=candidate_model,
-                timeout=timeout,
+                timeout=call_timeout,
             )
         except Exception as exc:
             logger.warning("LLM summarization failed: %s", exc)
@@ -850,12 +887,23 @@ def summarize_with_escalation(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     source_provenance: Mapping[str, Any] | None = None,
+    deadline: float | None = None,
+    min_call_seconds: float = 0.0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
     Guarantees convergence: level 3 is deterministic and always produces
     output shorter than the source.
+
+    With an absolute monotonic ``deadline``, every LLM request gets at most
+    the remaining time, and no request starts with less than
+    ``min_call_seconds`` left: :class:`SummaryDeadlineExhausted` is raised
+    instead, so an out-of-time caller stops cleanly rather than storing a
+    degraded L3 summary.
     """
+    deadline_kwargs: dict[str, Any] = {}
+    if deadline is not None:
+        deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(
         text,
@@ -879,6 +927,7 @@ def summarize_with_escalation(
             (lambda result: cap_deep_verbatim_section(result, token_budget))
             if depth >= 1 else None
         ),
+        **deadline_kwargs,
     )
 
     if l1_result:
@@ -909,6 +958,7 @@ def summarize_with_escalation(
             (lambda result: cap_deep_verbatim_section(result, l2_budget))
             if depth >= 1 else None
         ),
+        **deadline_kwargs,
     )
 
     if l2_result:

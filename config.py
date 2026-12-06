@@ -410,6 +410,13 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
+    _EnvFieldSpec("threshold_full_sweep_max_passes", "LCM_THRESHOLD_FULL_SWEEP_MAX_PASSES", int),
+    _EnvFieldSpec("threshold_full_sweep_max_seconds", "LCM_THRESHOLD_FULL_SWEEP_MAX_SECONDS", float),
+    _EnvFieldSpec(
+        "threshold_full_sweep_min_call_seconds", "LCM_THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS", float
+    ),
+    _EnvFieldSpec("threshold_full_sweep_parallelism", "LCM_THRESHOLD_FULL_SWEEP_PARALLELISM", int),
+    _EnvFieldSpec("threshold_full_sweep_target_tokens", "LCM_THRESHOLD_FULL_SWEEP_TARGET_TOKENS", int),
     _EnvFieldSpec("auto_focus_leaf_enabled", "LCM_AUTO_FOCUS_LEAF_ENABLED", bool),
     _EnvFieldSpec("enforce_compaction_threshold", "LCM_ENFORCE_COMPACTION_THRESHOLD", bool),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
@@ -697,6 +704,26 @@ class LCMConfig:
     threshold_full_sweep_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
+    # Total summary passes (leaf + condensation) one threshold full sweep may
+    # spend before it stops and publishes its persisted progress.
+    threshold_full_sweep_max_passes: int = 12
+    # Wall-clock budget, in seconds, for one threshold full sweep. The host
+    # turn waits on the sweep, so this bounds the added turn latency.
+    threshold_full_sweep_max_seconds: float = 120.0
+    # A sweep never starts a summary call with less than this many seconds
+    # left in its budget: a call that cannot finish wastes spend, falls back to
+    # a degraded summary and can mark the provider unhealthy. Set it near the
+    # summarizer's slow-call latency.
+    threshold_full_sweep_min_call_seconds: float = 30.0
+    # Leaf summaries of distinct raw chunks are independent. Values above 1
+    # summarize up to this many upcoming leaf chunks concurrently during a
+    # sweep; nodes are still persisted strictly oldest-first. 1 = sequential.
+    threshold_full_sweep_parallelism: int = 1
+    # Stop a sweep's leaf passes once the estimated prompt (seeded from the
+    # host's observed prompt tokens) is at or below this many tokens, instead
+    # of draining the whole raw prefix. 0 = drain, then condense to
+    # summary_prefix_target_tokens (the original behaviour).
+    threshold_full_sweep_target_tokens: int = 0
     # Refuse summary-producing leaf compaction below threshold_tokens for
     # normal (non-forced, non-overflow, non-maintenance) compress() calls and
     # for replay-diff preflight. Disable only to restore the legacy eager

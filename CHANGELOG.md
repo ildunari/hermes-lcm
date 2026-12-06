@@ -4,8 +4,23 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ## Unreleased
 
+### Added
+
+- Threshold full sweep budget is configurable: `threshold_full_sweep_max_passes`
+  (default 12) and `threshold_full_sweep_max_seconds` (default 120) replace the
+  hardcoded caps. `threshold_full_sweep_parallelism` (default 1) summarizes
+  upcoming leaf chunks concurrently while still persisting nodes oldest-first,
+  and `threshold_full_sweep_target_tokens` (default 0, off) stops leaf passes
+  once the estimated prompt reaches a target instead of draining the whole raw
+  prefix. `lcm_status` and sweep telemetry report the live values.
+
 ### Fixed
 
+- A deadline-bound summary call (threshold full sweep leaf, condensation and
+  every L1/L2 fallback route) is no longer started with less than
+  `threshold_full_sweep_min_call_seconds` (default 30) left. The sweep stops
+  cleanly with `time_budget_exhausted` instead of sending a request that times
+  out, stores a degraded L3 summary and can get the provider marked unhealthy.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
 
