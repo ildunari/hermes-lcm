@@ -652,6 +652,92 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     ctx.engine.shutdown()
 
 
+def test_recall_policy_is_injected_once_per_live_window(tmp_path, monkeypatch):
+    """Hermes persists hook context in the user row's api_content and replays it
+    on every later call, so the policy must not be returned again while a live
+    row still carries it; once that row leaves the live context it comes back."""
+    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_policy_once")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    hooks = {}
+
+    class _Ctx:
+        def __init__(self):
+            self.engine = None
+
+        def register_context_engine(self, engine):
+            self.engine = engine
+
+        def register_hook(self, name, callback):
+            hooks.setdefault(name, []).append(callback)
+
+    ctx = _Ctx()
+    module.register(ctx)
+    hook = hooks["pre_llm_call"][0]
+    policy = module.get_recall_policy()
+    ctx.engine.on_session_start("active-session", platform="telegram")
+
+    # first turn of a window: policy is injected
+    first = hook(
+        session_id="active-session",
+        user_message="hi",
+        conversation_history=[{"role": "user", "content": "hi"}],
+    )
+    assert first == {"context": policy}
+
+    # later turn: an earlier live row carries it in api_content -> nothing added
+    carried = {"role": "user", "content": "hi", "api_content": "hi\n\n" + policy}
+    later = hook(
+        session_id="active-session",
+        user_message="next",
+        conversation_history=[
+            carried,
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "next"},
+        ],
+    )
+    assert later is None
+
+    # multimodal row carrying it as a text part also counts
+    multimodal = {
+        "role": "user",
+        "content": [{"type": "text", "text": "look\n\n" + policy}, {"type": "image_url"}],
+    }
+    assert hook(
+        session_id="active-session",
+        user_message="next",
+        conversation_history=[multimodal, {"role": "user", "content": "next"}],
+    ) is None
+
+    # carrier compacted away (only a summary and new rows remain) -> injected again
+    again = hook(
+        session_id="active-session",
+        user_message="after compaction",
+        conversation_history=[
+            {"role": "user", "content": "[LCM summary] earlier work"},
+            {"role": "user", "content": "after compaction"},
+        ],
+    )
+    assert again == {"context": policy}
+    ctx.engine.shutdown()
+
+
+def test_recall_policy_once_keeps_per_turn_evidence(tmp_path, monkeypatch):
+    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_policy_once_evidence")
+    policy = module.get_recall_policy()
+    carried = [{"role": "user", "content": "x", "api_content": "x\n\n" + policy}]
+
+    monkeypatch.setattr(
+        module,
+        "_pre_llm_context_full",
+        lambda _e, p, _payload: {"context": p + "\n\n[Hermes-LCM selective session evidence] E"},
+    )
+    out = module._pre_llm_context(object(), policy, {"conversation_history": carried})
+    assert out == {"context": "[Hermes-LCM selective session evidence] E"}
+
+    out = module._pre_llm_context(object(), policy, {"conversation_history": []})
+    assert out["context"].startswith(policy + "\n\n[Hermes-LCM selective")
+
+
 def test_pre_llm_hook_disabled_toolset_is_identical_and_routed_adds_exact_session_evidence(
     tmp_path, monkeypatch
 ):

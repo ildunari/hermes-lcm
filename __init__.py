@@ -177,7 +177,52 @@ def _effective_preanswer_mode(config) -> str:
     return raw if raw in {"off", "legacy_selective", "requirements_v1"} else "off"
 
 
-def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
+def _content_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in value
+            if isinstance(part, dict)
+        )
+    return ""
+
+
+def _policy_already_live(payload: dict, recall_policy: str) -> bool:
+    """True when a live row of this turn's history already carries the policy.
+
+    Hermes persists hook context into the user row's ``api_content`` and
+    replays those bytes on every later call, so returning the policy on every
+    turn stacked one copy per live user row. Inject it once; once compaction
+    removes the row that carried it, the next turn injects it again.
+    """
+    history = payload.get("conversation_history")
+    if not isinstance(history, list) or not recall_policy:
+        return False
+    for message in reversed(history):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        for key in ("api_content", "content"):
+            if recall_policy in _content_text(message.get(key)):
+                return True
+    return False
+
+
+def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict | None:
+    """Return the recall policy once per live window, plus any per-turn evidence."""
+    policy = "" if _policy_already_live(payload, recall_policy) else recall_policy
+    result = _pre_llm_context_full(active_engine, recall_policy, payload)
+    context = result.get("context") if isinstance(result, dict) else None
+    if not isinstance(context, str) or not context:
+        return None
+    if policy:
+        return result
+    extra = context[len(recall_policy):].lstrip("\n") if context.startswith(recall_policy) else context
+    return {"context": extra} if extra else None
+
+
+def _pre_llm_context_full(active_engine, recall_policy: str, payload: dict) -> dict:
     """Keep ordinary baseline bytes, or add one bounded product-owned delta."""
     enabled_toolsets = payload.get("enabled_toolsets")
     context_engine_enabled = not (

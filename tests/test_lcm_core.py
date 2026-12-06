@@ -4744,16 +4744,168 @@ class TestEscalation:
         assert "[ASSISTANT]" in prompt
         assert "preserve every" in prompt.lower()
 
-    def test_condensation_prompt_preserves_existing_verbatim_section(self):
-        from hermes_lcm.escalation import _build_l1_prompt
+    def test_condensation_prompt_bounds_existing_verbatim_section(self):
+        from hermes_lcm.escalation import _build_l1_prompt, deep_verbatim_cap
 
         constraint = "Do not modify PLAN_STATE.md."
         source = f"## User requests verbatim\n- {constraint}\n\n## Work completed\nNone."
         prompt = _prompt_text(_build_l1_prompt(source, 500, depth=1))
 
         assert constraint in prompt
-        assert "When condensing prior summaries" in prompt
-        assert "preserve every line already present" in prompt
+        # d1+: merge, drop done/stale, cap, point at lcm_grep; never paraphrase kept lines.
+        assert "Merge duplicates" in prompt
+        assert "records it as done" in prompt
+        assert f"under about {deep_verbatim_cap(500)} tokens" in prompt
+        assert "lcm_grep" in prompt
+        assert "word-for-word" in prompt
+        assert "preserve every line already present" not in prompt
+
+    @pytest.mark.parametrize("builder", ["_build_l1_prompt", "_build_l2_prompt"])
+    def test_leaf_prompts_keep_uncapped_verbatim_rule(self, builder):
+        from hermes_lcm import escalation
+
+        kwargs = {"depth": 0} if builder == "_build_l1_prompt" else {"source_depth": 0}
+        prompt = _prompt_text(getattr(escalation, builder)("[USER]: x", 4000, **kwargs))
+        assert "preserve every" in prompt.lower()
+        assert "Merge duplicates" not in prompt
+        assert "lcm_grep" not in prompt
+
+    def test_l2_deep_prompt_uses_bounded_rules(self):
+        from hermes_lcm.escalation import _build_l2_prompt, deep_verbatim_cap
+
+        prompt = _prompt_text(_build_l2_prompt("src", 800, source_depth=2))
+        assert f"under about {deep_verbatim_cap(800)} tokens" in prompt
+        assert "Never paraphrase or omit these lines" not in prompt
+
+    def test_deep_verbatim_cap_is_quarter_of_budget_with_floor(self):
+        from hermes_lcm.escalation import deep_verbatim_cap
+
+        assert deep_verbatim_cap(4000) == 1000
+        assert deep_verbatim_cap(10000) == 2500
+        assert deep_verbatim_cap(100) == 120
+
+    def _deep_summary(self, items):
+        body = "\n".join(items)
+        return (
+            "## User requests verbatim\n"
+            f"{body}\n\n"
+            "## Work completed\n- shipped X\n\n"
+            "## Remaining tasks\nNone.\n\n"
+            "## MUST NOT / failed approaches\nNone.\n\n"
+            "Expand for details about: prior context"
+        )
+
+    def test_cap_leaves_summary_under_cap_unchanged(self):
+        from hermes_lcm.escalation import cap_deep_verbatim_section
+
+        summary = self._deep_summary(['- "Do not modify PLAN_STATE.md."'])
+        assert cap_deep_verbatim_section(summary, 4000) == summary
+        no_section = "## Work completed\n- a\n"
+        assert cap_deep_verbatim_section(no_section, 10) == no_section
+
+    def test_cap_trims_section_to_cap_keeping_newest_and_prohibitions(self):
+        import re
+        from hermes_lcm.escalation import (
+            DEEP_VERBATIM_POINTER,
+            cap_deep_verbatim_section,
+            deep_verbatim_cap,
+        )
+
+        prohibition = '- "Never push to main without a review."'
+        items = [prohibition] + [
+            f'- "Request number {i}: please look into the widget pipeline and report {"detail " * 12}"'
+            for i in range(60)
+        ]
+        summary = self._deep_summary(items)
+        capped = cap_deep_verbatim_section(summary, 1000)
+        section = re.search(
+            r"## User requests verbatim\n(.*?)(?=\n## )", capped, re.DOTALL
+        ).group(1)
+
+        assert count_tokens(section.strip()) <= deep_verbatim_cap(1000)
+        assert prohibition in section  # standing prohibition kept even though oldest
+        assert "Request number 59" in section  # newest kept
+        assert "Request number 0:" not in section  # oldest plain request dropped
+        assert section.rstrip().endswith(DEEP_VERBATIM_POINTER)
+        # kept lines are exact copies, in source order
+        kept = [line for line in section.splitlines() if line.startswith("- \"")]
+        assert all(line in items for line in kept)
+        assert kept == [line for line in items if line in kept]
+        # rest of the summary untouched
+        assert capped.split("## Work completed", 1)[1] == summary.split("## Work completed", 1)[1]
+
+    def test_cap_is_idempotent_and_keeps_one_pointer(self):
+        from hermes_lcm.escalation import DEEP_VERBATIM_POINTER, cap_deep_verbatim_section
+
+        items = [f'- "ask {i} {"filler " * 30}"' for i in range(40)]
+        once = cap_deep_verbatim_section(self._deep_summary(items), 800)
+        twice = cap_deep_verbatim_section(once, 800)
+        assert twice == once
+        assert once.count(DEEP_VERBATIM_POINTER) == 1
+
+    def test_cap_cuts_single_oversized_item_with_marker(self):
+        import re
+        from hermes_lcm.escalation import cap_deep_verbatim_section, deep_verbatim_cap
+
+        summary = self._deep_summary(['- "' + "giant pasted document " * 400 + '"'])
+        capped = cap_deep_verbatim_section(summary, 600)
+        section = re.search(
+            r"## User requests verbatim\n(.*?)(?=\n## )", capped, re.DOTALL
+        ).group(1)
+        assert count_tokens(section.strip()) <= deep_verbatim_cap(600)
+        assert " …" in section
+
+    def test_escalation_enforces_cap_only_at_depth_one_and_up(self, monkeypatch):
+        import re
+        from hermes_lcm import escalation
+
+        items = [f'- "ask {i} {"filler " * 30}"' for i in range(80)]
+        oversized = self._deep_summary(items)
+        monkeypatch.setattr(
+            escalation, "_invoke_summary_llm_chain", lambda *_a, **_k: oversized
+        )
+        source_tokens = count_tokens(oversized) * 4
+
+        leaf, _ = escalation.summarize_with_escalation(
+            "src", source_tokens=source_tokens, token_budget=1000, depth=0
+        )
+        assert leaf == oversized  # d0 keeps every verbatim line
+
+        deep, level = escalation.summarize_with_escalation(
+            "src", source_tokens=source_tokens, token_budget=1000, depth=1
+        )
+        assert level == 1
+        section = re.search(
+            r"## User requests verbatim\n(.*?)(?=\n## )", deep, re.DOTALL
+        ).group(1)
+        assert count_tokens(section.strip()) <= escalation.deep_verbatim_cap(1000)
+        assert "lcm_grep" in section
+
+    def test_escalation_caps_l2_deep_result_against_l2_budget(self, monkeypatch):
+        import re
+        from hermes_lcm import escalation
+
+        items = [f'- "ask {i} {"filler " * 30}"' for i in range(80)]
+        oversized = self._deep_summary(items)
+        calls = []
+
+        def fake_chain(*_a, **_k):
+            calls.append(1)
+            return None if len(calls) == 1 else oversized
+
+        monkeypatch.setattr(escalation, "_invoke_summary_llm_chain", fake_chain)
+        deep, level = escalation.summarize_with_escalation(
+            "src",
+            source_tokens=count_tokens(oversized) * 4,
+            token_budget=2000,
+            depth=2,
+            l2_budget_ratio=0.5,
+        )
+        assert level == 2
+        section = re.search(
+            r"## User requests verbatim\n(.*?)(?=\n## )", deep, re.DOTALL
+        ).group(1)
+        assert count_tokens(section.strip()) <= escalation.deep_verbatim_cap(1000)
 
     def test_live_shaped_summary_stub_preserves_verbatim_constraints_across_three_generations(
         self, monkeypatch
