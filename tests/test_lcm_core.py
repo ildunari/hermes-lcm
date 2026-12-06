@@ -4934,7 +4934,8 @@ class TestEscalation:
         from hermes_lcm.escalation import cap_deep_verbatim_section, deep_verbatim_cap
 
         small = ['- "Do not touch prod.db"', '- "Never force push main"', '- "Use tag RELEASE-42"']
-        huge = '- "' + "pasted spec text " * 600 + '"'
+        # newest AND a prohibition, so it is first in priority order and does not fit
+        huge = '- "Never allow: ' + "pasted spec text " * 600 + '"'
         capped = cap_deep_verbatim_section(self._deep_summary([*small, huge]), 600)
         section = capped.split("## User requests verbatim\n", 1)[1].split("\n## ", 1)[0]
         for line in small:
@@ -4962,14 +4963,33 @@ class TestEscalation:
         crlf = self._deep_summary([i.strip() for i in items]).replace("\n", "\r\n")
         assert cap_deep_verbatim_section(crlf, 800) != crlf
 
-    def test_cap_closes_fence_cut_by_truncation(self):
-        from hermes_lcm.escalation import cap_deep_verbatim_section
+        # the model was told to end the section with the pointer at column 0
+        with_pointer = (
+            "## User requests verbatim\n" + "\n".join(items) + "\n" + DEEP_VERBATIM_POINTER
+            + "\n\n## Work completed\nNone."
+        )
+        capped = cap_deep_verbatim_section(with_pointer, 800)
+        section = capped.split("## Work completed", 1)[0]
+        assert '"ask 39 ' in section and '"ask 0 ' not in section
+        assert section.count(DEEP_VERBATIM_POINTER) == 1
 
-        block = '- "pasted:\n  ```\n' + "  code line\n" * 600 + '  ```"'
+    @pytest.mark.parametrize("opener,inner", [
+        ("```", ""),
+        ("~~~", ""),
+        ("````", "  ```\n  nested\n  ```\n"),
+    ])
+    def test_cap_closes_fence_cut_by_truncation(self, opener, inner):
+        from hermes_lcm.escalation import _close_fences, _fence_step, cap_deep_verbatim_section
+
+        block = f'- "pasted:\n  {opener}\n' + inner + "  code line\n" * 600 + f'  {opener}"'
         capped = cap_deep_verbatim_section(self._deep_summary([block]), 600)
         section = capped.split("## Work completed", 1)[0]
-        assert section.count("```") % 2 == 0
+        fence = None
+        for line in section.splitlines():
+            fence = _fence_step(line, fence)
+        assert fence is None
         assert "## Work completed" in capped
+        assert _close_fences("x\n~~~\ny").endswith("\n~~~")
 
     def test_cap_bound_holds_under_fallback_estimator(self, monkeypatch):
         """Neon #4: with no tiktoken the estimator is not additive; check the assembled text."""

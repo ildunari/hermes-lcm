@@ -493,27 +493,51 @@ _PROHIBITION_RE = re.compile(
     r"\b(never|do not|don't|dont|must not|mustn't|no longer|stop|avoid|without)\b",
     re.IGNORECASE,
 )
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _fence_step(line: str, open_fence: tuple[str, int] | None) -> tuple[str, int] | None:
+    """Advance the fenced-block state by one line (CommonMark-style).
+
+    A fence opens with 3+ backticks or tildes; it closes only on a line of the
+    same character, at least as wide, with nothing but optional trailing
+    quote/space after it.
+    """
+    match = _FENCE_RE.match(line)
+    if not match:
+        return open_fence
+    run = match.group(1)
+    char, width = run[0], len(run)
+    if open_fence is None:
+        return (char, width)
+    rest = line.strip()[width:].strip().strip('"').strip()
+    if char == open_fence[0] and width >= open_fence[1] and not rest:
+        return None
+    return open_fence
 
 
 def _verbatim_blocks(body: str) -> list[str]:
     """Split a verbatim section body into top-level items (bullet plus continuation).
 
-    The body is dedented first so a uniformly indented list still splits per
-    item, and lines inside a fenced block always continue the current item.
+    The pointer line is removed before dedenting so a uniformly indented list
+    still splits per item, and lines inside a fenced block always continue the
+    current item.
     """
+    lines = [
+        line for line in body.replace("\r\n", "\n").splitlines()
+        if line.strip() != DEEP_VERBATIM_POINTER
+    ]
     blocks: list[str] = []
     current: list[str] = []
-    in_fence = False
-    for line in textwrap.dedent(body.replace("\r\n", "\n")).splitlines():
-        top_level = (not in_fence) and bool(line.strip()) and not line[:1].isspace()
+    fence: tuple[str, int] | None = None
+    for line in textwrap.dedent("\n".join(lines)).splitlines():
+        top_level = fence is None and bool(line.strip()) and not line[:1].isspace()
         if top_level and current:
             blocks.append("\n".join(current).rstrip())
             current = []
         if line.strip() or current:
             current.append(line)
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
+        fence = _fence_step(line, fence)
     if current:
         blocks.append("\n".join(current).rstrip())
     return [block for block in blocks if block.strip()]
@@ -521,8 +545,10 @@ def _verbatim_blocks(body: str) -> list[str]:
 
 def _close_fences(text: str) -> str:
     """Close a fenced block a truncation cut open, so it cannot swallow later headings."""
-    fences = sum(1 for line in text.splitlines() if _FENCE_RE.match(line))
-    return text + "\n```" if fences % 2 else text
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        fence = _fence_step(line, fence)
+    return text + "\n" + fence[0] * fence[1] if fence else text
 
 
 def _assemble_verbatim(kept: list[str]) -> str:
@@ -548,10 +574,7 @@ def cap_deep_verbatim_section(summary: str, token_budget: int) -> str:
     body = match.group(2)
     if count_tokens(body.strip()) <= cap:
         return summary
-    blocks = [
-        block for block in _verbatim_blocks(body)
-        if block.strip() != DEEP_VERBATIM_POINTER
-    ]
+    blocks = _verbatim_blocks(body)
     order = sorted(
         range(len(blocks)),
         key=lambda i: (bool(_PROHIBITION_RE.search(blocks[i])), i),
