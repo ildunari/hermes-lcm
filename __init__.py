@@ -177,7 +177,71 @@ def _effective_preanswer_mode(config) -> str:
     return raw if raw in {"off", "legacy_selective", "requirements_v1"} else "off"
 
 
-def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
+def _content_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in value
+            if isinstance(part, dict)
+        )
+    return ""
+
+
+def _wire_text(message: dict) -> str:
+    """The text Hermes actually sends for a history row: a non-empty string
+    ``api_content`` replaces ``content`` on the wire."""
+    sidecar = message.get("api_content")
+    if isinstance(sidecar, str) and sidecar:
+        return sidecar
+    return _content_text(message.get("content"))
+
+
+def _policy_already_live(payload: dict, recall_policy: str, active_engine=None) -> bool:
+    """True when a row that will still be sent this turn already carries the policy.
+
+    Hermes persists hook context into the user row's ``api_content`` and
+    replays those bytes on every later call, so returning the policy on every
+    turn stacked one copy per live user row. Inject it once per live window.
+    The hook runs before turn-start compaction, so only a carrier inside the
+    engine's protected fresh tail counts: an older carrier may be compacted
+    away this very turn. LCM's own hidden summary rows never count.
+    """
+    history = payload.get("conversation_history")
+    if not isinstance(history, list) or not recall_policy:
+        return False
+    start = 0
+    tail_start = getattr(active_engine, "_fresh_tail_start", None)
+    if callable(tail_start):
+        try:
+            start = max(0, int(tail_start(history)))
+        except Exception:
+            return False
+    for message in history[start:]:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        if message.get("display_kind") == "hidden":
+            continue
+        if recall_policy in _wire_text(message):
+            return True
+    return False
+
+
+def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict | None:
+    """Return the recall policy once per live window, plus any per-turn evidence."""
+    policy = "" if _policy_already_live(payload, recall_policy, active_engine) else recall_policy
+    result = _pre_llm_context_full(active_engine, recall_policy, payload)
+    context = result.get("context") if isinstance(result, dict) else None
+    if not isinstance(context, str) or not context:
+        return None
+    if policy:
+        return result
+    extra = context[len(recall_policy):].lstrip("\n") if context.startswith(recall_policy) else context
+    return {"context": extra} if extra else None
+
+
+def _pre_llm_context_full(active_engine, recall_policy: str, payload: dict) -> dict:
     """Keep ordinary baseline bytes, or add one bounded product-owned delta."""
     enabled_toolsets = payload.get("enabled_toolsets")
     context_engine_enabled = not (

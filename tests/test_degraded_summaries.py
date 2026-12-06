@@ -196,3 +196,52 @@ def test_summary_quality_sidecar_keeps_interim_stamp_classification(tmp_path, mo
         conn.commit()
     finally:
         engine.shutdown()
+
+
+def test_repair_of_degraded_condensed_node_caps_deep_verbatim(tmp_path, monkeypatch):
+    """A degraded d1 node is repaired at depth=node.depth, so the deep verbatim
+    cap applies through the real escalation path (only the LLM call is faked)."""
+    import hermes_lcm.escalation as escalation
+    from hermes_lcm.dag import SummaryNode
+    from hermes_lcm.tokens import count_tokens
+
+    engine = _engine(tmp_path)
+    try:
+        dag = engine._dag
+        children = []
+        for i in range(2):
+            text = "## User requests verbatim\n" + "\n".join(
+                f'- "child {i} ask {j} ' + "filler " * 30 + '"' for j in range(40)
+            ) + "\n\n## Work completed\nNone."
+            children.append(dag.add_node(SummaryNode(
+                session_id="deg-session", depth=0, summary=text, token_count=count_tokens(text),
+                source_ids=[], source_type="messages", created_at=float(i + 1),
+            )))
+        parent = dag.add_node(SummaryNode(
+            session_id="deg-session", depth=1, summary="TRUNC", token_count=1,
+            source_ids=children, source_type="nodes", created_at=3.0,
+        ))
+        dag.mark_node_degraded(parent, level=3)
+
+        seen = {}
+
+        def fake_llm(prompt, max_tokens, model="", timeout=None):
+            seen["prompt"] = "\n".join(m["content"] for m in prompt)
+            # an uncooperative model that copies every verbatim line through
+            return "## User requests verbatim\n" + "\n".join(
+                f'- "child 1 ask {j} ' + "filler " * 30 + '"' for j in range(40)
+            ) + "\n\n## Work completed\n- merged\n\nExpand for details about: asks"
+
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", fake_llm)
+        assert engine._maybe_repair_degraded_summary() is True
+
+        repaired = next(n for n in dag.get_session_nodes("deg-session") if n.node_id == parent)
+        assert not dag.is_node_degraded(parent)
+        assert "Merge duplicates" in seen["prompt"]  # d1 rules, not the leaf rule
+        section = repaired.summary.split("## User requests verbatim\n", 1)[1].split("\n## ", 1)[0]
+        source_tokens = sum(n.token_count for n in dag.get_session_nodes("deg-session") if n.node_id in children)
+        budget = max(1000, int(source_tokens * 0.40))
+        assert count_tokens(section.strip()) <= escalation.deep_verbatim_cap(budget)
+        assert "lcm_grep" in section
+    finally:
+        engine.shutdown()
