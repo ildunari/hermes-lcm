@@ -325,6 +325,26 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[
         return default, "default"
 
 
+def hermes_compression_route_is_openai_codex(summary_model: str = "") -> bool:
+    """Whether LCM summary calls resolve to the openai-codex auxiliary route.
+
+    Hermes shares one Codex client across auxiliary calls and closes it on a
+    single call's timeout, which would sever concurrent sweep summaries.
+    """
+    provider, sep, _rest = (summary_model or "").strip().partition("/")
+    if sep and provider.strip().lower() == "openai-codex":
+        return True
+    cfg = _load_hermes_config_yaml()
+    try:
+        auxiliary = cfg.get("auxiliary") or {}
+        compression = auxiliary.get("compression") or {} if isinstance(auxiliary, dict) else {}
+        if not isinstance(compression, dict):
+            return False
+        return str(compression.get("provider") or "").strip().lower() == "openai-codex"
+    except Exception:
+        return False
+
+
 def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]:
     cfg = _load_hermes_config_yaml()
     try:

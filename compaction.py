@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import CancelledError, TimeoutError as FutureTimeoutError
+from concurrent.futures import CancelledError, wait as wait_for_futures
 from typing import Any, Dict, List, Optional
 import hashlib
 import json
 
+from .config import hermes_compression_route_is_openai_codex
 from .dag import SummaryNode
 from .escalation import SummaryDeadlineExhausted
 from .message_analysis import _tool_call_id
@@ -41,6 +42,10 @@ _PREFETCH_RESULT_GRACE_SECONDS = 5.0
 # Planning-only estimate of a leaf summary's size relative to its source, used
 # to stop prefetching once planned chunks already reach the active target.
 _PREFETCH_SUMMARY_RATIO_ESTIMATE = 0.15
+
+
+class _SweepPassBudgetExhausted(Exception):
+    """Internal: a sweep's started-call budget is used up mid-pass."""
 
 
 def _sweep_setting(config: Any, name: str, default: Any, cast: Any) -> Any:
@@ -514,12 +519,14 @@ class CompactionMixin:
         summary_input_chunk: List[Dict[str, Any]],
         *,
         deadline: float,
-    ) -> tuple[Optional[tuple[str, int]], List[Dict[str, Any]]]:
+    ) -> tuple[Optional[tuple[str, int]], List[Dict[str, Any]], int]:
         """Wait for a prefetched leaf summary of ``summary_input_chunk``.
 
-        Returns ``(result, chunk)``: ``result`` is ``(summary, level)`` when the
-        prefetched call succeeded. Otherwise ``chunk`` is what the inline
-        rescue path should try next, mirroring a failed first inline attempt.
+        Returns ``(result, chunk, attempts_used)``: ``result`` is
+        ``(summary, level)`` when the prefetched call succeeded. Otherwise
+        ``chunk`` is what the inline rescue path should try next and
+        ``attempts_used`` how many rescue attempts the prefetched call already
+        consumed, mirroring a failed first inline attempt.
         """
         while True:
             self._check_compaction_cancelled()
@@ -529,12 +536,16 @@ class CompactionMixin:
                 raise SummaryDeadlineExhausted(
                     "prefetched leaf summary did not finish within the sweep budget"
                 )
-            try:
-                return future.result(timeout=min(0.5, wait_for)), summary_input_chunk
-            except FutureTimeoutError:
+            # Wait first, then read: on Python 3.11+ a worker's own
+            # TimeoutError is indistinguishable from a wait timeout if both go
+            # through future.result(timeout=...).
+            done, _ = wait_for_futures((future,), timeout=min(0.5, wait_for))
+            if not done:
                 continue
+            try:
+                return future.result(), summary_input_chunk, 0
             except CancelledError:
-                return None, summary_input_chunk
+                return None, summary_input_chunk, 0
             except SummaryDeadlineExhausted:
                 raise
             except Exception as exc:
@@ -552,7 +563,7 @@ class CompactionMixin:
                     len(summary_input_chunk),
                     len(smaller),
                 )
-                return None, smaller
+                return None, smaller, 1
 
     def _close_threshold_sweep_prefetcher(self) -> None:
         prefetcher = getattr(self, "_threshold_sweep_prefetcher", None)
@@ -716,12 +727,23 @@ class CompactionMixin:
         sweep_max_seconds = max(0.0, _sweep_setting(
             self._config, "threshold_full_sweep_max_seconds", _THRESHOLD_FULL_SWEEP_MAX_SECONDS, float
         ))
-        sweep_min_call_seconds = max(0.0, _sweep_setting(
-            self._config, "threshold_full_sweep_min_call_seconds", 0.0, float
-        ))
+        sweep_min_call_seconds = self._threshold_sweep_min_call_seconds()
         sweep_parallelism = max(1, _sweep_setting(
             self._config, "threshold_full_sweep_parallelism", 1, int
         ))
+        if (
+            threshold_full_sweep_active
+            and sweep_parallelism > 1
+            and hermes_compression_route_is_openai_codex(self._config.summary_model)
+        ):
+            # Hermes shares one Codex client across auxiliary calls and closes
+            # it when any one call times out, severing concurrent summaries.
+            logger.warning(
+                "LCM threshold full sweep parallelism %d ignored on the openai-codex "
+                "summary route; running sequentially",
+                sweep_parallelism,
+            )
+            sweep_parallelism = 1
         sweep_active_target = max(0, _sweep_setting(
             self._config, "threshold_full_sweep_target_tokens", 0, int
         ))
@@ -732,6 +754,13 @@ class CompactionMixin:
             return remaining > 0 and remaining >= sweep_min_call_seconds
 
         prefetcher: Optional[LeafSummaryPrefetcher] = None
+
+        def sweep_leaf_budget_used() -> int:
+            """Leaf passes persisted plus calls submitted or spent beyond them."""
+            if prefetcher is None:
+                return leaf_passes
+            return leaf_passes + prefetcher.pending() + prefetcher.wasted
+
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         sweep_target_tokens = max(
             1,
@@ -763,6 +792,7 @@ class CompactionMixin:
                 "active_target_tokens": sweep_active_target,
                 "prefetch_submitted": 0,
                 "prefetch_discarded": 0,
+                "prefetch_wasted": 0,
             }
             if sweep_parallelism > 1:
                 prefetcher = LeafSummaryPrefetcher(
@@ -821,6 +851,7 @@ class CompactionMixin:
                 # too short for one call is checked once the chunk is known,
                 # since a summary already prefetched for it needs no new call.
                 sweep_stop_reason = "time_budget_exhausted"
+                noop_reason = "threshold full sweep time budget exhausted"
                 break
             fresh_tail_start = self._fresh_tail_start(pressure_messages)
 
@@ -983,10 +1014,11 @@ class CompactionMixin:
                         )
 
                     def prefetch_slot_available() -> bool:
-                        # Every started call counts against the pass budget,
+                        # Every submitted call counts against the pass budget
+                        # until it is persisted or cancelled before starting,
                         # so a sweep never spends more calls than max_passes.
                         return (
-                            leaf_passes + prefetcher.pending() < max_leaf_passes
+                            sweep_leaf_budget_used() < max_leaf_passes
                             and sweep_call_fits()
                         )
 
@@ -998,11 +1030,23 @@ class CompactionMixin:
                         ) * (1.0 - _PREFETCH_SUMMARY_RATIO_ESTIMATE)
                         return _active - expected_saving > sweep_active_target
 
+                    def select_chunk(
+                        rest,
+                        remaining,
+                        _first=candidate_raw,
+                        _limit=working_leaf_chunk_tokens,
+                    ):
+                        # Size each chunk from the backlog left at its own
+                        # position, as the sequential sweep would on that pass.
+                        limit = (
+                            _limit if remaining is _first
+                            else self._working_leaf_chunk_tokens(count_messages_tokens(remaining))
+                        )
+                        return self._select_oldest_leaf_chunk(rest, limit)
+
                     to_compact = prefetcher.plan(
                         candidate_raw,
-                        select=lambda rest, _limit=working_leaf_chunk_tokens: (
-                            self._select_oldest_leaf_chunk(rest, _limit)
-                        ),
+                        select=select_chunk,
                         prepare=prepare_prefetch,
                         # Queue one extra round so a worker that frees up
                         # starts the next chunk at once instead of waiting for
@@ -1064,13 +1108,20 @@ class CompactionMixin:
                 threshold_full_sweep_active
                 and summary_input_chunk
                 and prefetched_summary is None
-                and not sweep_call_fits()
             ):
-                # Starting a call that cannot finish before the deadline only
-                # wastes spend, stores a degraded summary and can get the
-                # provider marked unhealthy by the host. Stop cleanly instead.
-                sweep_stop_reason = "time_budget_exhausted"
-                break
+                if not sweep_call_fits():
+                    # Starting a call that cannot finish before the deadline
+                    # only wastes spend, stores a degraded summary and can get
+                    # the provider marked unhealthy by the host. Stop cleanly.
+                    sweep_stop_reason = "time_budget_exhausted"
+                    noop_reason = "threshold full sweep time budget exhausted"
+                    break
+                if sweep_leaf_budget_used() >= max_leaf_passes:
+                    # Calls already spent on prefetched or dropped chunks used
+                    # up the budget; an inline call would overspend it.
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    break
             if not summary_input_chunk:
                 compacted_chunk = selected_raw_chunk
                 source_tokens = count_messages_tokens(selected_raw_chunk)
@@ -1084,7 +1135,9 @@ class CompactionMixin:
                 # Pre-compaction extraction: best-effort, never blocks compaction.
                 # Use the same dependency-filtered view as summarization so ignored
                 # turns cannot leak through derived assistant/tool replies.
-                if self._config.extraction_enabled:
+                if self._config.extraction_enabled and (
+                    not threshold_full_sweep_active or sweep_call_fits()
+                ):
                     extraction_timeout = None
                     if threshold_full_sweep_active:
                         extraction_timeout = max(0.001, sweep_deadline - time.monotonic())
@@ -1108,11 +1161,22 @@ class CompactionMixin:
                     prefetched_result = None
                     rescue_chunk = summary_input_chunk
                     if prefetched_summary is not None:
-                        prefetched_result, rescue_chunk = self._await_prefetched_leaf_summary(
+                        (
+                            prefetched_result,
+                            rescue_chunk,
+                            prefetch_attempts,
+                        ) = self._await_prefetched_leaf_summary(
                             prefetched_summary,
                             summary_input_chunk,
                             deadline=sweep_deadline,
                         )
+                        if prefetched_result is None:
+                            summary_kwargs["max_attempts"] = 3 - prefetch_attempts
+                            if prefetch_attempts:
+                                # The failed prefetched call was spent.
+                                prefetcher.wasted += 1
+                                if sweep_leaf_budget_used() >= max_leaf_passes:
+                                    raise _SweepPassBudgetExhausted()
                     if prefetched_result is not None:
                         compacted_chunk = summary_input_chunk
                         source_tokens = count_messages_tokens(summary_input_chunk)
@@ -1129,10 +1193,15 @@ class CompactionMixin:
                             rescue_chunk,
                             **summary_kwargs,
                         )
+                except _SweepPassBudgetExhausted:
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    break
                 except SummaryDeadlineExhausted as exc:
                     if not threshold_full_sweep_active:
                         raise
                     sweep_stop_reason = "time_budget_exhausted"
+                    noop_reason = "threshold full sweep time budget exhausted"
                     logger.info(
                         "LCM threshold full sweep stopped before another summary call "
                         "after %d leaf pass(es): %s",
@@ -1251,6 +1320,12 @@ class CompactionMixin:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         break
 
+        if prefetcher is not None:
+            # Stop prefetched work as soon as leaf passes end: nothing queued
+            # may start during condensation or assembly, and its counters
+            # must be final before telemetry and the condensation budget.
+            self._close_threshold_sweep_prefetcher()
+        sweep_spent_calls = prefetcher.wasted if prefetcher is not None else 0
         if (
             threshold_full_sweep_active
             and not sweep_raw_drained
@@ -1327,6 +1402,7 @@ class CompactionMixin:
                     in {"pass_budget_exhausted", "time_budget_exhausted"},
                     "prefetch_submitted": prefetcher.submitted if prefetcher is not None else 0,
                     "prefetch_discarded": prefetcher.discarded if prefetcher is not None else 0,
+                    "prefetch_wasted": sweep_spent_calls,
                 }
             self._write_generated_ignored_placeholder_hash_counts(
                 self._generated_placeholder_digest_budget_for_active_replay(sanitized_messages)
@@ -1353,7 +1429,7 @@ class CompactionMixin:
             if sweep_raw_drained:
                 remaining_passes = max(
                     0,
-                    sweep_max_passes - leaf_passes,
+                    sweep_max_passes - leaf_passes - sweep_spent_calls,
                 )
                 condensation_passes, sweep_stop_reason = (
                     self._run_threshold_sweep_condensation(
@@ -1464,6 +1540,7 @@ class CompactionMixin:
                 "active_target_tokens": sweep_active_target,
                 "prefetch_submitted": prefetcher.submitted if prefetcher is not None else 0,
                 "prefetch_discarded": prefetcher.discarded if prefetcher is not None else 0,
+                "prefetch_wasted": sweep_spent_calls,
             }
             logger.info(
                 "LCM threshold full sweep %s in %.1fs: %d leaf + %d condensation pass(es), "

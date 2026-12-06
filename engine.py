@@ -45,6 +45,7 @@ from .escalation import (
     _deadline_call_timeout,
     summarize_with_escalation,
 )
+from .sweep_prefetch import sweep_stream_deadline
 from .externalize import (
     build_transcript_gc_placeholder,
     extract_externalized_ref,
@@ -793,6 +794,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "summary_prefix_target_tokens": 0,
             "stop_reason": "",
             "budget_exhausted": False,
+            "max_passes": int(getattr(self._config, "threshold_full_sweep_max_passes", 12)),
+            "max_seconds": float(getattr(self._config, "threshold_full_sweep_max_seconds", 120.0)),
+            "min_call_seconds": float(
+                getattr(self._config, "threshold_full_sweep_min_call_seconds", 30.0)
+            ),
+            "parallelism": int(getattr(self._config, "threshold_full_sweep_parallelism", 1)),
+            "active_target_tokens": int(
+                getattr(self._config, "threshold_full_sweep_target_tokens", 0)
+            ),
+            "prefetch_submitted": 0,
+            "prefetch_discarded": 0,
+            "prefetch_wasted": 0,
         }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
@@ -1939,10 +1952,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return []
 
     def _threshold_sweep_min_call_seconds(self) -> float:
+        """Effective per-call floor; never above the whole sweep budget."""
         try:
-            return max(0.0, float(self._config.threshold_full_sweep_min_call_seconds))
+            floor = max(0.0, float(self._config.threshold_full_sweep_min_call_seconds))
         except (AttributeError, TypeError, ValueError):
-            return 0.0
+            floor = 30.0
+        try:
+            budget = max(0.0, float(self._config.threshold_full_sweep_max_seconds))
+        except (AttributeError, TypeError, ValueError):
+            budget = floor
+        return min(floor, budget)
 
     def _prepare_leaf_summary_request(
         self,
@@ -1987,6 +2006,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 timeout_seconds, deadline, min_call_seconds
             )
             deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
+        with sweep_stream_deadline(deadline):
+            return self._summarize_leaf_request_with_escalation(
+                request, timeout_seconds, deadline_kwargs
+            )
+
+    def _summarize_leaf_request_with_escalation(
+        self,
+        request: Dict[str, Any],
+        timeout_seconds: Optional[float],
+        deadline_kwargs: Dict[str, Any],
+    ) -> tuple[str, int]:
         return summarize_with_escalation(
             text=request["text"],
             source_tokens=request["source_tokens"],
@@ -2014,9 +2044,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        max_attempts: int = 3,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
-        max_attempts = 3
+        max_attempts = max(1, int(max_attempts))
         attempt_number = 0
 
         while attempt_chunk and attempt_number < max_attempts:
@@ -6595,27 +6626,28 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 timeout_seconds, deadline, min_call_seconds
             )
             deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
-        summary_text, level = summarize_with_escalation(
-            text=combined_text,
-            source_tokens=source_tokens,
-            token_budget=token_budget,
-            depth=depth + 1,
-            model=self._config.summary_model,
-            fallback_models=self._config.summary_fallback_models,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
-            l2_budget_ratio=self._config.l2_budget_ratio,
-            l3_truncate_tokens=self._config.l3_truncate_tokens,
-            focus_topic=focus_topic or "",
-            custom_instructions=self._config.custom_instructions,
-            source_provenance={
-                "source_type": "summary_nodes",
-                "node_ids": [node.node_id for node in nodes],
-                "source_depth": depth,
-            },
-            **deadline_kwargs,
-        )
+        with sweep_stream_deadline(deadline):
+            summary_text, level = summarize_with_escalation(
+                text=combined_text,
+                source_tokens=source_tokens,
+                token_budget=token_budget,
+                depth=depth + 1,
+                model=self._config.summary_model,
+                fallback_models=self._config.summary_fallback_models,
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                timeout=timeout_seconds,
+                l2_budget_ratio=self._config.l2_budget_ratio,
+                l3_truncate_tokens=self._config.l3_truncate_tokens,
+                focus_topic=focus_topic or "",
+                custom_instructions=self._config.custom_instructions,
+                source_provenance={
+                    "source_type": "summary_nodes",
+                    "node_ids": [node.node_id for node in nodes],
+                    "source_depth": depth,
+                },
+                **deadline_kwargs,
+            )
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )

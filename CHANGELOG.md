@@ -12,7 +12,12 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   upcoming leaf chunks concurrently while still persisting nodes oldest-first,
   and `threshold_full_sweep_target_tokens` (default 0, off) stops leaf passes
   once the estimated prompt reaches a target instead of draining the whole raw
-  prefix. `lcm_status` and sweep telemetry report the live values.
+  prefix. `lcm_status` and sweep telemetry report the live values. Prefetch
+  workers are daemon threads that inherit the host's auxiliary progress hook,
+  stream deadline (capped at the sweep deadline) and explicit-cancel check;
+  closing the sweep cancels queued work and stops running calls at their next
+  streamed chunk. Parallelism is forced to 1 on the openai-codex summary route,
+  whose shared client cannot carry concurrent calls safely.
 
 ### Fixed
 

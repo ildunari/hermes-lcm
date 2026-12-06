@@ -84,6 +84,9 @@ def _deadline_call_timeout(
         return timeout
     remaining = deadline - time.monotonic()
     floor = max(0.0, float(min_call_seconds or 0.0))
+    if timeout is not None and timeout > 0:
+        # A call is never expected to need more than its own timeout.
+        floor = min(floor, float(timeout))
     if remaining <= 0 or remaining < floor:
         raise SummaryDeadlineExhausted(
             f"summary deadline leaves {max(0.0, remaining):.1f}s, "

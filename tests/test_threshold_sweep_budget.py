@@ -8,12 +8,21 @@ import time
 
 import pytest
 
+import hermes_lcm.compaction as compaction_module
 import hermes_lcm.engine as engine_module
 import hermes_lcm.escalation as escalation_module
+import hermes_lcm.tools as lcm_tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.escalation import SummaryDeadlineExhausted, summarize_with_escalation
-from hermes_lcm.tokens import count_messages_tokens
+from hermes_lcm.escalation import (
+    SummaryCircuitBreaker,
+    SummaryDeadlineExhausted,
+    SummarySpendGuard,
+    _deadline_call_timeout,
+    summarize_with_escalation,
+)
+from hermes_lcm.sweep_prefetch import LeafSummaryPrefetcher, sweep_stream_deadline
+from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
 
 
 def _sweep_messages(count: int, *, words: int = 20, prefix: str = "fact") -> list[dict]:
@@ -121,8 +130,6 @@ def test_configured_pass_budget_replaces_constant(tmp_path, monkeypatch):
 def test_lcm_status_reports_configured_sweep_budget(tmp_path):
     import json
 
-    from hermes_lcm import tools as lcm_tools
-
     instance = _engine(
         tmp_path, "status", threshold_full_sweep_max_passes=30,
         threshold_full_sweep_max_seconds=150.0, threshold_full_sweep_parallelism=6,
@@ -189,7 +196,6 @@ def test_sweep_stops_before_a_call_that_cannot_finish(tmp_path, monkeypatch):
     )
     clock = {"now": 0.0}
     monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock["now"])
-    import hermes_lcm.compaction as compaction_module
     monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
     provider_timeouts = []
 
@@ -485,3 +491,307 @@ def test_parallel_active_target_does_not_overspend(tmp_path, monkeypatch):
         assert telemetry["prefetch_submitted"] <= telemetry["leaf_passes"] + 1
     finally:
         instance.shutdown()
+
+
+# -- review round 1 regressions ------------------------------------------------------
+
+
+def _counting_engine(tmp_path, name, behaviour, **overrides):
+    """Engine whose every started summary call goes through ``behaviour``."""
+    settings = dict(
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+    )
+    settings.update(overrides)
+    instance = _engine(tmp_path, name, **settings)
+    started = []
+    lock = threading.Lock()
+
+    def run_request(request, deadline=None):
+        label = request["text"].split()[1]
+        with lock:
+            started.append(label)
+        return behaviour(label, request, len(started))
+
+    monkeypatch_target = instance
+    return instance, started, run_request, monkeypatch_target
+
+
+def test_worker_deadline_exhaustion_stops_promptly_without_spinning(tmp_path, monkeypatch):
+    def behaviour(label, request, count):
+        if label == "fact-0":
+            raise SummaryDeadlineExhausted("too late for this call")
+        return _first_word_summary(request)
+
+    instance, started, run_request, _ = _counting_engine(
+        tmp_path, "worker_deadline", behaviour, threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_max_seconds=60.0,
+    )
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        t0 = time.monotonic()
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        elapsed = time.monotonic() - t0
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["stop_reason"] == "time_budget_exhausted"
+        assert telemetry["leaf_passes"] == 0
+        assert elapsed < 5.0
+        assert instance.get_status()["last_compression_noop_reason"] == (
+            "threshold full sweep time budget exhausted"
+        )
+    finally:
+        instance.shutdown()
+
+
+def _two_message_chunks(instance, monkeypatch):
+    """Size leaf chunks to two sweep messages (rescue can still shrink to one)."""
+    per_message = count_message_tokens(_sweep_messages(1)[1])
+    instance._config.leaf_chunk_tokens = per_message * 2
+
+
+def test_worker_timeout_goes_to_inline_rescue_not_a_wait_loop(tmp_path, monkeypatch):
+    def behaviour(label, request, count):
+        if label == "fact-0" and "fact-1" in request["text"]:
+            raise TimeoutError("provider read timed out")
+        return _first_word_summary(request)
+
+    instance, started, run_request, _ = _counting_engine(
+        tmp_path, "worker_timeout", behaviour, threshold_full_sweep_parallelism=2,
+    )
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    _two_message_chunks(instance, monkeypatch)
+    try:
+        t0 = time.monotonic()
+        instance.compress(_sweep_messages(8), current_tokens=10_000)
+        assert time.monotonic() - t0 < 5.0
+        nodes = sorted(instance._dag.get_session_nodes("test-session"), key=lambda n: n.node_id)
+        # The failed two-message chunk was rescued inline with its oldest message.
+        assert nodes[0].summary == "summary of fact-0"
+        firsts = [min(n.source_ids) for n in nodes]
+        assert firsts == sorted(firsts) and len(set(firsts)) == len(firsts)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["prefetch_wasted"] >= 1
+    finally:
+        instance.shutdown()
+
+
+def test_started_calls_never_exceed_pass_budget_with_rescue(tmp_path, monkeypatch):
+    """Neon round 1: max_passes=3, parallelism=2, a retry-worthy failure used to spend 5."""
+    def behaviour(label, request, count):
+        if label == "fact-0" and "fact-1" in request["text"]:
+            raise TimeoutError("provider read timed out")
+        return _first_word_summary(request)
+
+    instance, started, run_request, _ = _counting_engine(
+        tmp_path, "budget_rescue", behaviour, threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_max_passes=3,
+    )
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    _two_message_chunks(instance, monkeypatch)
+    try:
+        instance.compress(_sweep_messages(12), current_tokens=10_000)
+        time.sleep(0.2)  # let any orphan finish so it would be counted
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert len(started) <= 3
+        assert telemetry["stop_reason"] == "pass_budget_exhausted"
+        assert telemetry["leaf_passes"] + telemetry["prefetch_wasted"] <= 3
+    finally:
+        instance.shutdown()
+
+
+def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    protection = threading.local()
+    fake_aux = types.ModuleType("agent.auxiliary_client")
+    fake_aux._aux_progress = threading.local()
+    fake_aux._aux_stream_deadline = threading.local()
+    fake_aux._aux_interrupt_protection = protection
+
+    @contextlib.contextmanager
+    def aux_interrupt_protection(active=True, cancel_check=None, cancel_event=None):
+        previous = getattr(protection, "cancel_check", None)
+        protection.cancel_check = cancel_check
+        try:
+            yield
+        finally:
+            protection.cancel_check = previous
+
+    fake_aux.aux_interrupt_protection = aux_interrupt_protection
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", fake_aux)
+
+    cancelled_seen = threading.Event()
+    instance = _engine(
+        tmp_path, "close_cancel", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=2,
+    )
+    started = []
+
+    def run_request(request, deadline=None):
+        label = request["text"].split()[1]
+        started.append(label)
+        if label == "fact-0":
+            time.sleep(0.1)  # let the second worker start its chunk
+            raise ValueError("fatal, not retry-worthy")
+        # Later chunk: behave like a streaming call polling the host cancel check.
+        for _ in range(200):
+            check = getattr(protection, "cancel_check", None)
+            if check is not None and check():
+                cancelled_seen.set()
+                raise RuntimeError("cancelled at next chunk")
+            time.sleep(0.01)
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        with pytest.raises(ValueError):
+            instance.compress(_sweep_messages(8), current_tokens=10_000)
+        # compress() raised; the still-running worker sees the stop at its next chunk.
+        assert cancelled_seen.wait(2.0)
+        time.sleep(0.1)
+        assert started[:2] == ["fact-0", "fact-1"]
+        assert len(started) == 2  # queued work never started
+    finally:
+        instance.shutdown()
+
+
+def test_sweep_workers_are_daemon_threads(tmp_path, monkeypatch):
+    seen = []
+
+    def run_request(request, deadline=None):
+        seen.append(threading.current_thread().daemon)
+        return _first_word_summary(request)
+
+    instance = _engine(
+        tmp_path, "daemon", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+    )
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        assert seen and all(seen)
+    finally:
+        instance.shutdown()
+
+
+def test_sweep_stream_deadline_caps_host_deadline(monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    local = threading.local()
+    fake_aux = types.ModuleType("agent.auxiliary_client")
+    fake_aux._aux_stream_deadline = local
+
+    @contextlib.contextmanager
+    def aux_stream_deadline(deadline):
+        previous = getattr(local, "value", None)
+        local.value = deadline
+        try:
+            yield
+        finally:
+            local.value = previous
+
+    fake_aux.aux_stream_deadline = aux_stream_deadline
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", fake_aux)
+    local.value = 1_000.0
+    with sweep_stream_deadline(100.0):
+        assert local.value() == 100.0
+    assert local.value == 1_000.0
+    local.value = lambda: 50.0
+    with sweep_stream_deadline(100.0):
+        assert local.value() == 50.0
+    local.value = None
+    with sweep_stream_deadline(100.0):
+        assert local.value() == 100.0
+
+
+def test_min_call_floor_never_exceeds_call_timeout_or_sweep_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(escalation_module.time, "monotonic", lambda: 0.0)
+    # 25s left, 15s per-call timeout, 30s floor: the call fits its own timeout.
+    assert _deadline_call_timeout(15.0, 25.0, 30.0) == 15.0
+    with pytest.raises(SummaryDeadlineExhausted):
+        _deadline_call_timeout(60.0, 25.0, 30.0)
+
+    instance = _engine(
+        tmp_path, "short_budget", threshold_full_sweep_max_seconds=20.0,
+        threshold_full_sweep_min_call_seconds=30.0,
+    )
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None: _first_word_summary(request),
+    )
+    try:
+        instance.compress(_sweep_messages(4), current_tokens=10_000)
+        assert instance.get_status()["threshold_full_sweep"]["leaf_passes"] >= 1
+    finally:
+        instance.shutdown()
+
+
+def test_deadline_refusal_leaves_breaker_and_spend_guard_untouched(monkeypatch):
+    breaker = SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
+    guard = SummarySpendGuard(max_calls=1, window_seconds=600.0)
+    monkeypatch.setattr(escalation_module, "_call_llm_for_summary", lambda *a, **k: "x")
+    with pytest.raises(SummaryDeadlineExhausted):
+        summarize_with_escalation(
+            text="source " * 200, source_tokens=400, token_budget=100,
+            fallback_models=["fallback-a"], circuit_breaker=breaker, spend_guard=guard,
+            deadline=time.monotonic() + 1.0, min_call_seconds=30.0,
+        )
+    assert breaker.allows("") and breaker.allows("fallback-a")
+    assert guard.allows()
+
+
+def test_codex_summary_route_forces_sequential_sweep(tmp_path, monkeypatch):
+
+    monkeypatch.setattr(
+        compaction_module, "hermes_compression_route_is_openai_codex", lambda model: True
+    )
+    instance = _engine(
+        tmp_path, "codex_seq", threshold_full_sweep_parallelism=4,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+    )
+    names = []
+
+    def run_request(request, deadline=None):
+        names.append(threading.current_thread().name)
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["parallelism"] == 1
+        assert not any(name.startswith("lcm-sweep-leaf") for name in names)
+    finally:
+        instance.shutdown()
+
+
+def test_plan_drops_surplus_and_stale_entries():
+    prefetcher = LeafSummaryPrefetcher(workers=1, summarize=lambda request: time.sleep(0.2))
+    messages = [{"role": "user", "content": f"m{i}"} for i in range(6)]
+    try:
+        prefetcher.plan(
+            messages, select=lambda rest, remaining: rest[:1],
+            prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
+            max_chunks=4, can_submit=lambda: True,
+        )
+        assert prefetcher.pending() == 4
+        # Look-ahead shrinks to two chunks: the two surplus ones are dropped.
+        prefetcher.plan(
+            messages, select=lambda rest, remaining: rest[:1],
+            prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
+            max_chunks=2, can_submit=lambda: True,
+        )
+        assert prefetcher.pending() == 2
+        # Message 1 vanished (replayed scaffold dropped): its plan is stale.
+        remaining = [messages[0]] + messages[2:]
+        prefetcher.plan(
+            remaining, select=lambda rest, remaining: rest[:1],
+            prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
+            max_chunks=2, can_submit=lambda: True,
+        )
+        assert set(prefetcher._plan) == {id(messages[0]), id(messages[2])}
+    finally:
+        prefetcher.close()
