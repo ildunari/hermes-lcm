@@ -516,6 +516,34 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
         return default, "default"
 
 
+def effective_summary_spend_max_calls(config: Any) -> int:
+    """Spend-guard call limit after scaling for threshold-sweep parallelism.
+
+    ``summary_spend_max_calls`` (default 24 per 10 minutes) was sized for
+    sequential summaries. A parallel sweep issues the same calls in a fraction
+    of the time, keeps ``parallelism`` calls in flight, and discards up to
+    ``2 x parallelism`` prefetched calls when it stops early, so one or two
+    sweeps at parallelism 6 tripped the 30-minute lockout. Each worker beyond
+    the first adds half the configured budget:
+    ``ceil(configured x (parallelism + 1) / 2)``. Parallelism 1 keeps the
+    configured value exactly; 2 -> 1.5x, 6 -> 3.5x. The limit still grows
+    linearly, so a runaway loop stays bounded. 0 (disabled) stays 0.
+    """
+    try:
+        configured = int(getattr(config, "summary_spend_max_calls", 24))
+    except (TypeError, ValueError):
+        configured = 24
+    if configured <= 0:
+        return configured
+    try:
+        parallelism = max(1, int(getattr(config, "threshold_full_sweep_parallelism", 1)))
+    except (TypeError, ValueError):
+        parallelism = 1
+    if parallelism <= 1:
+        return configured
+    return math.ceil(configured * (parallelism + 1) / 2)
+
+
 SUMMARY_TARGET_RATIO_DEFAULT = 0.20
 
 

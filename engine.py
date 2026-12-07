@@ -28,7 +28,12 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import SUMMARY_TARGET_RATIO_DEFAULT, LCMConfig, coerce_summary_target_ratio
+from .config import (
+    SUMMARY_TARGET_RATIO_DEFAULT,
+    LCMConfig,
+    coerce_summary_target_ratio,
+    effective_summary_spend_max_calls,
+)
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -777,9 +782,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Summary spend guard: process-local sliding window so a loop that
         # keeps succeeding cannot burn auxiliary-model budget without bound. When
         # tripped, escalation falls back to deterministic L3 truncation. Set
-        # summary_spend_max_calls=0 to disable.
+        # summary_spend_max_calls=0 to disable. The limit is scaled for
+        # threshold-sweep parallelism (see effective_summary_spend_max_calls).
         self._summary_spend_guard = SummarySpendGuard(
-            max_calls=int(self._config.summary_spend_max_calls),
+            max_calls=effective_summary_spend_max_calls(self._config),
             window_seconds=float(self._config.summary_spend_window_seconds),
             backoff_seconds=float(self._config.summary_spend_backoff_seconds),
         )
@@ -937,6 +943,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         clone.summary_target_ratio = _summary_target_ratio_or_default(
             getattr(self, "summary_target_ratio", None)
         )
+        # Summary routes and spend are process-wide resources: every clone
+        # calls the same auxiliary routes, so it shares the prototype's circuit
+        # breaker and spend guard (both lock-protected). Fresh guards per clone
+        # let N cached agents spend N budgets and keep hammering a route the
+        # prototype already found failing.
+        clone._summary_circuit_breaker = self._summary_circuit_breaker
+        clone._summary_spend_guard = self._summary_spend_guard
         return clone
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":
