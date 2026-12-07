@@ -4,7 +4,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 try:
     import yaml
@@ -325,22 +325,58 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[
         return default, "default"
 
 
-def hermes_compression_route_is_openai_codex(summary_model: str = "") -> bool:
-    """Whether LCM summary calls resolve to the openai-codex auxiliary route.
+def _is_codex_provider(value: Any) -> bool:
+    return str(value or "").strip().lower() == "openai-codex"
 
-    Hermes shares one Codex client across auxiliary calls and closes it on a
-    single call's timeout, which would sever concurrent sweep summaries.
+
+def hermes_compression_route_is_openai_codex(
+    summary_model: str = "",
+    cfg: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Whether LCM summary calls can land on a Hermes Codex auxiliary client.
+
+    Hermes shares one Codex client across auxiliary calls and closes it when
+    any one call times out, which would sever concurrent sweep summaries.
+    Covers the primary route (an LCM ``provider/model`` override, the task's
+    ``auxiliary.compression`` provider or ``codex_responses`` api_mode, or an
+    ``auto`` task inheriting the main provider) and the routes Hermes falls
+    back to (the task's ``fallback_chain``, the main agent model, and for an
+    ``auto`` task the main ``fallback_providers``). Unknown shapes count as
+    not Codex.
     """
     provider, sep, _rest = (summary_model or "").strip().partition("/")
-    if sep and provider.strip().lower() == "openai-codex":
+    if sep and _is_codex_provider(provider):
         return True
-    cfg = _load_hermes_config_yaml()
+    if cfg is None:
+        cfg = _load_hermes_config_yaml()
     try:
         auxiliary = cfg.get("auxiliary") or {}
-        compression = auxiliary.get("compression") or {} if isinstance(auxiliary, dict) else {}
-        if not isinstance(compression, dict):
-            return False
-        return str(compression.get("provider") or "").strip().lower() == "openai-codex"
+        task = auxiliary.get("compression") if isinstance(auxiliary, dict) else None
+        task = task if isinstance(task, dict) else {}
+        main = cfg.get("model") or {}
+        main = main if isinstance(main, dict) else {}
+        task_provider = str(task.get("provider") or "").strip().lower()
+        if _is_codex_provider(task_provider):
+            return True
+        if str(task.get("api_mode") or "").strip().lower() in {"codex_responses", "responses"}:
+            return True
+        chain = task.get("fallback_chain") or []
+        if isinstance(chain, list) and any(
+            isinstance(entry, dict) and _is_codex_provider(entry.get("provider"))
+            for entry in chain
+        ):
+            return True
+        # Last-resort aux fallback is the main agent model, for any task route.
+        if _is_codex_provider(main.get("provider")):
+            return True
+        if task_provider in {"", "auto"} and not task.get("base_url"):
+            main_chain = cfg.get("fallback_providers") or []
+            if isinstance(main_chain, list) and any(
+                isinstance(entry, dict) and _is_codex_provider(entry.get("provider"))
+                for entry in main_chain
+            ):
+                return True
+        return False
     except Exception:
         return False
 

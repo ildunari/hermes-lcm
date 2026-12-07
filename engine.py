@@ -41,11 +41,12 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryRoutesUnavailable,
     SummarySpendGuard,
     _deadline_call_timeout,
     summarize_with_escalation,
 )
-from .sweep_prefetch import sweep_stream_deadline
+from .sweep_prefetch import sweep_call_scope
 from .externalize import (
     build_transcript_gc_placeholder,
     extract_externalized_ref,
@@ -1952,16 +1953,29 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return []
 
     def _threshold_sweep_min_call_seconds(self) -> float:
-        """Effective per-call floor; never above the whole sweep budget."""
+        """Effective per-call floor for a deadline-bound sweep call.
+
+        Never above one call's own timeout (a call is not expected to need
+        more). When the floor would use up the whole sweep budget it is
+        disabled, so a short budget still gets its first call.
+        """
         try:
             floor = max(0.0, float(self._config.threshold_full_sweep_min_call_seconds))
         except (AttributeError, TypeError, ValueError):
             floor = 30.0
         try:
+            call_timeout = float(self._config.summary_timeout_ms) / 1000
+        except (AttributeError, TypeError, ValueError):
+            call_timeout = 0.0
+        if call_timeout > 0:
+            floor = min(floor, call_timeout)
+        try:
             budget = max(0.0, float(self._config.threshold_full_sweep_max_seconds))
         except (AttributeError, TypeError, ValueError):
-            budget = floor
-        return min(floor, budget)
+            budget = 0.0
+        if budget > 0 and floor >= budget:
+            return 0.0
+        return floor
 
     def _prepare_leaf_summary_request(
         self,
@@ -1994,8 +2008,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self,
         request: Dict[str, Any],
         deadline: Optional[float] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
     ) -> tuple[str, int]:
-        """Run a prepared leaf summary request; safe on a worker thread."""
+        """Run a prepared leaf summary request; safe on a worker thread.
+
+        With a ``deadline`` (threshold full sweep) the calls run under
+        :func:`sweep_call_scope`: they stop through Hermes' explicit-cancel
+        path at the deadline or when ``stop_check()`` turns true, and that
+        stop surfaces as :class:`SummaryDeadlineExhausted`.
+        """
         timeout_seconds = self._config.summary_timeout_ms / 1000
         deadline_kwargs: Dict[str, Any] = {}
         if deadline is not None:
@@ -2005,8 +2026,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             timeout_seconds = _deadline_call_timeout(
                 timeout_seconds, deadline, min_call_seconds
             )
-            deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
-        with sweep_stream_deadline(deadline):
+            deadline_kwargs = {
+                "deadline": deadline,
+                "min_call_seconds": min_call_seconds,
+                "should_stop": stop_check,
+            }
+        with sweep_call_scope(deadline, stop_check):
             return self._summarize_leaf_request_with_escalation(
                 request, timeout_seconds, deadline_kwargs
             )
@@ -2058,8 +2083,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             try:
                 summary_text, level = self._run_leaf_summary_request(request, deadline=deadline)
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
-            except SummaryDeadlineExhausted:
-                # Out of budget: a smaller chunk would not get more time.
+            except (SummaryDeadlineExhausted, SummaryRoutesUnavailable):
+                # Out of budget or no route: a smaller chunk would not help.
                 raise
             except Exception as exc:
                 if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
@@ -5832,8 +5857,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         messages: List[Dict[str, Any]],
         *,
         timeout_seconds: Optional[float] = None,
+        deadline: Optional[float] = None,
     ) -> None:
-        """Best-effort extraction of decisions before compaction."""
+        """Best-effort extraction of decisions before compaction.
+
+        With a sweep ``deadline`` the extraction call stops at it (see
+        :func:`sweep_call_scope`) instead of streaming on past the sweep.
+        """
+        try:
+            with sweep_call_scope(deadline):
+                self._run_pre_compaction_extraction_call(messages, timeout_seconds)
+        except Exception as e:
+            logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
+
+    def _run_pre_compaction_extraction_call(
+        self,
+        messages: List[Dict[str, Any]],
+        timeout_seconds: Optional[float],
+    ) -> None:
         try:
             serialized = self._serialize_messages(messages)
             output_path = self._config.extraction_output_path
@@ -6626,7 +6667,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 timeout_seconds, deadline, min_call_seconds
             )
             deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
-        with sweep_stream_deadline(deadline):
+        with sweep_call_scope(deadline):
             summary_text, level = summarize_with_escalation(
                 text=combined_text,
                 source_tokens=source_tokens,
@@ -6922,6 +6963,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     exc,
                 )
                 return passes, "time_budget_exhausted"
+            except SummaryRoutesUnavailable as exc:
+                logger.warning(
+                    "LCM threshold full sweep condensation stopped after %d pass(es): %s",
+                    passes,
+                    exc,
+                )
+                return passes, "summary_routes_unavailable"
             except Exception as exc:
                 logger.warning(
                     "LCM threshold full sweep condensation stopped after %d pass(es): %s",

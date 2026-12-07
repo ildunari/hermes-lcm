@@ -24,7 +24,7 @@ import json
 
 from .config import hermes_compression_route_is_openai_codex
 from .dag import SummaryNode
-from .escalation import SummaryDeadlineExhausted
+from .escalation import SummaryDeadlineExhausted, SummaryRoutesUnavailable
 from .message_analysis import _tool_call_id
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
@@ -797,8 +797,8 @@ class CompactionMixin:
             if sweep_parallelism > 1:
                 prefetcher = LeafSummaryPrefetcher(
                     workers=sweep_parallelism,
-                    summarize=lambda request: self._run_leaf_summary_request(
-                        request, deadline=sweep_deadline
+                    summarize=lambda request, stop_check: self._run_leaf_summary_request(
+                        request, deadline=sweep_deadline, stop_check=stop_check
                     ),
                 )
                 self._threshold_sweep_prefetcher = prefetcher
@@ -1030,18 +1030,25 @@ class CompactionMixin:
                         ) * (1.0 - _PREFETCH_SUMMARY_RATIO_ESTIMATE)
                         return _active - expected_saving > sweep_active_target
 
+                    sizing_raw = (
+                        pressure_candidate_raw
+                        if len(pressure_candidate_raw) == len(candidate_raw)
+                        else candidate_raw
+                    )
+
                     def select_chunk(
                         rest,
-                        remaining,
-                        _first=candidate_raw,
+                        position,
+                        _sizing=sizing_raw,
+                        _backlog=raw_tokens_outside_tail,
                         _limit=working_leaf_chunk_tokens,
                     ):
                         # Size each chunk from the backlog left at its own
                         # position, as the sequential sweep would on that pass.
-                        limit = (
-                            _limit if remaining is _first
-                            else self._working_leaf_chunk_tokens(count_messages_tokens(remaining))
-                        )
+                        limit = _limit
+                        if position:
+                            consumed = count_messages_tokens(_sizing[:position])
+                            limit = self._working_leaf_chunk_tokens(max(0, _backlog - consumed))
                         return self._select_oldest_leaf_chunk(rest, limit)
 
                     to_compact = prefetcher.plan(
@@ -1144,6 +1151,7 @@ class CompactionMixin:
                     self._run_pre_compaction_extraction(
                         summary_input_chunk,
                         timeout_seconds=extraction_timeout,
+                        deadline=sweep_deadline if threshold_full_sweep_active else None,
                     )
                 if bool(
                     getattr(
@@ -1160,23 +1168,34 @@ class CompactionMixin:
                         summary_kwargs["deadline"] = sweep_deadline
                     prefetched_result = None
                     rescue_chunk = summary_input_chunk
-                    if prefetched_summary is not None:
-                        (
-                            prefetched_result,
-                            rescue_chunk,
-                            prefetch_attempts,
-                        ) = self._await_prefetched_leaf_summary(
-                            prefetched_summary,
-                            summary_input_chunk,
-                            deadline=sweep_deadline,
-                        )
+                    if prefetched_summary is not None and prefetcher is not None:
+                        try:
+                            (
+                                prefetched_result,
+                                rescue_chunk,
+                                prefetch_attempts,
+                            ) = self._await_prefetched_leaf_summary(
+                                prefetched_summary,
+                                summary_input_chunk,
+                                deadline=sweep_deadline,
+                            )
+                        except BaseException:
+                            # The taken call started (or may have) and produced
+                            # no persisted pass.
+                            prefetcher.wasted += 1
+                            raise
                         if prefetched_result is None:
-                            summary_kwargs["max_attempts"] = 3 - prefetch_attempts
                             if prefetch_attempts:
                                 # The failed prefetched call was spent.
                                 prefetcher.wasted += 1
-                                if sweep_leaf_budget_used() >= max_leaf_passes:
-                                    raise _SweepPassBudgetExhausted()
+                            remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
+                            if remaining_calls <= 0:
+                                raise _SweepPassBudgetExhausted()
+                            # Inline rescue may not start more calls than the
+                            # budget has left, nor more than 3 attempts in all.
+                            summary_kwargs["max_attempts"] = min(
+                                3 - prefetch_attempts, remaining_calls
+                            )
                     if prefetched_result is not None:
                         compacted_chunk = summary_input_chunk
                         source_tokens = count_messages_tokens(summary_input_chunk)
@@ -1193,9 +1212,26 @@ class CompactionMixin:
                             rescue_chunk,
                             **summary_kwargs,
                         )
+                        if prefetcher is not None and _rescue_attempts > 1:
+                            # Failed inline attempts before the one that persists.
+                            prefetcher.wasted += _rescue_attempts - 1
                 except _SweepPassBudgetExhausted:
                     sweep_stop_reason = "pass_budget_exhausted"
                     noop_reason = "threshold full sweep pass budget exhausted"
+                    break
+                except SummaryRoutesUnavailable as exc:
+                    if not threshold_full_sweep_active:
+                        raise
+                    # Every summary route is held open by the circuit breaker
+                    # or spend guard: stop with persisted progress instead of
+                    # storing a degraded fallback for each remaining chunk.
+                    sweep_stop_reason = "summary_routes_unavailable"
+                    noop_reason = "threshold full sweep summary routes unavailable"
+                    logger.warning(
+                        "LCM threshold full sweep stopped after %d leaf pass(es): %s",
+                        leaf_passes,
+                        exc,
+                    )
                     break
                 except SummaryDeadlineExhausted as exc:
                     if not threshold_full_sweep_active:

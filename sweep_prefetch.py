@@ -20,10 +20,11 @@ chunk that is still planned.
 
 Workers are daemon threads. They inherit the sweep thread's context variables
 and the host's auxiliary scope (progress hook, stream deadline, explicit-cancel
-check), and :meth:`LeafSummaryPrefetcher.close` adds its own explicit cancel:
-a call still streaming when the sweep stops is cancelled at its next chunk
-through the host's explicit-cancel path (never a provider failure), and a
-queued call never starts.
+source). Every call runs under :func:`sweep_call_scope`, whose explicit-cancel
+check also fires at the sweep deadline, when the chunk is dropped and when the
+prefetcher closes, so a call the sweep no longer wants is stopped through
+Hermes' explicit-cancel path (never a provider failure, no fallback route, no
+unhealthy mark) and a queued call never starts.
 """
 
 from __future__ import annotations
@@ -34,9 +35,12 @@ import importlib
 import logging
 import queue
 import threading
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional
+
+from .escalation import SummaryDeadlineExhausted
 
 logger = logging.getLogger(__name__)
 
@@ -51,39 +55,28 @@ class PlannedChunk:
     ids: tuple[int, ...] = field(default=())
     # Identity of the messages the submitted summary was asked to summarize.
     input_ids: tuple[int, ...] = field(default=())
+    # Set when this chunk is dropped: its running call stops at the next chunk.
+    cancel: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self) -> None:
         if not self.ids:
             self.ids = tuple(id(message) for message in self.chunk)
 
 
-def _capture_host_aux_scope(
-    stop_requested: Callable[[], bool],
-) -> Callable[[], contextlib.AbstractContextManager]:
-    """Capture this thread's Hermes auxiliary scope for replay on a worker.
-
-    The replayed scope always installs interrupt protection with a cancel check
-    that fires on the host's own cancel source or on ``stop_requested()``. The
-    host's prompt-reading hook is deliberately not replayed: concurrent workers
-    would each extend the host's compression deadline by their own wall time.
-    Each hook is entered independently and best effort, so an older host
-    without one of them still gets the others.
-    """
+def _aux_module() -> Any:
     try:
-        aux = importlib.import_module("agent.auxiliary_client")
+        return importlib.import_module("agent.auxiliary_client")
     except Exception:
-        return contextlib.nullcontext
+        return None
 
-    progress = getattr(getattr(aux, "_aux_progress", None), "hook", None)
-    deadline = getattr(getattr(aux, "_aux_stream_deadline", None), "value", None)
+
+def _host_cancel_source(aux: Any) -> Callable[[], bool]:
+    """This thread's explicit-cancel source (host Event or check), read live."""
     protection = getattr(aux, "_aux_interrupt_protection", None)
-    host_event = getattr(protection, "cancel_event", None)
+    host_is_set = getattr(getattr(protection, "cancel_event", None), "is_set", None)
     host_check = getattr(protection, "cancel_check", None)
-    host_is_set = getattr(host_event, "is_set", None)
 
-    def cancel_requested() -> bool:
-        if stop_requested():
-            return True
+    def cancelled() -> bool:
         for source in (host_is_set, host_check):
             if callable(source):
                 try:
@@ -93,52 +86,33 @@ def _capture_host_aux_scope(
                     logger.debug("host aux cancel check failed", exc_info=True)
         return False
 
-    def enter(stack: contextlib.ExitStack, factory: Callable[[], Any]) -> None:
-        try:
-            stack.enter_context(factory())
-        except Exception:
-            logger.debug("LCM sweep worker could not install a host aux hook", exc_info=True)
+    return cancelled
 
-    @contextlib.contextmanager
-    def scope() -> Iterator[None]:
-        with contextlib.ExitStack() as stack:
-            if callable(getattr(aux, "aux_progress_hook", None)):
-                enter(stack, lambda: aux.aux_progress_hook(progress))
-            if callable(getattr(aux, "aux_stream_deadline", None)):
-                enter(stack, lambda: aux.aux_stream_deadline(deadline))
-            protect = getattr(aux, "aux_interrupt_protection", None)
-            if callable(protect):
-                def protection_scope() -> Any:
-                    try:
-                        # cancel_event stays unset: an inherited host Event
-                        # would shadow the composed cancel_check.
-                        return protect(True, cancel_check=cancel_requested)
-                    except TypeError:  # host predates cancel_check
-                        return protect(True)
-                enter(stack, protection_scope)
-            yield
 
-    return scope
+def _enter(stack: contextlib.ExitStack, factory: Callable[[], Any]) -> bool:
+    try:
+        stack.enter_context(factory())
+        return True
+    except Exception:
+        logger.debug("LCM sweep could not install a host aux hook", exc_info=True)
+        return False
 
 
 @contextlib.contextmanager
 def sweep_stream_deadline(deadline: Optional[float]) -> Iterator[None]:
     """Cap the host's live stream deadline at the sweep's own ``deadline``.
 
-    With a progress hook installed, Hermes treats a call's ``timeout`` as an
+    Fallback for hosts whose interrupt protection predates ``cancel_check``:
+    with a progress hook installed, Hermes treats a call's ``timeout`` as an
     inter-chunk idle timeout, so a steadily streaming summary would otherwise
-    run on to the host's (much later) compression deadline after the sweep
-    stopped waiting for it.
+    run on to the host's (much later) compression deadline.
     """
     install = None
     host = None
     if deadline is not None:
-        try:
-            aux = importlib.import_module("agent.auxiliary_client")
-            install = getattr(aux, "aux_stream_deadline", None)
-            host = getattr(getattr(aux, "_aux_stream_deadline", None), "value", None)
-        except Exception:
-            install = None
+        aux = _aux_module()
+        install = getattr(aux, "aux_stream_deadline", None)
+        host = getattr(getattr(aux, "_aux_stream_deadline", None), "value", None)
     if not callable(install):
         yield
         return
@@ -154,6 +128,107 @@ def sweep_stream_deadline(deadline: Optional[float]) -> Iterator[None]:
 
     with install(clamped):
         yield
+
+
+@contextlib.contextmanager
+def sweep_call_scope(
+    deadline: Optional[float],
+    stop_check: Optional[Callable[[], bool]] = None,
+) -> Iterator[None]:
+    """Run auxiliary calls so the sweep can stop them without a provider failure.
+
+    Installs Hermes interrupt protection whose explicit-cancel check fires on
+    the host's own cancel source, on ``stop_check()`` or once ``deadline``
+    passes. Hermes unwinds an explicitly cancelled call at once and as a
+    ``BaseException``: no fallback route is tried, no route is marked
+    unhealthy, no LCM circuit-breaker failure is recorded. A cancel caused by
+    the sweep (deadline or stop) leaves this scope as
+    :class:`~hermes_lcm.escalation.SummaryDeadlineExhausted`; a host cancel is
+    re-raised unchanged. On hosts without ``cancel_check`` support the live
+    stream deadline is capped at ``deadline`` instead.
+    """
+    aux = _aux_module() if deadline is not None or stop_check is not None else None
+    if aux is None:
+        yield
+        return
+    host_cancelled = _host_cancel_source(aux)
+
+    def sweep_stopped() -> bool:
+        if stop_check is not None:
+            try:
+                if stop_check():
+                    return True
+            except Exception:
+                logger.debug("LCM sweep stop check failed", exc_info=True)
+        return deadline is not None and time.monotonic() >= deadline
+
+    def cancel_requested() -> bool:
+        return host_cancelled() or sweep_stopped()
+
+    cancellation = getattr(aux, "AuxiliaryExplicitCancellation", None)
+    with contextlib.ExitStack() as stack:
+        protect = getattr(aux, "aux_interrupt_protection", None)
+        if callable(protect):
+            def protection_scope() -> Any:
+                try:
+                    # cancel_event stays unset: a host Event would shadow the
+                    # composed cancel_check (Hermes prefers the Event).
+                    return protect(True, cancel_check=cancel_requested)
+                except TypeError:  # host predates cancel_check
+                    return protect(True)
+            _enter(stack, protection_scope)
+        if deadline is not None:
+            _enter(stack, lambda: sweep_stream_deadline(deadline))
+        try:
+            yield
+        except BaseException as exc:
+            if (
+                isinstance(cancellation, type)
+                and isinstance(exc, cancellation)
+                and not host_cancelled()
+                and sweep_stopped()
+            ):
+                raise SummaryDeadlineExhausted(
+                    "summary call stopped at the sweep deadline"
+                ) from exc
+            raise
+
+
+def _capture_host_aux_scope() -> Callable[[], contextlib.AbstractContextManager]:
+    """Capture this thread's Hermes auxiliary scope for replay on a worker.
+
+    Replays the host's progress hook, stream deadline and explicit-cancel
+    source (as a composed check, never as the host Event). The host's
+    prompt-reading hook is deliberately not replayed: concurrent workers would
+    each extend the host's compression deadline by their own wall time. Each
+    hook is entered independently, so an older host still gets the others.
+    """
+    aux = _aux_module()
+    if aux is None:
+        return contextlib.nullcontext
+
+    progress = getattr(getattr(aux, "_aux_progress", None), "hook", None)
+    deadline = getattr(getattr(aux, "_aux_stream_deadline", None), "value", None)
+    host_cancelled = _host_cancel_source(aux)
+
+    @contextlib.contextmanager
+    def scope() -> Iterator[None]:
+        with contextlib.ExitStack() as stack:
+            if callable(getattr(aux, "aux_progress_hook", None)):
+                _enter(stack, lambda: aux.aux_progress_hook(progress))
+            if callable(getattr(aux, "aux_stream_deadline", None)):
+                _enter(stack, lambda: aux.aux_stream_deadline(deadline))
+            protect = getattr(aux, "aux_interrupt_protection", None)
+            if callable(protect):
+                def protection_scope() -> Any:
+                    try:
+                        return protect(True, cancel_check=host_cancelled)
+                    except TypeError:  # host predates cancel_check
+                        return protect(True)
+                _enter(stack, protection_scope)
+            yield
+
+    return scope
 
 
 class _DaemonWorkerPool:
@@ -204,8 +279,13 @@ class LeafSummaryPrefetcher:
         self,
         *,
         workers: int,
-        summarize: Callable[[Dict[str, Any]], Any],
+        summarize: Callable[[Dict[str, Any], Callable[[], bool]], Any],
     ) -> None:
+        """``summarize(request, stop_check)`` runs on a worker thread.
+
+        It must run its provider calls so that ``stop_check()`` turning true
+        stops them (see :func:`sweep_call_scope`).
+        """
         self._workers = max(1, int(workers))
         self._summarize = summarize
         self._pool = _DaemonWorkerPool(self._workers, "lcm-sweep-leaf")
@@ -213,8 +293,8 @@ class LeafSummaryPrefetcher:
         self._stop = threading.Event()
         self.submitted = 0
         self.discarded = 0
-        # Submitted calls that started (or may have) and were dropped: spent
-        # without becoming a persisted pass. They count against the budget.
+        # Submitted calls that started (or may have) without becoming a
+        # persisted pass. They count against the sweep's pass budget.
         self.wasted = 0
 
     # -- planning -----------------------------------------------------------
@@ -231,6 +311,7 @@ class LeafSummaryPrefetcher:
         if planned is None or planned.future is None:
             return
         self.discarded += 1
+        planned.cancel.set()
         if not planned.future.cancel():
             # Already running (or finished): its call was spent for nothing.
             self.wasted += 1
@@ -239,7 +320,7 @@ class LeafSummaryPrefetcher:
         self,
         candidates: List[Message],
         *,
-        select: Callable[[List[Message], List[Message]], List[Message]],
+        select: Callable[[List[Message], int], List[Message]],
         prepare: Callable[[List[Message]], Optional[tuple[tuple[int, ...], Any]]],
         max_chunks: int,
         can_submit: Callable[[], bool],
@@ -247,16 +328,23 @@ class LeafSummaryPrefetcher:
     ) -> List[Message]:
         """Return the chunk starting at ``candidates[0]`` and keep work queued.
 
-        Up to ``max_chunks`` consecutive chunks from the front of
-        ``candidates`` are planned. ``select(rest, remaining)`` cuts one chunk
-        from ``rest`` (``remaining`` is every candidate from the same position,
-        for sizing). Each planned chunk without a summary is submitted while
-        ``can_submit()`` allows it; ``prepare(chunk)`` runs on the calling
-        thread and returns ``(input_ids, request)`` or ``None`` to leave the
-        chunk to the inline path. ``keep_planning`` sees the chunks planned so
-        far and may stop further look-ahead. Planned entries that no longer
-        line up with ``candidates`` or fall outside the look-ahead are dropped.
+        First drops every planned entry that is no longer a contiguous run of
+        ``candidates``. Then plans up to ``max_chunks`` consecutive chunks from
+        the front: ``select(rest, position)`` cuts one chunk from ``rest``
+        (which ends before the next still-planned chunk), and ``keep_planning``
+        sees the chunks planned so far and may stop the look-ahead. Entries
+        outside the look-ahead are dropped before anything new is submitted,
+        so their slots are free. Finally each planned chunk without a summary
+        is submitted, oldest first, while ``can_submit()`` allows it;
+        ``prepare(chunk)`` runs on the calling thread and returns
+        ``(input_ids, request)`` or ``None`` to leave the chunk inline.
         """
+        position_of = {id(message): index for index, message in enumerate(candidates)}
+        for key, planned in list(self._plan.items()):
+            start = position_of.get(key)
+            if start is None or not self._matches(planned, candidates, start):
+                self._drop(key)
+
         max_chunks = max(1, int(max_chunks))
         planned_chunks: List[PlannedChunk] = []
         position = 0
@@ -265,46 +353,51 @@ class LeafSummaryPrefetcher:
                 break
             key = id(candidates[position])
             existing = self._plan.get(key)
-            if existing is not None and not self._matches(existing, candidates, position):
-                self._drop(key)
-                existing = None
             if existing is None:
-                remaining = candidates[position:]
-                rest = remaining
+                rest = candidates[position:]
                 for index in range(1, len(rest)):
                     if id(rest[index]) in self._plan:
                         rest = rest[:index]
                         break
-                chunk = select(rest, remaining)
+                chunk = select(rest, position)
                 if not chunk:
                     break
                 existing = PlannedChunk(chunk=list(chunk))
                 self._plan[key] = existing
-            if existing.future is None and can_submit():
-                prepared = prepare(existing.chunk)
-                if prepared is not None:
-                    existing.input_ids, request = prepared
-                    existing.future = self._submit(request)
             planned_chunks.append(existing)
             position += len(existing.ids)
+
         keep = {id(p.chunk[0]) for p in planned_chunks if p.chunk}
         for key in [key for key in self._plan if key not in keep]:
             self._drop(key)
+
+        for planned in planned_chunks:
+            if planned.future is not None:
+                continue
+            if not can_submit():
+                break
+            prepared = prepare(planned.chunk)
+            if prepared is not None:
+                planned.input_ids, request = prepared
+                planned.future = self._submit(request, planned.cancel)
         if not planned_chunks:
             return []
         return planned_chunks[0].chunk
 
-    def _submit(self, request: Any) -> Future:
+    def _submit(self, request: Any, chunk_cancel: threading.Event) -> Future:
         context = contextvars.copy_context()
-        scope = _capture_host_aux_scope(self._stop.is_set)
+        scope = _capture_host_aux_scope()
         summarize = self._summarize
         stop = self._stop
 
+        def stop_check() -> bool:
+            return stop.is_set() or chunk_cancel.is_set()
+
         def run() -> Any:
-            if stop.is_set():
+            if stop_check():
                 raise RuntimeError("LCM sweep stopped before this summary started")
             with scope():
-                return summarize(request)
+                return summarize(request, stop_check)
 
         self.submitted += 1
         return self._pool.submit(lambda: context.run(run))
@@ -337,7 +430,7 @@ class LeafSummaryPrefetcher:
         )
 
     def close(self) -> None:
-        """Cancel queued calls and stop running ones at their next streamed chunk."""
+        """Cancel queued calls and stop running ones through the explicit-cancel path."""
         self._stop.set()
         for key in list(self._plan):
             self._drop(key)

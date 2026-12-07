@@ -12,7 +12,7 @@ import hermes_lcm.compaction as compaction_module
 import hermes_lcm.engine as engine_module
 import hermes_lcm.escalation as escalation_module
 import hermes_lcm.tools as lcm_tools
-from hermes_lcm.config import LCMConfig
+from hermes_lcm.config import LCMConfig, hermes_compression_route_is_openai_codex
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import (
     SummaryCircuitBreaker,
@@ -248,7 +248,7 @@ def _run_sweep(tmp_path, monkeypatch, name, *, parallelism, delay=0.0, count=12,
     lock = threading.Lock()
     threads = set()
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         with lock:
             active["now"] += 1
             active["peak"] = max(active["peak"], active["now"])
@@ -323,7 +323,7 @@ def test_freed_worker_starts_next_chunk_while_oldest_is_still_running(tmp_path, 
     lock = threading.Lock()
     slow_release = threading.Event()
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         label = request["text"].split()[1]
         with lock:
             started.append(label)
@@ -338,7 +338,9 @@ def test_freed_worker_starts_next_chunk_while_oldest_is_still_running(tmp_path, 
     try:
         instance.compress(_sweep_messages(6), current_tokens=10_000)
         assert slow_release.is_set()
-        assert started[0] == "fact-0" and "fact-2" in started[:3]
+        # Two workers start the first two chunks in either order; the third
+        # chunk starts while fact-0 is still held.
+        assert set(started[:2]) == {"fact-0", "fact-1"} and started[2] == "fact-2"
         nodes = sorted(instance._dag.get_session_nodes("test-session"), key=lambda n: n.node_id)
         assert [n.summary for n in nodes][:3] == [
             "summary of fact-0", "summary of fact-1", "summary of fact-2",
@@ -368,7 +370,7 @@ def test_parallel_failure_falls_back_to_inline_rescue_in_order(tmp_path, monkeyp
     )
     failed_once = {"done": False}
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         if "fact-2 " in request["text"] and not failed_once["done"]:
             failed_once["done"] = True
             raise RuntimeError("provider exploded")
@@ -421,7 +423,7 @@ def test_parallel_workers_inherit_contextvars_and_host_aux_scope(tmp_path, monke
     def host_hook():
         return None
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         seen.append((
             threading.current_thread().name,
             marker.get(),
@@ -456,7 +458,7 @@ def test_active_target_stops_leaf_passes_early(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         instance, "_run_leaf_summary_request",
-        lambda request, deadline=None: ("tiny", 1),
+        lambda request, deadline=None, stop_check=None: ("tiny", 1),
     )
     try:
         instance.compress(messages, current_tokens=total)
@@ -481,7 +483,7 @@ def test_parallel_active_target_does_not_overspend(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         instance, "_run_leaf_summary_request",
-        lambda request, deadline=None: ("tiny", 1),
+        lambda request, deadline=None, stop_check=None: ("tiny", 1),
     )
     try:
         instance.compress(messages, current_tokens=total)
@@ -506,7 +508,7 @@ def _counting_engine(tmp_path, name, behaviour, **overrides):
     started = []
     lock = threading.Lock()
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         label = request["text"].split()[1]
         with lock:
             started.append(label)
@@ -598,7 +600,8 @@ def test_started_calls_never_exceed_pass_budget_with_rescue(tmp_path, monkeypatc
         instance.shutdown()
 
 
-def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, monkeypatch):
+def _fake_aux_with_protection(monkeypatch):
+    """Minimal agent.auxiliary_client: interrupt protection + cancellation type."""
     import contextlib
     import sys
     import types
@@ -609,49 +612,111 @@ def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, mon
     fake_aux._aux_stream_deadline = threading.local()
     fake_aux._aux_interrupt_protection = protection
 
+    class AuxiliaryExplicitCancellation(BaseException):
+        pass
+
     @contextlib.contextmanager
     def aux_interrupt_protection(active=True, cancel_check=None, cancel_event=None):
         previous = getattr(protection, "cancel_check", None)
-        protection.cancel_check = cancel_check
+        if cancel_check is not None:
+            protection.cancel_check = cancel_check
         try:
             yield
         finally:
             protection.cancel_check = previous
 
+    fake_aux.AuxiliaryExplicitCancellation = AuxiliaryExplicitCancellation
     fake_aux.aux_interrupt_protection = aux_interrupt_protection
     monkeypatch.setitem(sys.modules, "agent.auxiliary_client", fake_aux)
+    return fake_aux, protection
 
-    cancelled_seen = threading.Event()
+
+def _streaming_call(protection, cancellation, seconds=2.0):
+    """Behave like Hermes streaming: poll the explicit-cancel check per chunk."""
+    for _ in range(int(seconds / 0.01)):
+        check = getattr(protection, "cancel_check", None)
+        if check is not None and check():
+            raise cancellation()
+        time.sleep(0.01)
+    return "streamed summary"
+
+
+def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, monkeypatch):
+    fake_aux, protection = _fake_aux_with_protection(monkeypatch)
     instance = _engine(
         tmp_path, "close_cancel", threshold_full_sweep_parallelism=2,
         threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=2,
     )
     started = []
+    cancelled_seen = threading.Event()
 
-    def run_request(request, deadline=None):
-        label = request["text"].split()[1]
+    def fake_summary(**kwargs):
+        label = kwargs["text"].split()[1]
         started.append(label)
         if label == "fact-0":
             time.sleep(0.1)  # let the second worker start its chunk
             raise ValueError("fatal, not retry-worthy")
-        # Later chunk: behave like a streaming call polling the host cancel check.
-        for _ in range(200):
-            check = getattr(protection, "cancel_check", None)
-            if check is not None and check():
-                cancelled_seen.set()
-                raise RuntimeError("cancelled at next chunk")
-            time.sleep(0.01)
-        return _first_word_summary(request)
+        try:
+            return _streaming_call(protection, fake_aux.AuxiliaryExplicitCancellation), 1
+        except fake_aux.AuxiliaryExplicitCancellation:
+            cancelled_seen.set()
+            raise
 
-    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", fake_summary)
     try:
         with pytest.raises(ValueError):
             instance.compress(_sweep_messages(8), current_tokens=10_000)
-        # compress() raised; the still-running worker sees the stop at its next chunk.
+        # compress() raised; the still-running worker is stopped at its next chunk.
         assert cancelled_seen.wait(2.0)
         time.sleep(0.1)
-        assert started[:2] == ["fact-0", "fact-1"]
+        assert set(started[:2]) == {"fact-0", "fact-1"}
         assert len(started) == 2  # queued work never started
+    finally:
+        instance.shutdown()
+
+
+def test_streaming_call_stopped_at_sweep_deadline_is_clean_not_a_failure(tmp_path, monkeypatch):
+    """Neon round 2: a stream cut at the sweep deadline must not reach Hermes' fallback path."""
+    fake_aux, protection = _fake_aux_with_protection(monkeypatch)
+    calls = []
+
+    def fake_call_llm_for_summary(prompt, max_tokens, model="", timeout=None):
+        calls.append(model)
+        # Hermes turns an explicit cancel into this BaseException; a provider
+        # timeout would have been an Exception routed to fallbacks instead.
+        return _streaming_call(protection, fake_aux.AuxiliaryExplicitCancellation, seconds=5.0)
+
+    monkeypatch.setattr(escalation_module, "_call_llm_for_summary", fake_call_llm_for_summary)
+    breaker = SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
+    instance = _engine(
+        tmp_path, "deadline_stream", threshold_full_sweep_min_call_seconds=0,
+        threshold_full_sweep_max_seconds=0.3, summary_fallback_models=["fallback-a"],
+    )
+    instance._summary_circuit_breaker = breaker
+    try:
+        t0 = time.monotonic()
+        instance.compress(_sweep_messages(4), current_tokens=10_000)
+        assert time.monotonic() - t0 < 2.0
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["stop_reason"] == "time_budget_exhausted"
+        assert calls == [""]  # no fallback model, no L2
+        assert breaker.allows("") and breaker.allows("fallback-a")
+        assert instance._dag.count_degraded_nodes("test-session") == 0
+    finally:
+        instance.shutdown()
+
+
+def test_open_circuit_stops_sweep_instead_of_writing_l3_nodes(tmp_path, monkeypatch):
+    monkeypatch.setattr(escalation_module, "_call_llm_for_summary", lambda *a, **k: "never")
+    breaker = SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
+    breaker.record_failure("")
+    instance = _engine(tmp_path, "open_circuit", threshold_full_sweep_min_call_seconds=0)
+    instance._summary_circuit_breaker = breaker
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["stop_reason"] == "summary_routes_unavailable"
+        assert instance._dag.get_session_nodes("test-session") == []
     finally:
         instance.shutdown()
 
@@ -659,7 +724,7 @@ def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, mon
 def test_sweep_workers_are_daemon_threads(tmp_path, monkeypatch):
     seen = []
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         seen.append(threading.current_thread().daemon)
         return _first_word_summary(request)
 
@@ -708,25 +773,35 @@ def test_sweep_stream_deadline_caps_host_deadline(monkeypatch):
 
 
 def test_min_call_floor_never_exceeds_call_timeout_or_sweep_budget(tmp_path, monkeypatch):
-    monkeypatch.setattr(escalation_module.time, "monotonic", lambda: 0.0)
-    # 25s left, 15s per-call timeout, 30s floor: the call fits its own timeout.
-    assert _deadline_call_timeout(15.0, 25.0, 30.0) == 15.0
-    with pytest.raises(SummaryDeadlineExhausted):
-        _deadline_call_timeout(60.0, 25.0, 30.0)
+    with monkeypatch.context() as frozen:
+        frozen.setattr(escalation_module.time, "monotonic", lambda: 0.0)
+        # 25s left, 15s per-call timeout, 30s floor: the call fits its own timeout.
+        assert _deadline_call_timeout(15.0, 25.0, 30.0) == 15.0
+        with pytest.raises(SummaryDeadlineExhausted):
+            _deadline_call_timeout(60.0, 25.0, 30.0)
 
-    instance = _engine(
+    # Real clock from here on.
+    short_budget = _engine(
         tmp_path, "short_budget", threshold_full_sweep_max_seconds=20.0,
         threshold_full_sweep_min_call_seconds=30.0,
     )
-    monkeypatch.setattr(
-        instance, "_run_leaf_summary_request",
-        lambda request, deadline=None: _first_word_summary(request),
+    short_timeout = _engine(
+        tmp_path, "short_timeout", threshold_full_sweep_max_seconds=25.0,
+        threshold_full_sweep_min_call_seconds=30.0, summary_timeout_ms=15_000,
     )
     try:
-        instance.compress(_sweep_messages(4), current_tokens=10_000)
-        assert instance.get_status()["threshold_full_sweep"]["leaf_passes"] >= 1
+        assert short_budget._threshold_sweep_min_call_seconds() == 0.0
+        assert short_timeout._threshold_sweep_min_call_seconds() == 15.0
+        for instance in (short_budget, short_timeout):
+            monkeypatch.setattr(
+                instance, "_run_leaf_summary_request",
+                lambda request, deadline=None, stop_check=None: _first_word_summary(request),
+            )
+            instance.compress(_sweep_messages(4), current_tokens=10_000)
+            assert instance.get_status()["threshold_full_sweep"]["leaf_passes"] >= 1
     finally:
-        instance.shutdown()
+        short_budget.shutdown()
+        short_timeout.shutdown()
 
 
 def test_deadline_refusal_leaves_breaker_and_spend_guard_untouched(monkeypatch):
@@ -754,7 +829,7 @@ def test_codex_summary_route_forces_sequential_sweep(tmp_path, monkeypatch):
     )
     names = []
 
-    def run_request(request, deadline=None):
+    def run_request(request, deadline=None, stop_check=None):
         names.append(threading.current_thread().name)
         return _first_word_summary(request)
 
@@ -769,18 +844,20 @@ def test_codex_summary_route_forces_sequential_sweep(tmp_path, monkeypatch):
 
 
 def test_plan_drops_surplus_and_stale_entries():
-    prefetcher = LeafSummaryPrefetcher(workers=1, summarize=lambda request: time.sleep(0.2))
+    prefetcher = LeafSummaryPrefetcher(
+        workers=1, summarize=lambda request, stop_check: time.sleep(0.2)
+    )
     messages = [{"role": "user", "content": f"m{i}"} for i in range(6)]
     try:
         prefetcher.plan(
-            messages, select=lambda rest, remaining: rest[:1],
+            messages, select=lambda rest, position: rest[:1],
             prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
             max_chunks=4, can_submit=lambda: True,
         )
         assert prefetcher.pending() == 4
         # Look-ahead shrinks to two chunks: the two surplus ones are dropped.
         prefetcher.plan(
-            messages, select=lambda rest, remaining: rest[:1],
+            messages, select=lambda rest, position: rest[:1],
             prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
             max_chunks=2, can_submit=lambda: True,
         )
@@ -788,10 +865,76 @@ def test_plan_drops_surplus_and_stale_entries():
         # Message 1 vanished (replayed scaffold dropped): its plan is stale.
         remaining = [messages[0]] + messages[2:]
         prefetcher.plan(
-            remaining, select=lambda rest, remaining: rest[:1],
+            remaining, select=lambda rest, position: rest[:1],
             prepare=lambda chunk: ((id(chunk[0]),), {"text": "x"}),
             max_chunks=2, can_submit=lambda: True,
         )
         assert set(prefetcher._plan) == {id(messages[0]), id(messages[2])}
     finally:
         prefetcher.close()
+
+
+@pytest.mark.parametrize(
+    ("summary_model", "cfg", "expected"),
+    [
+        ("", {"model": {"provider": "cli-proxy"}, "auxiliary": {"compression": {"provider": "cli-proxy"}}}, False),
+        ("openai-codex/gpt-6", {}, True),
+        ("", {"auxiliary": {"compression": {"provider": "openai-codex"}}}, True),
+        ("", {"auxiliary": {"compression": {"provider": "custom", "api_mode": "codex_responses"}}}, True),
+        ("", {"auxiliary": {"compression": {"provider": "auto"}}, "model": {"provider": "openai-codex"}}, True),
+        ("", {"model": {"provider": "openai-codex"}}, True),
+        (
+            "",
+            {
+                "model": {"provider": "cli-proxy"},
+                "auxiliary": {"compression": {
+                    "provider": "cli-proxy",
+                    "fallback_chain": [{"provider": "openai-codex", "model": "gpt"}],
+                }},
+            },
+            True,
+        ),
+        (
+            "",
+            {
+                "model": {"provider": "cli-proxy"},
+                "auxiliary": {"compression": {"provider": "auto"}},
+                "fallback_providers": [{"provider": "openai-codex", "model": "gpt"}],
+            },
+            True,
+        ),
+        (
+            "",
+            {
+                # Explicit task provider: Hermes does not walk the main fallback chain.
+                "model": {"provider": "cli-proxy"},
+                "auxiliary": {"compression": {"provider": "cli-proxy"}},
+                "fallback_providers": [{"provider": "openai-codex", "model": "gpt"}],
+            },
+            False,
+        ),
+    ],
+)
+def test_codex_route_detector(summary_model, cfg, expected):
+    assert hermes_compression_route_is_openai_codex(summary_model, cfg) is expected
+
+
+def test_extraction_is_skipped_when_no_sweep_call_fits_and_scoped_otherwise(tmp_path, monkeypatch):
+    instance = _engine(
+        tmp_path, "extraction", threshold_full_sweep_min_call_seconds=0,
+        extraction_enabled=True,
+    )
+    seen = []
+    monkeypatch.setattr(
+        instance, "_run_pre_compaction_extraction",
+        lambda messages, timeout_seconds=None, deadline=None: seen.append(deadline),
+    )
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: _first_word_summary(request),
+    )
+    try:
+        instance.compress(_sweep_messages(4), current_tokens=10_000)
+        assert seen and all(isinstance(value, float) for value in seen)
+    finally:
+        instance.shutdown()

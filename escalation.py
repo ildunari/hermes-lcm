@@ -69,6 +69,26 @@ class SummaryDeadlineExhausted(TimeoutError):
     """
 
 
+class SummaryRoutesUnavailable(RuntimeError):
+    """Every summary route was refused before a request: circuit open or spend guard.
+
+    Raised only for deadline-bound callers (the threshold full sweep), which
+    prefer stopping with their persisted progress to storing a deterministic
+    L3 fallback for every remaining chunk. Other callers keep the L3 path.
+    """
+
+
+def _raise_if_stopped(should_stop: Callable[[], bool] | None) -> None:
+    if should_stop is None:
+        return
+    try:
+        stopped = bool(should_stop())
+    except Exception:
+        stopped = False
+    if stopped:
+        raise SummaryDeadlineExhausted("summary caller stopped before this call")
+
+
 def _deadline_call_timeout(
     timeout: float | None,
     deadline: float | None,
@@ -375,10 +395,14 @@ def _invoke_summary_llm_chain(
     transform_result: Callable[[str], str] | None = None,
     deadline: float | None = None,
     min_call_seconds: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Optional[str]:
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
+    attempted = 0
+    spend_blocked = False
     for candidate_model in chain:
+        _raise_if_stopped(should_stop)
         # Re-derive the per-call timeout from the absolute deadline before
         # every route: a later fallback must not start a doomed request.
         call_timeout = _deadline_call_timeout(timeout, deadline, min_call_seconds)
@@ -396,7 +420,9 @@ def _invoke_summary_llm_chain(
                 "LCM summary spend guard active; skipping LLM summarization and "
                 "deferring to deterministic fallback"
             )
+            spend_blocked = True
             break
+        attempted += 1
         try:
             result = _invoke_summary_llm(
                 prompt,
@@ -415,10 +441,20 @@ def _invoke_summary_llm_chain(
             if circuit_breaker is not None:
                 circuit_breaker.record_success(candidate_model)
             return result
+        # A call the caller stopped, or one cut off at the caller's deadline,
+        # is not a route failure.
+        _raise_if_stopped(should_stop)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SummaryDeadlineExhausted("summary call ran into the caller's deadline")
         if circuit_breaker is not None:
             circuit_breaker.record_failure(candidate_model)
     if skipped == len(chain):
         logger.warning("LCM summary fallback chain exhausted: all routes are temporarily open")
+    if deadline is not None and attempted == 0 and (spend_blocked or skipped == len(chain)):
+        raise SummaryRoutesUnavailable(
+            "summary spend guard active" if spend_blocked
+            else "all summary routes are temporarily open"
+        )
     return None
 
 
@@ -892,6 +928,7 @@ def summarize_with_escalation(
     source_provenance: Mapping[str, Any] | None = None,
     deadline: float | None = None,
     min_call_seconds: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -907,6 +944,8 @@ def summarize_with_escalation(
     deadline_kwargs: dict[str, Any] = {}
     if deadline is not None:
         deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
+    if should_stop is not None:
+        deadline_kwargs["should_stop"] = should_stop
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(
         text,
