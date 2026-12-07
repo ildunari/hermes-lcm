@@ -50,6 +50,7 @@ from .escalation import (
     SummaryRescueBudgetExhausted,
     SummaryRoutesUnavailable,
     SummarySpendGuard,
+    SummarySpendGuardPool,
     _deadline_call_timeout,
     is_input_too_large_error,
     summarize_with_escalation,
@@ -581,8 +582,8 @@ def _summary_target_ratio_or_default(value: Any) -> float:
 
 
 def _is_compaction_cancellation(exc: BaseException) -> bool:
-    """True for the host's cooperative-cancellation exception (never swallow it)."""
-    return type(exc).__name__ == "AuxiliaryExplicitCancellation"
+    """True for a host or future cancellation (never swallow it as a failure)."""
+    return type(exc).__name__ in {"AuxiliaryExplicitCancellation", "CancelledError"}
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -789,16 +790,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             failure_threshold=self._config.summary_circuit_breaker_failure_threshold,
             cooldown_seconds=self._config.summary_circuit_breaker_cooldown_seconds,
         )
-        # Summary spend guard: process-local sliding window so a loop that
+        # Summary spend guard: sliding window per conversation so a loop that
         # keeps succeeding cannot burn auxiliary-model budget without bound. When
         # tripped, escalation falls back to deterministic L3 truncation. Set
         # summary_spend_max_calls=0 to disable. The limit is scaled for
         # threshold-sweep parallelism (see effective_summary_spend_max_calls).
-        self._summary_spend_guard = SummarySpendGuard(
+        # One pool is shared by every clone; each conversation gets its own
+        # guard from it (see _summary_spend_guard).
+        self._summary_spend_guard_pool = SummarySpendGuardPool(
             max_calls=effective_summary_spend_max_calls(self._config),
             window_seconds=float(self._config.summary_spend_window_seconds),
             backoff_seconds=float(self._config.summary_spend_backoff_seconds),
         )
+        self._summary_spend_guard_override: Optional[SummarySpendGuard] = None
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
@@ -953,14 +957,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         clone.summary_target_ratio = _summary_target_ratio_or_default(
             getattr(self, "summary_target_ratio", None)
         )
-        # Summary routes and spend are process-wide resources: every clone
-        # calls the same auxiliary routes, so it shares the prototype's circuit
-        # breaker and spend guard (both lock-protected). Fresh guards per clone
-        # let N cached agents spend N budgets and keep hammering a route the
-        # prototype already found failing.
+        # Route health is process-wide: every clone calls the same auxiliary
+        # routes, so it shares the prototype's circuit breaker (lock-protected)
+        # instead of hammering a route the prototype already found failing.
+        # Spend is bounded per conversation: clones share the guard pool, so
+        # two agents bound to one conversation share one budget, while a busy
+        # chat cannot lock every other chat and cron job in the gateway out of
+        # LLM summaries.
         clone._summary_circuit_breaker = self._summary_circuit_breaker
-        clone._summary_spend_guard = self._summary_spend_guard
+        clone._summary_spend_guard_pool = self._summary_spend_guard_pool
+        clone._summary_spend_guard_override = self._summary_spend_guard_override
         return clone
+
+    @property
+    def _summary_spend_guard(self) -> SummarySpendGuard:
+        """The spend guard of the bound conversation (session id as fallback)."""
+        override = self.__dict__.get("_summary_spend_guard_override")
+        if override is not None:
+            return override
+        key = (
+            self.__dict__.get("_conversation_id")
+            or self.__dict__.get("_session_id")
+            or ""
+        )
+        return self._summary_spend_guard_pool.guard_for(str(key))
+
+    @_summary_spend_guard.setter
+    def _summary_spend_guard(self, guard: SummarySpendGuard) -> None:
+        # Explicit pinning (tests, embedders); None returns to per-conversation.
+        self._summary_spend_guard_override = guard
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":
         """Copy the plugin runtime without pickling SQLite-backed helpers.
@@ -2359,6 +2384,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         except Exception:
             logger.debug("LCM last-compaction size write failed", exc_info=True)
+
+    def _forget_last_compression_rough_tokens(self) -> None:
+        """Clear the idle-growth baseline in memory and for this conversation."""
+        self.last_compression_rough_tokens = 0
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return
+        try:
+            self._store.write_metadata_json([key], json.dumps(0), skip_unchanged=True)
+        except Exception:
+            logger.debug("LCM last-compaction size reset failed", exc_info=True)
 
     def _persist_frontier_marker(self) -> None:
         if not self._session_id or not self._conversation_id:
@@ -4253,6 +4289,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._pending_reset_frontier_store_id = self._last_compacted_store_id
         super().on_session_reset()
         self._lifecycle.record_reset(self._conversation_id)
+        # A reset starts a fresh context: the previous session's compaction
+        # output size must not gate idle compaction of the next session that
+        # keeps this conversation id (/new on a DM).
+        self._forget_last_compression_rough_tokens()
         self._reset_session_scoped_runtime_state()
 
         # Retain DAG nodes across sessions based on config.
@@ -6818,10 +6858,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.debug("LCM degraded-summary marker write failed", exc_info=True)
 
     def _degraded_summary_source_text(self, node: SummaryNode) -> tuple[str, int]:
-        """Rebuild summarizer input for ``node`` from its stored sources."""
+        """Rebuild summarizer input for ``node`` from its stored sources.
+
+        Returns ``("", 0)`` unless every source row or child node is still
+        present: a summary of a partial subset would replace the degraded
+        text and clear the degraded flag while silently dropping content.
+        """
         if node.source_type == "nodes":
             children = self._dag.get_source_nodes(node)
-            if not children:
+            if not children or {child.node_id for child in children} != set(node.source_ids or ()):
                 return "", 0
             text = "\n\n---\n\n".join(child.summary for child in children)
             return text, sum(child.token_count for child in children)
@@ -6829,7 +6874,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         messages = []
         for sid in node.source_ids:
             if sid not in rows:
-                continue
+                return "", 0
             msg = self._store.to_openai_msg(rows[sid])
             content = msg.get("content")
             if isinstance(content, str) and is_externalized_placeholder(content):

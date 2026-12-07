@@ -15,6 +15,7 @@ import re
 import textwrap
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
@@ -278,8 +279,9 @@ class SummarySpendGuard:
     a pathologically looping compaction that succeeds every time but burns
     auxiliary-model spend without bound. When the call budget for the window is
     exhausted it opens a backoff during which the escalation path falls back to
-    deterministic L3 truncation (no spend, still converges). A forced/manual
-    compaction calls clear() so operator-driven repair is never blocked.
+    deterministic L3 truncation (no spend, still converges). The backoff ends
+    on its own; ``clear()`` exists for operators and tests. Engines hold one
+    guard per conversation through :class:`SummarySpendGuardPool`.
     """
 
     max_calls: int = 24
@@ -349,6 +351,54 @@ class SummarySpendGuard:
         with self._lock:
             self._calls.clear()
             self._backoff_until = 0.0
+
+
+class SummarySpendGuardPool:
+    """One :class:`SummarySpendGuard` per conversation, shared by engine clones.
+
+    The guard bounds a runaway compaction loop, which is a per-conversation
+    failure. One process-wide guard let two busy chats (or a chat and a cron
+    job) in one gateway use up the whole budget and lock every agent out of
+    LLM summaries for the backoff. Route health stays process-wide in the
+    shared circuit breaker. The pool keeps the most recently used
+    ``max_entries`` guards; an evicted conversation starts a fresh window.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_calls: int,
+        window_seconds: float,
+        backoff_seconds: float,
+        max_entries: int = 512,
+    ) -> None:
+        self.max_calls = max_calls
+        self.window_seconds = window_seconds
+        self.backoff_seconds = backoff_seconds
+        self.max_entries = max(1, int(max_entries))
+        self._guards: "OrderedDict[str, SummarySpendGuard]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def guard_for(self, key: str | None) -> SummarySpendGuard:
+        key = str(key or "")
+        with self._lock:
+            guard = self._guards.get(key)
+            if guard is None:
+                guard = SummarySpendGuard(
+                    max_calls=self.max_calls,
+                    window_seconds=self.window_seconds,
+                    backoff_seconds=self.backoff_seconds,
+                )
+                self._guards[key] = guard
+                while len(self._guards) > self.max_entries:
+                    self._guards.popitem(last=False)
+            else:
+                self._guards.move_to_end(key)
+            return guard
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._guards)
 
 
 def _strip_reasoning_blocks(text: str) -> str:
@@ -423,6 +473,10 @@ def _call_llm_for_summary(prompt: str | list[dict[str, str]], max_tokens: int,
             )
         return sanitized
     except Exception as e:
+        if _is_cancellation(e):
+            # concurrent.futures.CancelledError is an Exception: a cancelled
+            # call is neither an empty result nor a route failure.
+            raise
         if is_input_too_large_error(e):
             # Bad input, not a failed route: the caller may retry smaller.
             raise SummaryInputTooLarge(str(e)) from e
@@ -527,7 +581,6 @@ def _invoke_summary_llm_chain(
             break
         attempted += 1
         started_at = time.monotonic()
-        cancelled = False
         try:
             result = _invoke_summary_llm(
                 prompt,
@@ -540,11 +593,11 @@ def _invoke_summary_llm_chain(
                 # The caller's own deadline/stop: never a route failure.
                 raise
             if _is_cancellation(exc):
-                # A cancelled call says nothing about route health.
+                # A cancelled call says nothing about route health, and the
+                # caller asked to stop: no fallback route, no L2, no L3.
                 logger.warning("LLM summarization cancelled: %s", exc)
-                cancelled = True
-                result = None
-            elif is_input_too_large_error(exc):
+                raise
+            if is_input_too_large_error(exc):
                 # Bad input, not route health: never counted by the breaker. A
                 # fallback route may have a larger window, so keep going.
                 too_large += 1
@@ -571,7 +624,7 @@ def _invoke_summary_llm_chain(
         _raise_if_stopped(should_stop)
         if deadline is not None and time.monotonic() >= deadline:
             raise SummaryDeadlineExhausted("summary call ran into the caller's deadline")
-        if circuit_breaker is not None and not cancelled:
+        if circuit_breaker is not None:
             circuit_breaker.record_failure(candidate_model, started_at=started_at)
     if too_large and too_large == attempted:
         # Every route that was tried rejected the input as too large.

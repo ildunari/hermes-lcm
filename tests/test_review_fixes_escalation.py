@@ -141,19 +141,55 @@ def test_real_provider_failures_still_count(monkeypatch):
     assert not breaker.allows("m")  # L1 + L2 failures
 
 
-def test_cancellation_is_not_a_route_failure(monkeypatch):
-    class _Cancelled(Exception):
-        pass
+def _install_call_llm(monkeypatch, call_llm):
+    import sys
+    import types
 
-    _Cancelled.__name__ = "CancelledError"
+    module = types.ModuleType("agent.auxiliary_client")
+    module.call_llm = call_llm
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", module)
 
-    def cancelled(prompt, max_tokens, model="", timeout=None):
-        raise _Cancelled("stream cancelled")
 
-    monkeypatch.setattr(escalation, "_call_llm_for_summary", cancelled)
+@pytest.mark.parametrize("named_like_host", [False, True])
+def test_cancellation_is_not_a_route_failure(monkeypatch, named_like_host):
+    """Through the real _call_llm_for_summary: no breaker failure, no fallback, no L2/L3."""
+    import concurrent.futures
+
+    if named_like_host:
+        class _Cancelled(Exception):
+            pass
+
+        _Cancelled.__name__ = "AuxiliaryExplicitCancellation"
+        error = _Cancelled("stream cancelled")
+    else:
+        error = concurrent.futures.CancelledError()
+    routes = []
+
+    def call_llm(**kwargs):
+        routes.append(kwargs.get("model", ""))
+        raise error
+
+    _install_call_llm(monkeypatch, call_llm)
     breaker = SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
-    summarize_with_escalation("word " * 2000, 2000, 400, model="m", circuit_breaker=breaker)
-    assert breaker.allows("m")
+    with pytest.raises(type(error)):
+        summarize_with_escalation(
+            "word " * 2000, 2000, 400, model="m1", fallback_models=["m2"],
+            circuit_breaker=breaker,
+        )
+    assert routes == ["m1"], "a cancelled call must not fall through to other routes or L2"
+    assert breaker.allows("m1") and breaker.allows("m2")
+    assert breaker._failures == {}
+
+
+def test_call_llm_for_summary_reraises_future_cancellation(monkeypatch):
+    import concurrent.futures
+
+    def call_llm(**_kwargs):
+        raise concurrent.futures.CancelledError()
+
+    _install_call_llm(monkeypatch, call_llm)
+    with pytest.raises(concurrent.futures.CancelledError):
+        escalation._call_llm_for_summary("summarize", 100)
 
 
 def test_leaf_rescue_retries_smaller_chunk_on_context_error(engine, monkeypatch):
