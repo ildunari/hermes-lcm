@@ -1161,3 +1161,45 @@ def test_old_host_without_cancel_check_keeps_host_cancel_event(monkeypatch):
     with sweep_call_scope(time.monotonic() + 10):
         assert protection.cancel_event is host_event
     assert protection.cancel_event is host_event
+
+
+def test_parallel_rescue_exhaustion_with_budget_left_is_leaf_error(tmp_path, monkeypatch):
+    """Neon round 5 repro: prefetch fails, 2 inline attempts fail, budget unused."""
+    def run_request(request, deadline=None, stop_check=None):
+        if "fact-4 " in request["text"] or request["text"].split()[1] == "fact-4":
+            raise TimeoutError("provider read timed out")
+        return _first_word_summary(request)
+
+    instance = _engine(
+        tmp_path, "rescue_exhaust", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=12,
+    )
+    instance._config.leaf_chunk_tokens = count_message_tokens(_sweep_messages(1)[1]) * 4
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(16), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["leaf_passes"] == 1
+        assert telemetry["stop_reason"] == "leaf_summary_error"
+        assert telemetry["budget_exhausted"] is False
+    finally:
+        instance.shutdown()
+
+    # Same failure on the first pass is a real error, not a silent noop.
+    first = _engine(
+        tmp_path, "rescue_exhaust_first", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=12,
+    )
+    first._config.leaf_chunk_tokens = count_message_tokens(_sweep_messages(1)[1]) * 4
+    monkeypatch.setattr(
+        first, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: (_ for _ in ()).throw(
+            TimeoutError("provider read timed out")
+        ),
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            first.compress(_sweep_messages(16), current_tokens=10_000)
+        assert first.get_status()["last_compression_status"] == "error"
+    finally:
+        first.shutdown()

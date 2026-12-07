@@ -2077,6 +2077,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
         max_attempts = max(1, int(max_attempts))
+        # Attempts allowed before any call-budget cap; a cap that does not
+        # lower this never counts as a budget stop.
         uncapped_attempts = max_attempts
         cap = getattr(self, "_leaf_rescue_attempt_cap", None)
         if cap is not None:

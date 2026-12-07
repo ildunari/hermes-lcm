@@ -1208,11 +1208,11 @@ class CompactionMixin:
                         if remaining_calls <= 0:
                             raise _SweepPassBudgetExhausted()
                         # Inline rescue may not start more calls than the
-                        # budget has left, nor more than 3 attempts in all.
-                        attempt_cap = min(
-                            3 - (prefetch_attempts if prefetched_summary is not None else 0),
-                            remaining_calls,
-                        )
+                        # budget has left; the 3-attempt total is applied
+                        # separately (prior prefetched attempt via max_attempts).
+                        attempt_cap = remaining_calls
+                        if prefetched_summary is not None and prefetch_attempts:
+                            summary_kwargs["max_attempts"] = 3 - prefetch_attempts
                     if prefetched_result is not None:
                         compacted_chunk = summary_input_chunk
                         source_tokens = count_messages_tokens(summary_input_chunk)
