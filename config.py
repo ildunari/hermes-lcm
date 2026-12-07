@@ -316,7 +316,7 @@ def _resolve_context_threshold(
         if not isinstance(section, dict) or "context_threshold" not in section:
             continue
         try:
-            return float(section["context_threshold"]), source, warnings
+            return _finite_float(section["context_threshold"]), source, warnings
         except (TypeError, ValueError):
             warnings.append(f"invalid {source} ignored")
 
@@ -329,7 +329,7 @@ def _resolve_context_threshold(
         return default, "default", warnings
     try:
         return (
-            float(compression["threshold"]),
+            _finite_float(compression["threshold"]),
             "config_yaml:compression.threshold",
             warnings,
         )
@@ -802,7 +802,7 @@ def _apply_profile_yaml_defaults(
         if name in section:
             raw_age = section[name]
             try:
-                setattr(config, name, None if raw_age is None else float(raw_age))
+                setattr(config, name, None if raw_age is None else _finite_float(raw_age))
                 sources[name] = f"{source}.{name}"
             except (TypeError, ValueError):
                 warnings.append(f"invalid {source}.{name} ignored")
@@ -1381,9 +1381,11 @@ class LCMConfig:
         raw_max_age = os.environ.get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:
-                c.empty_lifecycle_gc_max_age_hours = float(raw_max_age)
+                c.empty_lifecycle_gc_max_age_hours = _finite_float(raw_max_age)
             except (TypeError, ValueError):
-                pass
+                config_source_warnings.append(
+                    f"invalid env LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS={raw_max_age!r} ignored"
+                )
 
         raw_arm_weights = os.environ.get("LCM_RECALL_ARM_WEIGHTS")
         if raw_arm_weights is not None:
@@ -1475,11 +1477,15 @@ class LCMConfig:
             if source_field:
                 setattr(config, source_field, "plugin_config")
 
-        if "LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS" not in os.environ:
+        env_max_age_valid, _value = _valid_env_override(
+            "LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS", float
+        )
+        if not env_max_age_valid:
+            # A malformed env value must not hide a valid plugin setting.
             raw = _read("empty_lifecycle_gc_max_age_hours")
             if raw is not _MISSING:
                 try:
-                    config.empty_lifecycle_gc_max_age_hours = float(raw)
+                    config.empty_lifecycle_gc_max_age_hours = _finite_float(raw)
                     config.config_sources["empty_lifecycle_gc_max_age_hours"] = (
                         "plugin_config:empty_lifecycle_gc_max_age_hours"
                     )

@@ -130,7 +130,10 @@ def test_non_finite_plugin_float_rejected(bad):
     assert any("threshold_full_sweep_max_seconds" in w for w in config.config_source_warnings)
 
 
-@pytest.mark.parametrize("bad", [".inf", ".nan"])
+# Unquoted ``inf``/``nan``/``1e999``: the fallback YAML parser (no PyYAML, as
+# in CI) keeps them as strings that a plain float() accepts, and PyYAML reads
+# ``.inf``/``.nan`` as floats. Either way only a finite-float check rejects them.
+@pytest.mark.parametrize("bad", ["inf", "nan", "-inf", "1e999", ".inf", ".nan"])
 def test_non_finite_yaml_float_rejected(tmp_path, bad):
     _write_yaml(tmp_path, f"context:\n  lcm:\n    threshold_full_sweep_max_seconds: {bad}\n")
     config = LCMConfig.from_env()

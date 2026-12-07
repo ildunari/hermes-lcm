@@ -527,8 +527,10 @@ def count_message_tokens(msg: Dict[str, Any], *, stored: bool = False) -> int:
     if not images and isinstance(blocks, list):
         # Hermes' Anthropic converter sends the stashed blocks only when the
         # content itself carries no images, so they never both reach the wire.
-        _kept, block_images, _sized = _split_media_parts(blocks)
+        # Non-image media there (a base64 PDF document) is priced by size.
+        _kept, block_images, block_sized = _split_media_parts(blocks)
         images += block_images
+        total += block_sized
     output = msg.get("output")
     if output is not None and (content is None or msg.get("type") == "function_call_output"):
         # Responses function_call_output rows carry their payload in "output".
