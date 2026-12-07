@@ -15,6 +15,8 @@ import re
 import textwrap
 import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
@@ -87,6 +89,72 @@ class SummaryRescueBudgetExhausted(RuntimeError):
     """
 
 
+class SummaryInputTooLarge(RuntimeError):
+    """The provider rejected the summary request as too large for its context.
+
+    Bad input, not a route-health signal: it never counts against the circuit
+    breaker, and the L2 prompt (same source) would fail the same way. Leaf
+    callers that can retry with a smaller chunk receive it; ``fallback`` holds
+    the deterministic L3 result for callers that cannot shrink the input.
+    """
+
+    def __init__(self, message: str, fallback: tuple[str, int] | None = None):
+        super().__init__(message)
+        self.fallback = fallback
+
+
+# Provider wordings for "the request is larger than this model/route accepts".
+# Mirrors hermes-agent agent/error_classifier.py (_CONTEXT_OVERFLOW_PATTERNS and
+# _PAYLOAD_TOO_LARGE_PATTERNS), minus bare "max_tokens", which also names the
+# output limit.
+_INPUT_TOO_LARGE_MARKERS = (
+    "context length",
+    "context_length_exceeded",
+    "context size",
+    "context window",
+    "maximum context",
+    "max context",
+    "too many tokens",
+    "token limit",
+    "reduce the length",
+    "prompt is too long",
+    "prompt exceeds max length",
+    "prompt length",
+    "input too long",
+    "input is too long",
+    "max_model_len",
+    "maximum model length",
+    "maximum allowed input length",
+    "exceeds maximum input length",
+    "exceeds the maximum number of input tokens",
+    "max input token",
+    "request too large",
+    "request_too_large",
+    "request entity too large",
+    "payload too large",
+    "error code: 413",
+)
+
+
+def is_input_too_large_error(exc: BaseException) -> bool:
+    """True when ``exc`` says the request exceeded the route's input limit."""
+    if isinstance(exc, SummaryInputTooLarge):
+        return True
+    if getattr(exc, "status_code", None) == 413 or getattr(exc, "status", None) == 413:
+        return True
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code in {"context_length_exceeded", "request_too_large"}:
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _INPUT_TOO_LARGE_MARKERS)
+
+
+def _is_cancellation(exc: BaseException) -> bool:
+    if isinstance(exc, CancelledError):
+        return True
+    return type(exc).__name__ in {"AuxiliaryExplicitCancellation", "CancelledError"}
+
+
 def _raise_if_stopped(should_stop: Callable[[], bool] | None) -> None:
     if should_stop is None:
         return
@@ -137,6 +205,10 @@ class SummaryCircuitBreaker:
     cooldown_seconds: int = 300
     _failures: dict[str, int] = field(default_factory=dict)
     _open_until: dict[str, float] = field(default_factory=dict)
+    # Monotonic time of the last counted failure per route. A failing call
+    # that started before it was already in flight (a parallel sweep burst)
+    # and adds no new evidence, so it does not count again.
+    _last_failure_at: dict[str, float] = field(default_factory=dict)
     _lock: threading.Lock = field(
         default_factory=threading.Lock,
         repr=False,
@@ -162,15 +234,33 @@ class SummaryCircuitBreaker:
         with self._lock:
             self._failures.pop(key, None)
             self._open_until.pop(key, None)
+            self._last_failure_at.pop(key, None)
 
-    def record_failure(self, model: str | None, *, now: float | None = None) -> None:
+    def record_failure(
+        self,
+        model: str | None,
+        *,
+        now: float | None = None,
+        started_at: float | None = None,
+    ) -> None:
+        """Count one failed call on ``model``'s route.
+
+        ``started_at`` is when the failed call started. Calls that were
+        already running when an earlier failure was counted are concurrent
+        with it (one parallel sweep burst hitting the same provider blip), so
+        they count once, not once per worker.
+        """
         key = self._key(model)
         with self._lock:
+            current_time = time.monotonic() if now is None else now
+            last = self._last_failure_at.get(key)
+            if started_at is not None and last is not None and started_at < last:
+                return
+            self._last_failure_at[key] = current_time
             failures = self._failures.get(key, 0) + 1
             self._failures[key] = failures
             threshold = max(1, int(self.failure_threshold or 1))
             if failures >= threshold:
-                current_time = time.monotonic() if now is None else now
                 cooldown = max(0, int(self.cooldown_seconds or 0))
                 self._open_until[key] = current_time + cooldown
                 logger.warning(
@@ -189,8 +279,9 @@ class SummarySpendGuard:
     a pathologically looping compaction that succeeds every time but burns
     auxiliary-model spend without bound. When the call budget for the window is
     exhausted it opens a backoff during which the escalation path falls back to
-    deterministic L3 truncation (no spend, still converges). A forced/manual
-    compaction calls clear() so operator-driven repair is never blocked.
+    deterministic L3 truncation (no spend, still converges). The backoff ends
+    on its own; ``clear()`` exists for operators and tests. Engines hold one
+    guard per conversation through :class:`SummarySpendGuardPool`.
     """
 
     max_calls: int = 24
@@ -260,6 +351,54 @@ class SummarySpendGuard:
         with self._lock:
             self._calls.clear()
             self._backoff_until = 0.0
+
+
+class SummarySpendGuardPool:
+    """One :class:`SummarySpendGuard` per conversation, shared by engine clones.
+
+    The guard bounds a runaway compaction loop, which is a per-conversation
+    failure. One process-wide guard let two busy chats (or a chat and a cron
+    job) in one gateway use up the whole budget and lock every agent out of
+    LLM summaries for the backoff. Route health stays process-wide in the
+    shared circuit breaker. The pool keeps the most recently used
+    ``max_entries`` guards; an evicted conversation starts a fresh window.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_calls: int,
+        window_seconds: float,
+        backoff_seconds: float,
+        max_entries: int = 512,
+    ) -> None:
+        self.max_calls = max_calls
+        self.window_seconds = window_seconds
+        self.backoff_seconds = backoff_seconds
+        self.max_entries = max(1, int(max_entries))
+        self._guards: "OrderedDict[str, SummarySpendGuard]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def guard_for(self, key: str | None) -> SummarySpendGuard:
+        key = str(key or "")
+        with self._lock:
+            guard = self._guards.get(key)
+            if guard is None:
+                guard = SummarySpendGuard(
+                    max_calls=self.max_calls,
+                    window_seconds=self.window_seconds,
+                    backoff_seconds=self.backoff_seconds,
+                )
+                self._guards[key] = guard
+                while len(self._guards) > self.max_entries:
+                    self._guards.popitem(last=False)
+            else:
+                self._guards.move_to_end(key)
+            return guard
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._guards)
 
 
 def _strip_reasoning_blocks(text: str) -> str:
@@ -334,6 +473,13 @@ def _call_llm_for_summary(prompt: str | list[dict[str, str]], max_tokens: int,
             )
         return sanitized
     except Exception as e:
+        if _is_cancellation(e):
+            # concurrent.futures.CancelledError is an Exception: a cancelled
+            # call is neither an empty result nor a route failure.
+            raise
+        if is_input_too_large_error(e):
+            # Bad input, not a failed route: the caller may retry smaller.
+            raise SummaryInputTooLarge(str(e)) from e
         logger.warning("LLM summarization failed: %s", e)
         return None
 
@@ -409,6 +555,8 @@ def _invoke_summary_llm_chain(
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
     attempted = 0
+    too_large = 0
+    too_large_message = ""
     spend_blocked = False
     for candidate_model in chain:
         _raise_if_stopped(should_stop)
@@ -432,6 +580,7 @@ def _invoke_summary_llm_chain(
             spend_blocked = True
             break
         attempted += 1
+        started_at = time.monotonic()
         try:
             result = _invoke_summary_llm(
                 prompt,
@@ -440,8 +589,28 @@ def _invoke_summary_llm_chain(
                 timeout=call_timeout,
             )
         except Exception as exc:
-            logger.warning("LLM summarization failed: %s", exc)
-            result = None
+            if isinstance(exc, SummaryDeadlineExhausted):
+                # The caller's own deadline/stop: never a route failure.
+                raise
+            if _is_cancellation(exc):
+                # A cancelled call says nothing about route health, and the
+                # caller asked to stop: no fallback route, no L2, no L3.
+                logger.warning("LLM summarization cancelled: %s", exc)
+                raise
+            if is_input_too_large_error(exc):
+                # Bad input, not route health: never counted by the breaker. A
+                # fallback route may have a larger window, so keep going.
+                too_large += 1
+                too_large_message = str(exc)
+                logger.warning(
+                    "LCM summary input too large for %s: %s",
+                    candidate_model or _DEFAULT_ROUTE_KEY,
+                    exc,
+                )
+                continue
+            else:
+                logger.warning("LLM summarization failed: %s", exc)
+                result = None
         if result and transform_result is not None:
             # Deterministic post-processing (the d1+ verbatim cap) runs before
             # acceptance so a capped result is judged, not the raw one.
@@ -456,7 +625,10 @@ def _invoke_summary_llm_chain(
         if deadline is not None and time.monotonic() >= deadline:
             raise SummaryDeadlineExhausted("summary call ran into the caller's deadline")
         if circuit_breaker is not None:
-            circuit_breaker.record_failure(candidate_model)
+            circuit_breaker.record_failure(candidate_model, started_at=started_at)
+    if too_large and too_large == attempted:
+        # Every route that was tried rejected the input as too large.
+        raise SummaryInputTooLarge(too_large_message)
     if skipped == len(chain):
         logger.warning("LCM summary fallback chain exhausted: all routes are temporarily open")
     if deadline is not None and attempted == 0 and (spend_blocked or skipped == len(chain)):
@@ -938,6 +1110,7 @@ def summarize_with_escalation(
     deadline: float | None = None,
     min_call_seconds: float = 0.0,
     should_stop: Callable[[], bool] | None = None,
+    raise_input_too_large: bool = False,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -949,6 +1122,11 @@ def summarize_with_escalation(
     ``min_call_seconds`` left: :class:`SummaryDeadlineExhausted` is raised
     instead, so an out-of-time caller stops cleanly rather than storing a
     degraded L3 summary.
+
+    When every route rejects the input as too large, L2 (same source) is
+    skipped. With ``raise_input_too_large`` the caller gets
+    :class:`SummaryInputTooLarge` (carrying the L3 result as ``fallback``) so it
+    can retry with a smaller chunk; otherwise L3 is returned as before.
     """
     deadline_kwargs: dict[str, Any] = {}
     if deadline is not None:
@@ -965,21 +1143,27 @@ def summarize_with_escalation(
         source_provenance=source_provenance,
         source_content_token_budget=source_tokens,
     )
-    l1_result = _invoke_summary_llm_chain(
-        l1_prompt,
-        token_budget * 2,
-        model=model,
-        fallback_models=fallback_models,
-        timeout=timeout,
-        circuit_breaker=circuit_breaker,
-        spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
-        transform_result=(
-            (lambda result: cap_deep_verbatim_section(result, token_budget))
-            if depth >= 1 else None
-        ),
-        **deadline_kwargs,
-    )
+    try:
+        l1_result = _invoke_summary_llm_chain(
+            l1_prompt,
+            token_budget * 2,
+            model=model,
+            fallback_models=fallback_models,
+            timeout=timeout,
+            circuit_breaker=circuit_breaker,
+            spend_guard=spend_guard,
+            accepts_result=lambda result: count_tokens(result) < source_tokens,
+            transform_result=(
+                (lambda result: cap_deep_verbatim_section(result, token_budget))
+                if depth >= 1 else None
+            ),
+            **deadline_kwargs,
+        )
+    except SummaryInputTooLarge as exc:
+        fallback = deterministic_fallback_summary(text, source_tokens, l3_truncate_tokens)
+        if raise_input_too_large:
+            raise SummaryInputTooLarge(str(exc), fallback=fallback) from exc
+        return fallback
 
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
@@ -996,29 +1180,44 @@ def summarize_with_escalation(
         source_depth=depth,
         source_content_token_budget=source_tokens,
     )
-    l2_result = _invoke_summary_llm_chain(
-        l2_prompt,
-        l2_budget * 2,
-        model=model,
-        fallback_models=fallback_models,
-        timeout=timeout,
-        circuit_breaker=circuit_breaker,
-        spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
-        transform_result=(
-            (lambda result: cap_deep_verbatim_section(result, l2_budget))
-            if depth >= 1 else None
-        ),
-        **deadline_kwargs,
-    )
+    try:
+        l2_result = _invoke_summary_llm_chain(
+            l2_prompt,
+            l2_budget * 2,
+            model=model,
+            fallback_models=fallback_models,
+            timeout=timeout,
+            circuit_breaker=circuit_breaker,
+            spend_guard=spend_guard,
+            accepts_result=lambda result: count_tokens(result) < source_tokens,
+            transform_result=(
+                (lambda result: cap_deep_verbatim_section(result, l2_budget))
+                if depth >= 1 else None
+            ),
+            **deadline_kwargs,
+        )
+    except SummaryInputTooLarge as exc:
+        fallback = deterministic_fallback_summary(text, source_tokens, l3_truncate_tokens)
+        if raise_input_too_large:
+            raise SummaryInputTooLarge(str(exc), fallback=fallback) from exc
+        return fallback
 
     if l2_result:
         logger.debug("L2 summarization succeeded (%d tokens)", count_tokens(l2_result))
         return l2_result, 2
 
-    # Level 3: deterministic truncation — guaranteed convergence. The configured
-    # ceiling alone would return any source at or under it unchanged, which
-    # makes no progress, so also bound the result to a fraction of the source.
+    return deterministic_fallback_summary(text, source_tokens, l3_truncate_tokens)
+
+
+def deterministic_fallback_summary(
+    text: str, source_tokens: int, l3_truncate_tokens: int = 2000
+) -> tuple[str, int]:
+    """Level 3: deterministic truncation, guaranteed convergence.
+
+    The configured ceiling alone would return any source at or under it
+    unchanged, which makes no progress, so the result is also bounded to a
+    fraction of the source.
+    """
     l3_result = _deterministic_truncate(
         text, _l3_target_tokens(text, source_tokens, l3_truncate_tokens)
     )

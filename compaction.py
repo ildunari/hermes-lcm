@@ -15,7 +15,9 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import math
 import time
 from concurrent.futures import CancelledError, wait as wait_for_futures
 from typing import Any, Dict, List, Optional
@@ -48,15 +50,40 @@ _PREFETCH_RESULT_GRACE_SECONDS = 5.0
 _PREFETCH_SUMMARY_RATIO_ESTIMATE = 0.15
 
 
+# A sweep that stopped for one of these reasons is not followed by another
+# sweep in the same session within its wall-time window.
+_SWEEP_WINDOW_STOP_REASONS = frozenset({
+    "pass_budget_exhausted",
+    "time_budget_exhausted",
+    "summary_routes_unavailable",
+    "sweep_window_exhausted",
+})
+
+# After a sweep stops for one of those reasons the skip stays active for at
+# least this long (capped at the sweep budget), even once the window deadline
+# has passed: a pass that ran into its deadline returns at or after it, and
+# Hermes' next preflight pass follows within milliseconds.
+_SWEEP_STOP_COOLDOWN_SECONDS = 30.0
+
+# Host compaction triggers that run below threshold on an idle session.
+# Hermes: agent/turn_context_compaction.py and gateway/run_watchers_idle.py
+# ("idle"), agent/prompt_cache_lifecycle/edge.py ("cache_expiry").
+_IDLE_COMPACTION_TRIGGERS = frozenset({"idle", "cache_expiry"})
+
+
 class _SweepPassBudgetExhausted(Exception):
     """Internal: a sweep's started-call budget is used up mid-pass."""
 
 
 def _sweep_setting(config: Any, name: str, default: Any, cast: Any) -> Any:
     try:
-        return cast(getattr(config, name, default))
-    except (TypeError, ValueError):
+        value = cast(getattr(config, name, default))
+    except (TypeError, ValueError, OverflowError):
         return default
+    if cast is float and not math.isfinite(value):
+        # ``inf`` would disable the sweep deadline; ``nan`` clamps to zero.
+        return default
+    return value
 
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
@@ -458,6 +485,250 @@ class CompactionMixin:
                     break
         return selected
 
+    # Covered-prefix lookups run in batches so a long prefix costs a few
+    # indexed queries rather than one query per message.
+    _COVERED_PREFIX_BATCH = 256
+    # Older pages fetched while looking for the first unmapped message's row.
+    _COVERED_PREFIX_MAX_EXTRA_PAGES = 8
+
+    def _already_compacted_raw_prefix_len(self, candidate_raw: List[Dict[str, Any]]) -> int:
+        """Count leading ``candidate_raw`` messages an earlier leaf already covers.
+
+        A sweep commits every leaf pass at once, while the host only rewrites
+        its transcript when compress() returns. After an abort (``/stop``, a
+        commit-fence refusal, a crash) the host retries with raw messages
+        whose rows are already summarized. Those messages either map to rows
+        at or before the frontier (so the store-id map, which starts after
+        the frontier, cannot see them) or, when the frontier write was lost,
+        to rows that an existing ``messages`` leaf already lists. Either way
+        they are represented by the DAG and must not be summarized again.
+
+        The whole prefix is examined, in batches: an abort after hundreds of
+        compacted messages must not leave a remainder that is re-summarized
+        and then discarded for lack of lineage on every later turn.
+        """
+        self._covered_prefix_store_ids = []
+        session_id = self._session_id
+        if not session_id or not candidate_raw:
+            return 0
+        store_map = getattr(self, "_current_compress_store_ids_by_message_id", None) or {}
+        frontier = int(self._last_compacted_store_id or 0)
+        leading_unmapped = 0
+        for msg in candidate_raw:
+            if id(msg) in store_map:
+                break
+            leading_unmapped += 1
+        if leading_unmapped and frontier <= 0:
+            return 0
+        try:
+            count = 0
+            covered_ids: List[int] = []
+            if leading_unmapped:
+                count = self._covered_unmapped_prefix_len(
+                    session_id, candidate_raw[:leading_unmapped], frontier, covered_ids,
+                )
+                if count < leading_unmapped:
+                    self._covered_prefix_store_ids = covered_ids
+                    return count
+            batch_size = self._COVERED_PREFIX_BATCH
+            while count < len(candidate_raw):
+                batch_ids: List[int] = []
+                for msg in candidate_raw[count:count + batch_size]:
+                    store_id = store_map.get(id(msg))
+                    if store_id is None:
+                        break
+                    batch_ids.append(store_id)
+                if not batch_ids:
+                    break
+                if count == 0 and not self._dag.covered_message_store_ids(
+                    session_id, batch_ids[:1]
+                ):
+                    # Common case: one indexed probe of the oldest row first.
+                    break
+                covered = self._dag.covered_message_store_ids(session_id, batch_ids)
+                matched = 0
+                for store_id in batch_ids:
+                    if store_id not in covered:
+                        break
+                    covered_ids.append(store_id)
+                    matched += 1
+                count += matched
+                if matched < batch_size:
+                    break
+        except Exception:
+            logger.debug("LCM covered-prefix lookup failed", exc_info=True)
+            return 0
+        self._covered_prefix_store_ids = covered_ids
+        if count:
+            newest_covered = max(
+                (store_map[id(msg)] for msg in candidate_raw[:count] if id(msg) in store_map),
+                default=0,
+            )
+            if newest_covered > int(self._last_compacted_store_id or 0):
+                # The leaf was published but its frontier write was lost.
+                self._last_compacted_store_id = newest_covered
+                self._persist_frontier_marker()
+        return count
+
+    def _covered_unmapped_prefix_len(
+        self,
+        session_id: str,
+        unmapped: List[Dict[str, Any]],
+        frontier: int,
+        covered_ids: Optional[List[int]] = None,
+    ) -> int:
+        """How many of ``unmapped`` (no store-id mapping) match covered rows <= frontier.
+
+        Rows are read newest-first through the frontier, enough for every
+        unmapped message plus slack for stored rows the host no longer
+        replays; older pages are added only while the first message's row is
+        not yet in view. Messages are then matched to rows in order.
+        """
+        identities = [self._message_replay_identity(msg) for msg in unmapped]
+        cleanup = [self._active_cleanup_replay_identity(identity) for identity in identities]
+
+        def row_identity(row: Dict[str, Any]) -> Any:
+            return self._message_replay_identity(row, stored_row=True)
+
+        def matches(index: int, ident: Any) -> bool:
+            return ident == identities[index] or (
+                cleanup[index] is not None
+                and self._active_cleanup_replay_identity(ident) == cleanup[index]
+            )
+
+        page = len(unmapped) + 64
+        rows = self._store.get_session_messages_through(session_id, frontier, limit=page)
+        row_ids: List[Any] = [None] * len(rows)
+
+        def identity_at(position: int) -> Any:
+            if row_ids[position] is None:
+                row_ids[position] = row_identity(rows[position])
+            return row_ids[position]
+
+        last_page_full = len(rows) >= page
+        extra_pages = 0
+        while (
+            rows
+            and last_page_full
+            and extra_pages < self._COVERED_PREFIX_MAX_EXTRA_PAGES
+            and not any(matches(0, identity_at(i)) for i in range(len(rows)))
+        ):
+            older = self._store.get_session_messages_through(
+                session_id, int(rows[0]["store_id"]) - 1, limit=page,
+            )
+            if not older:
+                break
+            last_page_full = len(older) >= page
+            rows = older + rows
+            row_ids = [None] * len(older) + row_ids
+            extra_pages += 1
+        if not rows:
+            return 0
+        covered_rows = self._dag.covered_message_store_ids(
+            session_id, [row["store_id"] for row in rows],
+        )
+        cursor = 0
+        count = 0
+        for index in range(len(unmapped)):
+            match = None
+            for position in range(cursor, len(rows)):
+                if matches(index, identity_at(position)):
+                    match = position
+                    break
+            if match is None or rows[match]["store_id"] not in covered_rows:
+                break
+            if covered_ids is not None:
+                covered_ids.append(int(rows[match]["store_id"]))
+            cursor = match + 1
+            count += 1
+        return count
+
+    def _covering_leaf_tokens_not_yet_counted(self) -> int:
+        """Summary tokens of leaves covering the last dropped covered prefix.
+
+        Each leaf is counted once per compress() call, so a prefix dropped in
+        two steps never charges the same summary twice.
+        """
+        store_ids = list(getattr(self, "_covered_prefix_store_ids", None) or ())
+        if not store_ids or not self._session_id:
+            return 0
+        try:
+            leaves = self._dag.covering_message_leaves(self._session_id, store_ids)
+        except Exception:
+            logger.debug("LCM covering-leaf lookup failed", exc_info=True)
+            return 0
+        counted = getattr(self, "_covered_prefix_leaf_ids_counted", None)
+        if not isinstance(counted, set):
+            counted = set()
+            self._covered_prefix_leaf_ids_counted = counted
+        total = 0
+        for node_id, token_count in leaves:
+            if node_id in counted:
+                continue
+            counted.add(node_id)
+            total += max(0, int(token_count or 0))
+        return total
+
+    def _any_summary_route_is_openai_codex(self) -> bool:
+        """Whether the primary or any fallback summary route can reach Codex.
+
+        Escalation tries ``summary_fallback_models`` after the primary, each
+        routed on its own; any one landing on the shared Hermes Codex client
+        makes concurrent sweep calls unsafe. The detector also covers a live
+        ``/model`` switch through the runtime main route.
+        """
+        models = [str(getattr(self._config, "summary_model", "") or "")]
+        for fallback in getattr(self._config, "summary_fallback_models", None) or ():
+            fallback = str(fallback or "").strip()
+            if fallback and fallback not in models:
+                models.append(fallback)
+        return any(hermes_compression_route_is_openai_codex(model) for model in models)
+
+    def _run_threshold_sweep_maintenance(
+        self,
+        *,
+        target_tokens: int,
+        pass_budget: int,
+        deadline: float,
+        focus_topic: Optional[str],
+        allow_repair: bool,
+        stop_reason: str,
+    ) -> tuple[int, str]:
+        """Bounded post-leaf work of a threshold sweep: one repair, then condensation.
+
+        At most one degraded-node repair runs, only while a summary call still
+        fits before ``deadline`` and the pass budget has room; it goes first so
+        a repairable node is fixed before condensation folds it into a parent.
+        Condensation then runs only while the summary frontier exceeds
+        ``target_tokens``. Returns ``(condensation_passes, stop_reason)``; an
+        ``active_target_reached`` stop is kept unless condensation itself was
+        cut short.
+        """
+        if allow_repair and pass_budget > 0:
+            self._degraded_repair_call_started = False
+            self._maybe_repair_degraded_summary(deadline=deadline)
+            if getattr(self, "_degraded_repair_call_started", False):
+                pass_budget -= 1
+            self._degraded_repair_call_started = False
+        if stop_reason == "active_target_reached":
+            if self._summary_frontier_tokens() <= target_tokens:
+                return 0, stop_reason
+            passes, condensation_stop = self._run_threshold_sweep_condensation(
+                target_tokens=target_tokens,
+                pass_budget=max(0, pass_budget),
+                deadline=deadline,
+                focus_topic=focus_topic,
+            )
+            if condensation_stop == "summary_prefix_target_reached":
+                return passes, stop_reason
+            return passes, condensation_stop
+        return self._run_threshold_sweep_condensation(
+            target_tokens=target_tokens,
+            pass_budget=max(0, pass_budget),
+            deadline=deadline,
+            focus_topic=focus_topic,
+        )
+
     def _check_compaction_cancelled(self) -> None:
         """Reject cancelled or superseded work before publishing derived state.
 
@@ -478,15 +749,114 @@ class CompactionMixin:
             from agent.auxiliary_client import AuxiliaryExplicitCancellation
             raise AuxiliaryExplicitCancellation()
 
+    def _resolve_compress_trigger(self, trigger: Optional[str]) -> str:
+        """Why the host runs this compaction (``idle``, ``cache_expiry``, ...).
+
+        Hermes filters compress() kwargs by an allow-list that does not include
+        ``trigger``; it publishes the attempt's trigger as
+        ``_compression_telemetry_seed["trigger_source"]`` on the engine right
+        before dispatch instead. An explicit ``trigger`` wins. A seed object
+        already consumed by an earlier compress() call is ignored so a stale
+        idle seed cannot widen a later, unrelated compaction.
+        """
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        fresh_seed = isinstance(seed, dict) and seed is not getattr(
+            self, "_consumed_compression_seed", None
+        )
+        if fresh_seed:
+            # Consumed by this call even when an explicit trigger wins, so a
+            # later call without ``trigger`` cannot pick up a leftover seed.
+            self._consumed_compression_seed = seed
+        if trigger:
+            return str(trigger).strip().lower()
+        if not fresh_seed:
+            return ""
+        return str(seed.get("trigger_source") or "").strip().lower()
+
+    def _threshold_sweep_window_for(self, now: float) -> Optional[Dict[str, Any]]:
+        """The current session's sweep wall-time window if ``now`` is inside it.
+
+        A window whose sweep stopped for a budget, time or route reason stays
+        in force until ``skip_until`` (its deadline, or a short cooldown after
+        the stop when that is later): a sweep that ran into its deadline
+        returns at or after it, and the host's next preflight pass must still
+        see the exhausted window rather than open a fresh budget.
+        """
+        window = getattr(self, "_threshold_sweep_window", None)
+        if not isinstance(window, dict):
+            return None
+        if (
+            window.get("session_id") != self._session_id
+            or window.get("conversation_id") != self._conversation_id
+        ):
+            return None
+        try:
+            end = float(window["deadline"])
+            if window.get("last_stop") in _SWEEP_WINDOW_STOP_REASONS:
+                end = max(end, float(window.get("skip_until") or end))
+            if not (float(window["started"]) <= now < end):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        return window
+
+    def _finish_threshold_sweep_window(self) -> None:
+        if not getattr(self, "_threshold_sweep_ran", False):
+            return
+        self._threshold_sweep_ran = False
+        window = getattr(self, "_threshold_sweep_window", None)
+        if isinstance(window, dict):
+            telemetry = getattr(self, "_last_threshold_full_sweep", None) or {}
+            stop_reason = str(telemetry.get("stop_reason") or "")
+            if stop_reason == "sweep_window_exhausted":
+                return
+            window["last_stop"] = stop_reason
+            if window["last_stop"] in _SWEEP_WINDOW_STOP_REASONS:
+                try:
+                    budget = max(0.0, float(window["deadline"]) - float(window["started"]))
+                except (KeyError, TypeError, ValueError):
+                    budget = _SWEEP_STOP_COOLDOWN_SECONDS
+                cooldown = min(_SWEEP_STOP_COOLDOWN_SECONDS, budget)
+                window["skip_until"] = max(
+                    float(window.get("skip_until") or 0.0),
+                    time.monotonic() + cooldown,
+                )
+
+    def _idle_compaction_has_grown(self, active_tokens: int) -> bool:
+        """Mirror Hermes' idle growth guard: compact only after real new content.
+
+        Requires the active context to exceed the last compaction's output by
+        ``threshold_tokens x summary_target_ratio`` (0 = never compacted: no
+        guard), so a host that re-admits an unchanged session every idle
+        window gets a no-op instead of another summarization.
+        """
+        last = getattr(self, "last_compression_rough_tokens", 0)
+        if not isinstance(last, int) or isinstance(last, bool) or last <= 0:
+            return True
+        try:
+            floor = int(self.threshold_tokens * float(self.summary_target_ratio))
+        except (AttributeError, TypeError, ValueError):
+            floor = 0
+        return active_tokens > last + max(0, floor)
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
-                 force: bool = False) -> List[Dict[str, Any]]:
-        """Run compaction and leave a terminal public status on every failure."""
+                 force: bool = False,
+                 trigger: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Run compaction and leave a terminal public status on every failure.
+
+        ``trigger`` names why the host runs this attempt. ``idle`` and
+        ``cache_expiry`` get a bounded below-threshold leaf policy (normal
+        leaf pass limits, never a full sweep); other values change nothing.
+        """
         context = self._compaction_attempt_context
         had_previous_check = hasattr(context, "cancel_check")
         previous_check = getattr(context, "cancel_check", None)
         context.cancel_check = getattr(self, "_compression_cancelled_check", None)
+        # The sweep's wall-time budget starts here, so a slow ingest or a wait
+        # for the run lock is charged to it rather than added on top.
+        entry_monotonic = time.monotonic()
         acquired = False
         try:
             while not acquired:
@@ -495,6 +865,8 @@ class CompactionMixin:
             try:
                 self._check_compaction_cancelled()
                 self._compress_boundary_marker = None
+                self._compress_entry_monotonic = entry_monotonic
+                self._compress_trigger = self._resolve_compress_trigger(trigger)
                 result = self._compress_impl(
                     messages,
                     current_tokens=current_tokens,
@@ -502,13 +874,21 @@ class CompactionMixin:
                     force=force,
                 )
                 self._remember_compress_boundary(messages, result)
+                if self._last_compression_status == "compacted" and isinstance(result, list):
+                    # What this pass produced: Hermes' idle admission requires
+                    # a floor's worth of new content above it before another
+                    # idle compaction, so an unchanged session is not
+                    # re-summarized every idle window.
+                    self._remember_last_compression_rough_tokens(count_messages_tokens(result))
                 return result
             except BaseException:
                 self._last_compression_status = "error"
                 self._last_compression_noop_reason = ""
                 raise
             finally:
+                self._compress_trigger = ""
                 self._close_threshold_sweep_prefetcher()
+                self._finish_threshold_sweep_window()
         finally:
             if had_previous_check:
                 context.cancel_check = previous_check
@@ -549,6 +929,10 @@ class CompactionMixin:
             try:
                 return future.result(), summary_input_chunk, 0
             except CancelledError:
+                if not future.cancelled():
+                    # The worker's own call was cancelled (host stop): that
+                    # is a cancellation of the sweep, not a chunk to retry.
+                    raise
                 return None, summary_input_chunk, 0
             except SummaryDeadlineExhausted:
                 raise
@@ -628,7 +1012,15 @@ class CompactionMixin:
 
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
+        self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
+        entry_clock = getattr(self, "_compress_entry_monotonic", None)
+        self._compress_entry_monotonic = None
+        sweep_clock_start = (
+            float(entry_clock)
+            if isinstance(entry_clock, (int, float)) and entry_clock <= time.monotonic()
+            else time.monotonic()
+        )
 
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
@@ -735,10 +1127,17 @@ class CompactionMixin:
         sweep_parallelism = max(1, _sweep_setting(
             self._config, "threshold_full_sweep_parallelism", 1, int
         ))
+        if sweep_parallelism > 1 and sweep_max_passes > 1:
+            # Keep at least one call of the pass budget out of the initial
+            # look-ahead, so a retry-worthy failure of the oldest chunk can
+            # still be rescued when max_passes <= parallelism.
+            sweep_parallelism = min(sweep_parallelism, sweep_max_passes - 1)
+        elif sweep_max_passes <= 1:
+            sweep_parallelism = 1
         if (
             threshold_full_sweep_active
             and sweep_parallelism > 1
-            and hermes_compression_route_is_openai_codex(self._config.summary_model)
+            and self._any_summary_route_is_openai_codex()
         ):
             # Hermes shares one Codex client across auxiliary calls and closes
             # it when any one call times out, severing concurrent summaries.
@@ -751,13 +1150,49 @@ class CompactionMixin:
         sweep_active_target = max(0, _sweep_setting(
             self._config, "threshold_full_sweep_target_tokens", 0, int
         ))
-        sweep_deadline = time.monotonic() + sweep_max_seconds
+        sweep_deadline = sweep_clock_start + sweep_max_seconds
+        sweep_window_skip_reason = ""
+        if threshold_full_sweep_active:
+            window = self._threshold_sweep_window_for(sweep_clock_start)
+            if window is not None and not force:
+                # Hermes re-runs preflight compression up to max_attempts
+                # times per turn while the context stays above threshold.
+                # Back-to-back sweeps share one wall-time window instead of
+                # each starting a full budget, and a sweep that already ran
+                # out of budget or routes is not retried within it.
+                sweep_deadline = min(sweep_deadline, float(window["deadline"]))
+                if window.get("last_stop") in _SWEEP_WINDOW_STOP_REASONS:
+                    sweep_window_skip_reason = str(window["last_stop"])
+            else:
+                self._threshold_sweep_window = {
+                    "session_id": self._session_id,
+                    "conversation_id": self._conversation_id,
+                    "started": sweep_clock_start,
+                    "deadline": sweep_clock_start + sweep_max_seconds,
+                    "last_stop": "",
+                }
+            # A skipped call must not touch the window: re-arming the cooldown
+            # on every skipped turn would keep sliding it forward and lock
+            # the sweep out for as long as turns keep arriving.
+            self._threshold_sweep_ran = not sweep_window_skip_reason
 
         def sweep_call_fits() -> bool:
             remaining = sweep_deadline - time.monotonic()
             return remaining > 0 and remaining >= sweep_min_call_seconds
 
+        def inline_slot_check() -> None:
+            # Waiting for a shared call slot: give up at cancellation or once
+            # no call fits before the deadline.
+            self._check_compaction_cancelled()
+            if not sweep_call_fits():
+                raise SummaryDeadlineExhausted(
+                    "no summary call fits the sweep budget while waiting for a call slot"
+                )
+
         prefetcher: Optional[LeafSummaryPrefetcher] = None
+        # Calls kept back from look-ahead prefetch for the oldest chunk's
+        # inline rescue (up to two smaller retries after its first call).
+        rescue_reserve = 0
 
         # Inline summary calls that started but did not become a persisted
         # pass (failed rescue attempts), for both sequential and parallel sweeps.
@@ -804,6 +1239,9 @@ class CompactionMixin:
                 "prefetch_wasted": 0,
             }
             if sweep_parallelism > 1:
+                # Never reserve below the configured concurrency; queued
+                # (not yet started) chunks are reclaimed at rescue time instead.
+                rescue_reserve = min(2, max(0, sweep_max_passes - sweep_parallelism))
                 prefetcher = LeafSummaryPrefetcher(
                     workers=sweep_parallelism,
                     summarize=lambda request, stop_check: self._run_leaf_summary_request(
@@ -834,12 +1272,32 @@ class CompactionMixin:
         elif deferred_maintenance_active:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
 
-        below_threshold_leaf_gate = bool(
+        # Host idle / prompt-cache-expiry compaction: the host already
+        # admitted it (idle gap, size above its floor, growth since the last
+        # compaction), so summarize below threshold, bounded by the normal
+        # leaf pass limits rather than a full sweep.
+        idle_trigger = (
+            getattr(self, "_compress_trigger", "") in _IDLE_COMPACTION_TRIGGERS
+            and not force
+            and not force_overflow
+            and not threshold_full_sweep_active
+        )
+        idle_grown = idle_trigger and self._idle_compaction_has_grown(estimated_active_tokens)
+        idle_trigger_active = bool(idle_trigger and idle_grown)
+        # The growth guard holds whatever the host reported for the prompt
+        # (``current_tokens`` may be None or 0 on an idle fire).
+        idle_growth_blocked = bool(idle_trigger and not idle_grown)
+        if sweep_window_skip_reason:
+            # Leave the transcript as it is: the previous sweep of this window
+            # already used the budget (or found no route).
+            max_leaf_passes = 0
+        below_threshold_leaf_gate = idle_growth_blocked or bool(
             self._config.enforce_compaction_threshold
             and not force
             and not force_overflow
             and not deferred_maintenance_active
             and not threshold_full_sweep_active
+            and not idle_trigger_active
             and observed_prompt_tokens is not None
             and observed_prompt_tokens > 0
             and self.threshold_tokens > 0
@@ -850,6 +1308,12 @@ class CompactionMixin:
 
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
+        if sweep_window_skip_reason:
+            noop_reason = (
+                "threshold full sweep skipped: the previous sweep in this window "
+                f"stopped with {sweep_window_skip_reason}"
+            )
+            sweep_stop_reason = "sweep_window_exhausted"
         sweep_raw_drained = False
         dependent_reply_message_ids: set[int] = set()
         preexisting_dependent_reply_records = self._load_generated_ignored_dependent_reply_records()
@@ -890,6 +1354,9 @@ class CompactionMixin:
                 fresh_tail_start = self._fresh_tail_start(pressure_messages)
                 if fresh_tail_start <= leading_anchor_count:
                     noop_reason = "selected leaf chunk lacks raw store lineage"
+                    if threshold_full_sweep_active:
+                        # Only replayed summaries were left: nothing raw to sweep.
+                        sweep_raw_drained = True
                     break
 
             if candidate_start < fresh_tail_start:
@@ -975,6 +1442,8 @@ class CompactionMixin:
                             dependent_reply_message_ids.add(id(tail_msg))
                 if dropped_ignored_backlog and fresh_tail_start <= leading_anchor_count:
                     noop_reason = "selected leaf chunk lacks raw store lineage"
+                    if threshold_full_sweep_active:
+                        sweep_raw_drained = True
                     break
 
             # Auto-derive focus topic from the post-filter compaction view when
@@ -1001,6 +1470,30 @@ class CompactionMixin:
                     sweep_stop_reason = "raw_prefix_drained"
                 break
 
+            already_compacted = self._already_compacted_raw_prefix_len(candidate_raw)
+            if already_compacted:
+                # An interrupted earlier compaction already published leaves
+                # for these rows; the DAG represents them. Drop them from the
+                # raw view instead of summarizing them a second time.
+                logger.info(
+                    "LCM compaction skipped %d raw message(s) already covered by "
+                    "published leaf summaries",
+                    already_compacted,
+                )
+                dropped_replayed_scaffold_messages = True
+                cut = leading_anchor_count + already_compacted
+                # The leaves covering these rows stand in for them in the
+                # assembled context: swap the raw size for the summary size.
+                estimated_active_tokens = max(
+                    0,
+                    estimated_active_tokens
+                    - count_messages_tokens(candidate_raw[:already_compacted])
+                    + self._covering_leaf_tokens_not_yet_counted(),
+                )
+                working_messages = working_messages[:leading_anchor_count] + working_messages[cut:]
+                pressure_messages = pressure_messages[:leading_anchor_count] + pressure_messages[cut:]
+                continue
+
             pressure_candidate_raw = pressure_messages[leading_anchor_count:fresh_tail_start]
             raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
             if threshold_full_sweep_active:
@@ -1026,8 +1519,16 @@ class CompactionMixin:
                         # Every submitted call counts against the pass budget
                         # until it is persisted or cancelled before starting,
                         # so a sweep never spends more calls than max_passes.
+                        # Younger chunks also leave rescue room for the
+                        # oldest one: a retry-worthy failure there must not
+                        # find the budget already taken by look-ahead work.
+                        # With nothing pending the next submission is the
+                        # oldest chunk itself, which may use the reserve.
+                        limit = max_leaf_passes
+                        if prefetcher.pending() > 0:
+                            limit -= rescue_reserve
                         return (
-                            sweep_leaf_budget_used() < max_leaf_passes
+                            sweep_leaf_budget_used() < limit
                             and sweep_call_fits()
                         )
 
@@ -1108,7 +1609,11 @@ class CompactionMixin:
                 # threshold-gated: deterministic cleanup above (ignored-backlog
                 # and replayed-scaffold drops) still runs, but no summary is
                 # produced while the active context is below threshold_tokens.
-                noop_reason = "active context is below compaction threshold"
+                noop_reason = (
+                    "idle compaction: no new content since the last compaction"
+                    if getattr(self, "_compress_trigger", "") in _IDLE_COMPACTION_TRIGGERS
+                    else "active context is below compaction threshold"
+                )
                 break
 
             selected_raw_chunk = to_compact
@@ -1132,6 +1637,13 @@ class CompactionMixin:
                     sweep_stop_reason = "time_budget_exhausted"
                     noop_reason = "threshold full sweep time budget exhausted"
                     break
+                if prefetcher is not None and sweep_leaf_budget_used() >= max_leaf_passes:
+                    # The oldest chunk goes first: take budget back from
+                    # tail-most queued chunks whose call has not started
+                    # instead of discarding every prefetched summary.
+                    prefetcher.reclaim_queued(
+                        sweep_leaf_budget_used() - max_leaf_passes + 1
+                    )
                 if sweep_leaf_budget_used() >= max_leaf_passes:
                     # Calls already spent on prefetched or dropped chunks used
                     # up the budget; an inline call would overspend it.
@@ -1204,7 +1716,19 @@ class CompactionMixin:
                             prefetcher.wasted += 1
                     attempt_cap = None
                     if prefetched_result is None and threshold_full_sweep_active:
+                        wanted_attempts = 3 - (
+                            prefetch_attempts
+                            if prefetched_summary is not None
+                            else 0
+                        )
                         remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
+                        if prefetcher is not None and remaining_calls < wanted_attempts:
+                            # The oldest chunk comes first: reclaim budget from
+                            # tail-most queued chunks whose call has not started
+                            # rather than stop the sweep with nothing persisted.
+                            remaining_calls += prefetcher.reclaim_queued(
+                                wanted_attempts - max(0, remaining_calls)
+                            )
                         if remaining_calls <= 0:
                             raise _SweepPassBudgetExhausted()
                         # Inline rescue may not start more calls than the
@@ -1222,16 +1746,21 @@ class CompactionMixin:
                         started_before = getattr(self, "_leaf_summary_calls_started", 0)
                         self._leaf_rescue_attempt_cap = attempt_cap
                         try:
-                            (
-                                compacted_chunk,
-                                source_tokens,
-                                summary_text,
-                                _level,
-                                _rescue_attempts,
-                            ) = self._summarize_leaf_chunk_with_rescue(
-                                rescue_chunk,
-                                **summary_kwargs,
-                            )
+                            with (
+                                prefetcher.inline_call_slot(inline_slot_check)
+                                if prefetcher is not None
+                                else contextlib.nullcontext()
+                            ):
+                                (
+                                    compacted_chunk,
+                                    source_tokens,
+                                    summary_text,
+                                    _level,
+                                    _rescue_attempts,
+                                ) = self._summarize_leaf_chunk_with_rescue(
+                                    rescue_chunk,
+                                    **summary_kwargs,
+                                )
                         except BaseException:
                             inline_spent_calls[0] += (
                                 getattr(self, "_leaf_summary_calls_started", 0) - started_before
@@ -1286,6 +1815,8 @@ class CompactionMixin:
                     )
                     break
                 except Exception as exc:
+                    if type(exc).__name__ in {"AuxiliaryExplicitCancellation", "CancelledError"}:
+                        raise
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
                         logger.warning(
@@ -1318,6 +1849,19 @@ class CompactionMixin:
             source_store_ids = sorted(dict.fromkeys(source_store_ids))
             consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk)
             consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids))
+            if source_lineage_chunk and not source_store_ids:
+                # A summary of real messages with no raw lineage would be an
+                # unexpandable leaf that duplicates whatever already covers
+                # those rows. Keep the raw messages in context instead.
+                logger.warning(
+                    "LCM leaf summary discarded: %d summarized message(s) have no raw "
+                    "store lineage after the frontier",
+                    len(source_lineage_chunk),
+                )
+                noop_reason = "selected leaf chunk lacks raw store lineage"
+                if threshold_full_sweep_active and not sweep_stop_reason:
+                    sweep_stop_reason = "leaf_summary_error"
+                break
             earliest_at, latest_at = self._store.get_time_bounds(source_store_ids)
             summary_tokens = count_tokens(summary_text)
 
@@ -1349,7 +1893,12 @@ class CompactionMixin:
                     save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
-            self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
+            # Never move the frontier backwards: a pass whose rows could not
+            # be mapped must not reopen already-compacted history.
+            self._last_compacted_store_id = max(
+                int(self._last_compacted_store_id or 0),
+                max(consumed_store_ids) if consumed_store_ids else 0,
+            )
             self._persist_frontier_marker()
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + selected_raw_len:]
@@ -1378,7 +1927,12 @@ class CompactionMixin:
                 break
 
             if not force_overflow and not force:
-                if (not deferred_maintenance_active) and self.threshold_tokens > 0 and estimated_active_tokens < self.threshold_tokens:
+                if (
+                    not deferred_maintenance_active
+                    and not idle_trigger_active
+                    and self.threshold_tokens > 0
+                    and estimated_active_tokens < self.threshold_tokens
+                ):
                     break
                 leading_anchor_count = self._leading_anchor_count(working_messages)
                 remaining_fresh_tail_start = self._fresh_tail_start(pressure_messages)
@@ -1412,7 +1966,28 @@ class CompactionMixin:
         ):
             sweep_stop_reason = "pass_budget_exhausted"
 
-        if not leaf_compacted_this_turn:
+        condensation_passes = 0
+        sweep_condensed_without_leaf = False
+        if (
+            threshold_full_sweep_active
+            and not leaf_compacted_this_turn
+            and sweep_raw_drained
+            and self._summary_frontier_tokens() > sweep_target_tokens
+        ):
+            # Nothing raw is eligible but an earlier partial sweep left the
+            # summary prefix over its target: condense it within this sweep's
+            # remaining budget instead of returning a no-op.
+            condensation_passes, sweep_stop_reason = self._run_threshold_sweep_maintenance(
+                target_tokens=sweep_target_tokens,
+                pass_budget=max(0, sweep_max_passes - leaf_passes - sweep_spent_calls),
+                deadline=sweep_deadline,
+                focus_topic=focus_topic,
+                allow_repair=True,
+                stop_reason=sweep_stop_reason,
+            )
+            sweep_condensed_without_leaf = condensation_passes > 0
+
+        if not leaf_compacted_this_turn and not sweep_condensed_without_leaf:
             self._refresh_raw_backlog_debt(
                 working_messages,
                 observed_tokens=observed_prompt_tokens,
@@ -1492,10 +2067,10 @@ class CompactionMixin:
                 return self._preserve_session_end_noop_view(messages, sanitized_messages)
             return sanitized_messages
 
-        # Step 6: Check if condensation is needed. A threshold full sweep only
-        # condenses after the eligible raw prefix has been drained, and shares
-        # the same total pass/deadline budget as its leaf work.
-        condensation_passes = 0
+        # Step 6: Check if condensation is needed. A threshold full sweep
+        # condenses once the eligible raw prefix has been drained or its
+        # active-token target was reached, and shares the same total
+        # pass/deadline budget as its leaf work.
         if not force_overflow and not threshold_full_sweep_active and not leaf_l3_this_call:
             # Bounded opportunistic repair of an earlier deterministic-fallback
             # node, now that the summarizer just succeeded. It runs before
@@ -1504,18 +2079,16 @@ class CompactionMixin:
             # attempt) when this call's own leaf pass fell back to L3.
             self._maybe_repair_degraded_summary()
         if threshold_full_sweep_active:
-            if sweep_raw_drained:
-                remaining_passes = max(
-                    0,
-                    sweep_max_passes - leaf_passes - sweep_spent_calls,
-                )
-                condensation_passes, sweep_stop_reason = (
-                    self._run_threshold_sweep_condensation(
-                        target_tokens=sweep_target_tokens,
-                        pass_budget=remaining_passes,
-                        deadline=sweep_deadline,
-                        focus_topic=focus_topic,
-                    )
+            if sweep_condensed_without_leaf:
+                pass
+            elif sweep_raw_drained or sweep_stop_reason == "active_target_reached":
+                condensation_passes, sweep_stop_reason = self._run_threshold_sweep_maintenance(
+                    target_tokens=sweep_target_tokens,
+                    pass_budget=max(0, sweep_max_passes - leaf_passes - sweep_spent_calls),
+                    deadline=sweep_deadline,
+                    focus_topic=focus_topic,
+                    allow_repair=not leaf_l3_this_call,
+                    stop_reason=sweep_stop_reason,
                 )
         else:
             self._maybe_condense(

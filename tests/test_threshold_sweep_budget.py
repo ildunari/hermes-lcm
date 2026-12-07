@@ -656,7 +656,9 @@ def test_close_cancels_running_worker_and_queued_work_never_starts(tmp_path, mon
     fake_aux, protection = _fake_aux_with_protection(monkeypatch)
     instance = _engine(
         tmp_path, "close_cancel", threshold_full_sweep_parallelism=2,
-        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=2,
+        # max_passes 3: with 2 the sweep keeps one call back for rescue and
+        # runs sequentially. The third chunk stays unsubmitted (rescue reserve).
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=3,
     )
     started = []
     cancelled_seen = threading.Event()
