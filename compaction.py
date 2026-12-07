@@ -548,6 +548,21 @@ class CompactionMixin:
                 self._persist_frontier_marker()
         return count
 
+    def _any_summary_route_is_openai_codex(self) -> bool:
+        """Whether the primary or any fallback summary route can reach Codex.
+
+        Escalation tries ``summary_fallback_models`` after the primary, each
+        routed on its own; any one landing on the shared Hermes Codex client
+        makes concurrent sweep calls unsafe. The detector also covers a live
+        ``/model`` switch through the runtime main route.
+        """
+        models = [str(getattr(self._config, "summary_model", "") or "")]
+        for fallback in getattr(self._config, "summary_fallback_models", None) or ():
+            fallback = str(fallback or "").strip()
+            if fallback and fallback not in models:
+                models.append(fallback)
+        return any(hermes_compression_route_is_openai_codex(model) for model in models)
+
     def _check_compaction_cancelled(self) -> None:
         """Reject cancelled or superseded work before publishing derived state.
 
@@ -839,7 +854,7 @@ class CompactionMixin:
         if (
             threshold_full_sweep_active
             and sweep_parallelism > 1
-            and hermes_compression_route_is_openai_codex(self._config.summary_model)
+            and self._any_summary_route_is_openai_codex()
         ):
             # Hermes shares one Codex client across auxiliary calls and closes
             # it when any one call times out, severing concurrent summaries.

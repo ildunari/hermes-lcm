@@ -270,3 +270,36 @@ def test_slow_ingest_is_charged_to_the_sweep_budget(tmp_path, monkeypatch):
     finally:
         instance.shutdown()
 
+
+# -- 7. any Codex summary route (primary or fallback) forces a sequential sweep -------
+
+
+def test_codex_fallback_summary_route_forces_sequential_sweep(tmp_path, monkeypatch):
+    seen_models = []
+
+    def detector(model):
+        seen_models.append(model)
+        return model == "openai-codex/gpt-5.5"
+
+    monkeypatch.setattr(compaction_module, "hermes_compression_route_is_openai_codex", detector)
+    instance = _engine(
+        tmp_path, "codex_fallback", threshold_full_sweep_parallelism=4,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+        summary_model="cli-proxy/claude-sonnet",
+        summary_fallback_models=["openai-codex/gpt-5.5"],
+    )
+    names = []
+
+    def run_request(request, deadline=None, stop_check=None):
+        names.append(threading.current_thread().name)
+        return _first_word_summary(request)
+
+    instance._run_leaf_summary_request = run_request
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert "openai-codex/gpt-5.5" in seen_models
+        assert telemetry["parallelism"] == 1
+        assert not any(name.startswith("lcm-sweep-leaf") for name in names)
+    finally:
+        instance.shutdown()
