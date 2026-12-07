@@ -41,10 +41,12 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryInputTooLarge,
     SummaryRescueBudgetExhausted,
     SummaryRoutesUnavailable,
     SummarySpendGuard,
     _deadline_call_timeout,
+    is_input_too_large_error,
     summarize_with_escalation,
 )
 from .sweep_prefetch import sweep_call_scope
@@ -1907,7 +1909,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._record_ingest_failure("per-turn ingest()", e)
 
     def _is_retry_worthy_leaf_summary_error(self, exc: Exception) -> bool:
-        if isinstance(exc, TimeoutError):
+        if isinstance(exc, TimeoutError) or is_input_too_large_error(exc):
             return True
         message = str(exc).lower()
         retry_markers = (
@@ -1995,7 +1997,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source_tokens = count_messages_tokens(chunk)
         token_budget = max(2000, int(source_tokens * 0.20))
         token_budget = min(token_budget, 12000)
+        # Whether the rescue path could retry this chunk smaller. Only then does
+        # a provider input-size rejection surface as SummaryInputTooLarge;
+        # otherwise escalation converges on its deterministic L3 fallback.
+        can_shrink = bool(self._next_leaf_rescue_chunk(chunk, source_tokens))
         return {
+            "can_shrink": can_shrink,
             "text": self._serialize_messages(chunk),
             "source_tokens": source_tokens,
             "token_budget": token_budget,
@@ -2046,6 +2053,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         timeout_seconds: Optional[float],
         deadline_kwargs: Dict[str, Any],
     ) -> tuple[str, int]:
+        if request.get("can_shrink"):
+            # Let the rescue path see input-size rejections and retry smaller
+            # instead of storing a lossy L3 summary of the whole chunk.
+            deadline_kwargs = {**deadline_kwargs, "raise_input_too_large": True}
         return summarize_with_escalation(
             text=request["text"],
             source_tokens=request["source_tokens"],
@@ -2104,8 +2115,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 if not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
+                fallback = exc.fallback if isinstance(exc, SummaryInputTooLarge) else None
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
+                    if fallback is not None:
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 if attempt_number >= max_attempts:
                     if max_attempts < uncapped_attempts:
@@ -2113,6 +2127,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             f"leaf rescue stopped by the call budget after "
                             f"{attempt_number} attempt(s): {exc}"
                         ) from exc
+                    if fallback is not None:
+                        # Out of rescue attempts: converge on the deterministic
+                        # fallback, as escalation did before input-size errors
+                        # were surfaced.
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
