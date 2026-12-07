@@ -281,6 +281,31 @@ class SummaryDAG:
             node.node_id = cur.lastrowid
             return node.node_id
 
+    def covered_message_store_ids(self, session_id: str, store_ids: List[int]) -> set[int]:
+        """Return the subset of ``store_ids`` already covered by a message leaf.
+
+        A raw row is covered once any ``source_type='messages'`` node of the
+        session lists it. Used to recognise raw rows an interrupted sweep
+        already published so a retry neither re-summarizes nor duplicates them.
+        """
+        wanted = sorted({int(sid) for sid in store_ids if sid is not None})
+        covered: set[int] = set()
+        if not wanted:
+            return covered
+        with self._db_lock:
+            for start in range(0, len(wanted), 500):
+                batch = wanted[start:start + 500]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"""SELECT DISTINCT refs.value FROM summary_nodes n,
+                           json_each(n.source_ids) refs
+                       WHERE n.session_id = ? AND n.source_type = 'messages'
+                       AND refs.type = 'integer' AND refs.value IN ({placeholders})""",
+                    (session_id, *batch),
+                ).fetchall()
+                covered.update(int(row[0]) for row in rows)
+        return covered
+
     # -- Summary quality (degraded L3 fallback markers) ----------------------
 
     def _summary_quality_table_exists(self) -> bool:

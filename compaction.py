@@ -458,6 +458,95 @@ class CompactionMixin:
                     break
         return selected
 
+    def _already_compacted_raw_prefix_len(self, candidate_raw: List[Dict[str, Any]]) -> int:
+        """Count leading ``candidate_raw`` messages an earlier leaf already covers.
+
+        A sweep commits every leaf pass at once, while the host only rewrites
+        its transcript when compress() returns. After an abort (``/stop``, a
+        commit-fence refusal, a crash) the host retries with raw messages
+        whose rows are already summarized. Those messages either map to rows
+        at or before the frontier (so the store-id map, which starts after
+        the frontier, cannot see them) or, when the frontier write was lost,
+        to rows that an existing ``messages`` leaf already lists. Either way
+        they are represented by the DAG and must not be summarized again.
+        """
+        session_id = self._session_id
+        if not session_id or not candidate_raw:
+            return 0
+        store_map = getattr(self, "_current_compress_store_ids_by_message_id", None) or {}
+        probe = candidate_raw[:256]
+        mapped_ids = [store_map[id(msg)] for msg in probe if id(msg) in store_map]
+        frontier = int(self._last_compacted_store_id or 0)
+        leading_unmapped = 0
+        for msg in probe:
+            if id(msg) in store_map:
+                break
+            leading_unmapped += 1
+        if not mapped_ids and (leading_unmapped == 0 or frontier <= 0):
+            return 0
+        try:
+            if leading_unmapped == 0:
+                # Common case: one indexed probe of the oldest row first.
+                if not self._dag.covered_message_store_ids(session_id, mapped_ids[:1]):
+                    return 0
+            covered_mapped = self._dag.covered_message_store_ids(session_id, mapped_ids)
+            stored_rows: List[Dict[str, Any]] = []
+            covered_rows: set[int] = set()
+            if leading_unmapped and frontier > 0:
+                stored_rows = self._store.get_session_messages_through(
+                    session_id, frontier, limit=leading_unmapped + 64,
+                )
+                covered_rows = self._dag.covered_message_store_ids(
+                    session_id, [row["store_id"] for row in stored_rows],
+                )
+        except Exception:
+            logger.debug("LCM covered-prefix lookup failed", exc_info=True)
+            return 0
+
+        row_identities = [
+            (
+                row["store_id"],
+                self._message_replay_identity(row, stored_row=True),
+            )
+            for row in stored_rows
+        ]
+        row_cursor = 0
+        count = 0
+        for msg in probe:
+            store_id = store_map.get(id(msg))
+            if store_id is not None:
+                if store_id in covered_mapped:
+                    count += 1
+                    continue
+                break
+            if not row_identities:
+                break
+            identity = self._message_replay_identity(msg)
+            cleanup_identity = self._active_cleanup_replay_identity(identity)
+            match = None
+            for index in range(row_cursor, len(row_identities)):
+                row_store_id, row_identity = row_identities[index]
+                if row_identity == identity or (
+                    cleanup_identity is not None
+                    and self._active_cleanup_replay_identity(row_identity) == cleanup_identity
+                ):
+                    match = (index, row_store_id)
+                    break
+            if match is None or match[1] not in covered_rows:
+                break
+            row_cursor = match[0] + 1
+            count += 1
+        if count:
+            newest_covered = max(
+                (store_map[id(msg)] for msg in probe[:count] if id(msg) in store_map),
+                default=0,
+            )
+            if newest_covered > int(self._last_compacted_store_id or 0):
+                # The leaf was published but its frontier write was lost.
+                self._last_compacted_store_id = newest_covered
+                self._persist_frontier_marker()
+        return count
+
     def _check_compaction_cancelled(self) -> None:
         """Reject cancelled or superseded work before publishing derived state.
 
@@ -1001,6 +1090,26 @@ class CompactionMixin:
                     sweep_stop_reason = "raw_prefix_drained"
                 break
 
+            already_compacted = self._already_compacted_raw_prefix_len(candidate_raw)
+            if already_compacted:
+                # An interrupted earlier compaction already published leaves
+                # for these rows; the DAG represents them. Drop them from the
+                # raw view instead of summarizing them a second time.
+                logger.info(
+                    "LCM compaction skipped %d raw message(s) already covered by "
+                    "published leaf summaries",
+                    already_compacted,
+                )
+                dropped_replayed_scaffold_messages = True
+                cut = leading_anchor_count + already_compacted
+                estimated_active_tokens = max(
+                    0,
+                    estimated_active_tokens - count_messages_tokens(candidate_raw[:already_compacted]),
+                )
+                working_messages = working_messages[:leading_anchor_count] + working_messages[cut:]
+                pressure_messages = pressure_messages[:leading_anchor_count] + pressure_messages[cut:]
+                continue
+
             pressure_candidate_raw = pressure_messages[leading_anchor_count:fresh_tail_start]
             raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
             if threshold_full_sweep_active:
@@ -1318,6 +1427,19 @@ class CompactionMixin:
             source_store_ids = sorted(dict.fromkeys(source_store_ids))
             consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk)
             consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids))
+            if source_lineage_chunk and not source_store_ids:
+                # A summary of real messages with no raw lineage would be an
+                # unexpandable leaf that duplicates whatever already covers
+                # those rows. Keep the raw messages in context instead.
+                logger.warning(
+                    "LCM leaf summary discarded: %d summarized message(s) have no raw "
+                    "store lineage after the frontier",
+                    len(source_lineage_chunk),
+                )
+                noop_reason = "selected leaf chunk lacks raw store lineage"
+                if threshold_full_sweep_active and not sweep_stop_reason:
+                    sweep_stop_reason = "leaf_summary_error"
+                break
             earliest_at, latest_at = self._store.get_time_bounds(source_store_ids)
             summary_tokens = count_tokens(summary_text)
 
@@ -1349,7 +1471,12 @@ class CompactionMixin:
                     save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
-            self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
+            # Never move the frontier backwards: a pass whose rows could not
+            # be mapped must not reopen already-compacted history.
+            self._last_compacted_store_id = max(
+                int(self._last_compacted_store_id or 0),
+                max(consumed_store_ids) if consumed_store_ids else 0,
+            )
             self._persist_frontier_marker()
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + selected_raw_len:]
