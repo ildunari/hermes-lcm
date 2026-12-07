@@ -6784,7 +6784,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             text = self._serialize_messages(messages)
         finally:
             self._current_compress_store_ids_by_message_id = previous_map
-        return text, count_messages_tokens(messages)
+        # Rows come from lcm.db, where structured content is canonical JSON text.
+        return text, count_messages_tokens(messages, stored=True)
 
     def _hydrate_raw_payload_stub(self, content: str, row: Dict[str, Any]) -> Optional[str]:
         """Return the externalized ``raw_payload`` text behind ``content``.
