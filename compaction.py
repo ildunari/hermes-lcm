@@ -15,6 +15,7 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from concurrent.futures import CancelledError, wait as wait_for_futures
@@ -846,7 +847,19 @@ class CompactionMixin:
             remaining = sweep_deadline - time.monotonic()
             return remaining > 0 and remaining >= sweep_min_call_seconds
 
+        def inline_slot_check() -> None:
+            # Waiting for a shared call slot: give up at cancellation or once
+            # no call fits before the deadline.
+            self._check_compaction_cancelled()
+            if not sweep_call_fits():
+                raise SummaryDeadlineExhausted(
+                    "no summary call fits the sweep budget while waiting for a call slot"
+                )
+
         prefetcher: Optional[LeafSummaryPrefetcher] = None
+        # Calls kept back from look-ahead prefetch for the oldest chunk's
+        # inline rescue (up to two smaller retries after its first call).
+        rescue_reserve = 0
 
         # Inline summary calls that started but did not become a persisted
         # pass (failed rescue attempts), for both sequential and parallel sweeps.
@@ -893,6 +906,9 @@ class CompactionMixin:
                 "prefetch_wasted": 0,
             }
             if sweep_parallelism > 1:
+                # Never reserve below the configured concurrency; queued
+                # (not yet started) chunks are reclaimed at rescue time instead.
+                rescue_reserve = min(2, max(0, sweep_max_passes - sweep_parallelism))
                 prefetcher = LeafSummaryPrefetcher(
                     workers=sweep_parallelism,
                     summarize=lambda request, stop_check: self._run_leaf_summary_request(
@@ -1135,8 +1151,16 @@ class CompactionMixin:
                         # Every submitted call counts against the pass budget
                         # until it is persisted or cancelled before starting,
                         # so a sweep never spends more calls than max_passes.
+                        # Younger chunks also leave rescue room for the
+                        # oldest one: a retry-worthy failure there must not
+                        # find the budget already taken by look-ahead work.
+                        # With nothing pending the next submission is the
+                        # oldest chunk itself, which may use the reserve.
+                        limit = max_leaf_passes
+                        if prefetcher.pending() > 0:
+                            limit -= rescue_reserve
                         return (
-                            sweep_leaf_budget_used() < max_leaf_passes
+                            sweep_leaf_budget_used() < limit
                             and sweep_call_fits()
                         )
 
@@ -1313,7 +1337,19 @@ class CompactionMixin:
                             prefetcher.wasted += 1
                     attempt_cap = None
                     if prefetched_result is None and threshold_full_sweep_active:
+                        wanted_attempts = 3 - (
+                            prefetch_attempts
+                            if prefetched_summary is not None
+                            else 0
+                        )
                         remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
+                        if prefetcher is not None and remaining_calls < wanted_attempts:
+                            # The oldest chunk comes first: reclaim budget from
+                            # tail-most queued chunks whose call has not started
+                            # rather than stop the sweep with nothing persisted.
+                            remaining_calls += prefetcher.reclaim_queued(
+                                wanted_attempts - max(0, remaining_calls)
+                            )
                         if remaining_calls <= 0:
                             raise _SweepPassBudgetExhausted()
                         # Inline rescue may not start more calls than the
@@ -1331,16 +1367,21 @@ class CompactionMixin:
                         started_before = getattr(self, "_leaf_summary_calls_started", 0)
                         self._leaf_rescue_attempt_cap = attempt_cap
                         try:
-                            (
-                                compacted_chunk,
-                                source_tokens,
-                                summary_text,
-                                _level,
-                                _rescue_attempts,
-                            ) = self._summarize_leaf_chunk_with_rescue(
-                                rescue_chunk,
-                                **summary_kwargs,
-                            )
+                            with (
+                                prefetcher.inline_call_slot(inline_slot_check)
+                                if prefetcher is not None
+                                else contextlib.nullcontext()
+                            ):
+                                (
+                                    compacted_chunk,
+                                    source_tokens,
+                                    summary_text,
+                                    _level,
+                                    _rescue_attempts,
+                                ) = self._summarize_leaf_chunk_with_rescue(
+                                    rescue_chunk,
+                                    **summary_kwargs,
+                                )
                         except BaseException:
                             inline_spent_calls[0] += (
                                 getattr(self, "_leaf_summary_calls_started", 0) - started_before

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
+
+import hermes_lcm.compaction as compaction_module
+from hermes_lcm.tokens import count_message_tokens
 
 from .test_threshold_sweep_budget import (
     _engine,
@@ -122,3 +128,112 @@ def test_retry_recognises_leaf_whose_frontier_write_was_lost(tmp_path):
     finally:
         instance.shutdown()
 
+
+# -- 2. parallel prefetch must leave room to rescue the oldest chunk ------------------
+
+
+def test_parallel_chunk0_retry_with_full_lookahead_still_persists_progress(tmp_path):
+    """Neon critical #2: p=6, M=12, chunk 0 fails retryably -> 0 progress before."""
+    gate = threading.Event()
+    lock = threading.Lock()
+    active = {"now": 0, "peak": 0}
+
+    def run_request(request, deadline=None, stop_check=None):
+        with lock:
+            active["now"] += 1
+            active["peak"] = max(active["peak"], active["now"])
+        try:
+            first = request["text"].split()[1]
+            if first == "fact-0" and request["message_count"] > 1:
+                # Let the look-ahead fill before the oldest chunk fails.
+                gate.wait(0.3)
+                raise TimeoutError("provider read timed out")
+            time.sleep(0.01)
+            return _first_word_summary(request)
+        finally:
+            with lock:
+                active["now"] -= 1
+
+    instance = _engine(
+        tmp_path, "chunk0_rescue", threshold_full_sweep_parallelism=6,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=12,
+    )
+    instance._config.leaf_chunk_tokens = count_message_tokens(_sweep_messages(1)[1]) * 2
+    instance._run_leaf_summary_request = run_request
+    try:
+        instance.compress(_sweep_messages(40), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        nodes = _leaf_nodes(instance)
+        assert telemetry["leaf_passes"] >= 1, telemetry
+        assert nodes and nodes[0].summary == "summary of fact-0"
+        # Started calls never exceed the pass budget.
+        assert telemetry["leaf_passes"] + telemetry["prefetch_wasted"] <= 12
+        # Inline rescue plus running workers never exceed the parallelism.
+        assert active["peak"] <= 6
+    finally:
+        instance.shutdown()
+
+
+def test_prefetcher_reclaims_tail_most_queued_chunk():
+    started = []
+    release = threading.Event()
+
+    def summarize(request, stop_check):
+        started.append(request)
+        release.wait(2)
+        return ("s", 1)
+
+    prefetcher = compaction_module.LeafSummaryPrefetcher(workers=1, summarize=summarize)
+    messages = [{"role": "user", "content": f"m{i}"} for i in range(4)]
+    try:
+        prefetcher.plan(
+            messages, select=lambda rest, position: rest[:1],
+            prepare=lambda chunk: ((id(chunk[0]),), chunk[0]["content"]),
+            max_chunks=4, can_submit=lambda: True,
+        )
+        time.sleep(0.05)
+        assert prefetcher.pending() == 4
+        # One worker is busy with m0; m3 is the tail-most queued chunk.
+        assert prefetcher.reclaim_queued(1) == 1
+        assert prefetcher.pending() == 3
+        assert id(messages[3]) not in prefetcher._plan
+        assert prefetcher.wasted == 0
+    finally:
+        release.set()
+        prefetcher.close()
+
+
+def test_inline_rescue_shares_the_parallelism_limit_with_workers(tmp_path):
+    """Sol: at parallelism 2 the inline rescue made a third concurrent call."""
+    lock = threading.Lock()
+    active = {"now": 0, "peak": 0}
+
+    def run_request(request, deadline=None, stop_check=None):
+        with lock:
+            active["now"] += 1
+            active["peak"] = max(active["peak"], active["now"])
+        try:
+            first = request["text"].split()[1]
+            if first == "fact-0" and request["message_count"] > 1:
+                time.sleep(0.05)
+                raise TimeoutError("provider read timed out")
+            # Younger chunks stay busy long enough to overlap the rescue.
+            time.sleep(0.2)
+            return _first_word_summary(request)
+        finally:
+            with lock:
+                active["now"] -= 1
+
+    instance = _engine(
+        tmp_path, "rescue_concurrency", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+    )
+    instance._config.leaf_chunk_tokens = count_message_tokens(_sweep_messages(1)[1]) * 2
+    instance._run_leaf_summary_request = run_request
+    try:
+        instance.compress(_sweep_messages(10), current_tokens=10_000)
+        nodes = _leaf_nodes(instance)
+        assert nodes[0].summary == "summary of fact-0"
+        assert active["peak"] <= 2, active
+    finally:
+        instance.shutdown()
