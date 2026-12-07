@@ -4,7 +4,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 try:
     import yaml
@@ -325,6 +325,141 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[
         return default, "default"
 
 
+_CODEX_API_MODES = frozenset({
+    "codex_responses", "responses", "openai_responses", "openai-responses",
+})
+
+
+def _is_codex_provider(value: Any) -> bool:
+    return str(value or "").strip().lower() == "openai-codex"
+
+
+def _is_codex_entry(entry: Any) -> bool:
+    """A provider entry that Hermes serves through its shared Codex client."""
+    if not isinstance(entry, dict):
+        return False
+    if _is_codex_provider(entry.get("provider")):
+        return True
+    for key in ("api_mode", "transport"):
+        if str(entry.get(key) or "").strip().lower() in _CODEX_API_MODES:
+            return True
+    return False
+
+
+def _runtime_main_route() -> dict[str, Any]:
+    """The live main route (a mid-session ``/model`` switch), when bound."""
+    try:
+        import importlib
+
+        aux = importlib.import_module("agent.auxiliary_client")
+        runtime = aux._RUNTIME_MAIN_CONTEXT.get()
+    except Exception:
+        return {}
+    if isinstance(runtime, dict):
+        return {
+            "provider": str(runtime.get("provider") or ""),
+            "api_mode": str(runtime.get("api_mode") or ""),
+        }
+    return {}
+
+
+def hermes_compression_route_is_openai_codex(
+    summary_model: str = "",
+    cfg: Optional[dict[str, Any]] = None,
+    runtime_main_provider: Optional[str] = None,
+    runtime_main_api_mode: Optional[str] = None,
+) -> bool:
+    """Whether LCM summary calls can land on a Hermes Codex auxiliary client.
+
+    Hermes shares one Codex client across auxiliary calls and closes it when
+    any one call times out, which would sever concurrent sweep summaries.
+    Covers the primary route (an LCM ``provider/model`` override first, else
+    the task's ``auxiliary.compression`` provider or Responses api_mode, or an
+    ``auto`` task inheriting the main provider, including a live ``/model``
+    switch) and the routes Hermes falls back to (the task's
+    ``fallback_chain``, the main agent model, and for an ``auto`` task the
+    main ``fallback_providers``). Named custom providers are matched by their
+    ``api_mode``. Unknown shapes count as not Codex.
+    """
+    from .model_routing import parse_lcm_model_override
+
+    if cfg is None:
+        cfg = _load_hermes_config_yaml()
+    if runtime_main_provider is None or runtime_main_api_mode is None:
+        runtime = _runtime_main_route()
+        if runtime_main_provider is None:
+            runtime_main_provider = runtime.get("provider", "")
+        if runtime_main_api_mode is None:
+            runtime_main_api_mode = runtime.get("api_mode", "")
+    try:
+        auxiliary = cfg.get("auxiliary") or {}
+        task = auxiliary.get("compression") if isinstance(auxiliary, dict) else None
+        task = task if isinstance(task, dict) else {}
+        main = cfg.get("model") or {}
+        main = main if isinstance(main, dict) else {}
+        named: dict[str, Any] = {}
+        for section in ("custom_providers", "providers"):
+            entries = cfg.get(section)
+            if isinstance(entries, dict):
+                named.update({str(k).strip().lower(): v for k, v in entries.items()})
+            elif isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("name"):
+                        named[str(entry["name"]).strip().lower()] = entry
+
+        def provider_is_codex(provider: Any) -> bool:
+            key = str(provider or "").strip().lower()
+            if key.startswith("custom:"):
+                key = key.split(":", 1)[1].strip()
+            return _is_codex_provider(key) or _is_codex_entry(named.get(key))
+
+        def entry_is_codex(entry: Any) -> bool:
+            return _is_codex_entry(entry) or (
+                isinstance(entry, dict) and provider_is_codex(entry.get("provider"))
+            )
+
+        override_provider = ""
+        if summary_model:
+            # Same provider split LCM uses when it routes the call
+            # (apply_lcm_model_route), so this sees the provider Hermes gets.
+            route = parse_lcm_model_override(summary_model)
+            override_provider = route.provider or ""
+            if not override_provider:
+                head, sep, _rest = summary_model.strip().partition("/")
+                if sep and _is_codex_provider(head):
+                    override_provider = head
+        task_provider = str(task.get("provider") or "").strip().lower()
+
+        # Primary route. The task api_mode is carried onto any provider,
+        # including an LCM override, so it counts either way.
+        if _is_codex_entry({"api_mode": task.get("api_mode")}):
+            return True
+        if override_provider:
+            if provider_is_codex(override_provider):
+                return True
+        else:
+            if provider_is_codex(task_provider):
+                return True
+            if task_provider in {"", "auto"} and not task.get("base_url"):
+                if provider_is_codex(runtime_main_provider) or _is_codex_entry(
+                    {"api_mode": runtime_main_api_mode}
+                ) or entry_is_codex(main):
+                    return True
+        # Fallback routes.
+        chain = task.get("fallback_chain") or []
+        if isinstance(chain, list) and any(entry_is_codex(entry) for entry in chain):
+            return True
+        if entry_is_codex(main):
+            return True
+        if task_provider in {"", "auto"} and not task.get("base_url"):
+            main_chain = cfg.get("fallback_providers") or []
+            if isinstance(main_chain, list) and any(entry_is_codex(e) for e in main_chain):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]:
     cfg = _load_hermes_config_yaml()
     try:
@@ -410,6 +545,13 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
+    _EnvFieldSpec("threshold_full_sweep_max_passes", "LCM_THRESHOLD_FULL_SWEEP_MAX_PASSES", int),
+    _EnvFieldSpec("threshold_full_sweep_max_seconds", "LCM_THRESHOLD_FULL_SWEEP_MAX_SECONDS", float),
+    _EnvFieldSpec(
+        "threshold_full_sweep_min_call_seconds", "LCM_THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS", float
+    ),
+    _EnvFieldSpec("threshold_full_sweep_parallelism", "LCM_THRESHOLD_FULL_SWEEP_PARALLELISM", int),
+    _EnvFieldSpec("threshold_full_sweep_target_tokens", "LCM_THRESHOLD_FULL_SWEEP_TARGET_TOKENS", int),
     _EnvFieldSpec("auto_focus_leaf_enabled", "LCM_AUTO_FOCUS_LEAF_ENABLED", bool),
     _EnvFieldSpec("enforce_compaction_threshold", "LCM_ENFORCE_COMPACTION_THRESHOLD", bool),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
@@ -697,6 +839,26 @@ class LCMConfig:
     threshold_full_sweep_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
+    # Total summary passes (leaf + condensation) one threshold full sweep may
+    # spend before it stops and publishes its persisted progress.
+    threshold_full_sweep_max_passes: int = 12
+    # Wall-clock budget, in seconds, for one threshold full sweep. The host
+    # turn waits on the sweep, so this bounds the added turn latency.
+    threshold_full_sweep_max_seconds: float = 120.0
+    # A sweep never starts a summary call with less than this many seconds
+    # left in its budget: a call that cannot finish wastes spend, falls back to
+    # a degraded summary and can mark the provider unhealthy. Set it near the
+    # summarizer's slow-call latency.
+    threshold_full_sweep_min_call_seconds: float = 30.0
+    # Leaf summaries of distinct raw chunks are independent. Values above 1
+    # summarize up to this many upcoming leaf chunks concurrently during a
+    # sweep; nodes are still persisted strictly oldest-first. 1 = sequential.
+    threshold_full_sweep_parallelism: int = 1
+    # Stop a sweep's leaf passes once the estimated prompt (seeded from the
+    # host's observed prompt tokens) is at or below this many tokens, instead
+    # of draining the whole raw prefix. 0 = drain, then condense to
+    # summary_prefix_target_tokens (the original behaviour).
+    threshold_full_sweep_target_tokens: int = 0
     # Refuse summary-producing leaf compaction below threshold_tokens for
     # normal (non-forced, non-overflow, non-maintenance) compress() calls and
     # for replay-diff preflight. Disable only to restore the legacy eager

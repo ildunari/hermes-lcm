@@ -44,6 +44,9 @@
         "agent.context_engine.ContextEngine",
         "agent.auxiliary_client.call_llm",
         "agent.auxiliary_client.AuxiliaryExplicitCancellation",
+        "agent.auxiliary_client.aux_interrupt_protection",
+        "agent.auxiliary_client.aux_progress_hook",
+        "agent.auxiliary_client.aux_stream_deadline",
         "agent.conversation_compression._caller_attempt_is_current",
         "agent.context_compressor",
         "agent.image_token_cost.current_image_token_cost"
