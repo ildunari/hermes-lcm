@@ -306,6 +306,29 @@ class SummaryDAG:
                 covered.update(int(row[0]) for row in rows)
         return covered
 
+    def covering_message_leaves(
+        self, session_id: str, store_ids: List[int],
+    ) -> List[tuple[int, int]]:
+        """``(node_id, token_count)`` of message leaves listing any of ``store_ids``."""
+        wanted = sorted({int(sid) for sid in store_ids if sid is not None})
+        found: dict[int, int] = {}
+        if not wanted:
+            return []
+        with self._db_lock:
+            for start in range(0, len(wanted), 500):
+                batch = wanted[start:start + 500]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"""SELECT DISTINCT n.node_id, n.token_count FROM summary_nodes n,
+                           json_each(n.source_ids) refs
+                       WHERE n.session_id = ? AND n.source_type = 'messages'
+                       AND refs.type = 'integer' AND refs.value IN ({placeholders})""",
+                    (session_id, *batch),
+                ).fetchall()
+                for row in rows:
+                    found[int(row[0])] = int(row[1] or 0)
+        return sorted(found.items())
+
     # -- Summary quality (degraded L3 fallback markers) ----------------------
 
     def _summary_quality_table_exists(self) -> bool:

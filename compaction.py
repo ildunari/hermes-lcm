@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import time
 from concurrent.futures import CancelledError, wait as wait_for_futures
 from typing import Any, Dict, List, Optional
@@ -58,6 +59,12 @@ _SWEEP_WINDOW_STOP_REASONS = frozenset({
     "sweep_window_exhausted",
 })
 
+# After a sweep stops for one of those reasons the skip stays active for at
+# least this long (capped at the sweep budget), even once the window deadline
+# has passed: a pass that ran into its deadline returns at or after it, and
+# Hermes' next preflight pass follows within milliseconds.
+_SWEEP_STOP_COOLDOWN_SECONDS = 30.0
+
 # Host compaction triggers that run below threshold on an idle session.
 # Hermes: agent/turn_context_compaction.py and gateway/run_watchers_idle.py
 # ("idle"), agent/prompt_cache_lifecycle/edge.py ("cache_expiry").
@@ -70,9 +77,13 @@ class _SweepPassBudgetExhausted(Exception):
 
 def _sweep_setting(config: Any, name: str, default: Any, cast: Any) -> Any:
     try:
-        return cast(getattr(config, name, default))
-    except (TypeError, ValueError):
+        value = cast(getattr(config, name, default))
+    except (TypeError, ValueError, OverflowError):
         return default
+    if cast is float and not math.isfinite(value):
+        # ``inf`` would disable the sweep deadline; ``nan`` clamps to zero.
+        return default
+    return value
 
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
@@ -474,6 +485,12 @@ class CompactionMixin:
                     break
         return selected
 
+    # Covered-prefix lookups run in batches so a long prefix costs a few
+    # indexed queries rather than one query per message.
+    _COVERED_PREFIX_BATCH = 256
+    # Older pages fetched while looking for the first unmapped message's row.
+    _COVERED_PREFIX_MAX_EXTRA_PAGES = 8
+
     def _already_compacted_raw_prefix_len(self, candidate_raw: List[Dict[str, Any]]) -> int:
         """Count leading ``candidate_raw`` messages an earlier leaf already covers.
 
@@ -485,76 +502,66 @@ class CompactionMixin:
         the frontier, cannot see them) or, when the frontier write was lost,
         to rows that an existing ``messages`` leaf already lists. Either way
         they are represented by the DAG and must not be summarized again.
+
+        The whole prefix is examined, in batches: an abort after hundreds of
+        compacted messages must not leave a remainder that is re-summarized
+        and then discarded for lack of lineage on every later turn.
         """
+        self._covered_prefix_store_ids = []
         session_id = self._session_id
         if not session_id or not candidate_raw:
             return 0
         store_map = getattr(self, "_current_compress_store_ids_by_message_id", None) or {}
-        probe = candidate_raw[:256]
-        mapped_ids = [store_map[id(msg)] for msg in probe if id(msg) in store_map]
         frontier = int(self._last_compacted_store_id or 0)
         leading_unmapped = 0
-        for msg in probe:
+        for msg in candidate_raw:
             if id(msg) in store_map:
                 break
             leading_unmapped += 1
-        if not mapped_ids and (leading_unmapped == 0 or frontier <= 0):
+        if leading_unmapped and frontier <= 0:
             return 0
         try:
-            if leading_unmapped == 0:
-                # Common case: one indexed probe of the oldest row first.
-                if not self._dag.covered_message_store_ids(session_id, mapped_ids[:1]):
-                    return 0
-            covered_mapped = self._dag.covered_message_store_ids(session_id, mapped_ids)
-            stored_rows: List[Dict[str, Any]] = []
-            covered_rows: set[int] = set()
-            if leading_unmapped and frontier > 0:
-                stored_rows = self._store.get_session_messages_through(
-                    session_id, frontier, limit=leading_unmapped + 64,
+            count = 0
+            covered_ids: List[int] = []
+            if leading_unmapped:
+                count = self._covered_unmapped_prefix_len(
+                    session_id, candidate_raw[:leading_unmapped], frontier, covered_ids,
                 )
-                covered_rows = self._dag.covered_message_store_ids(
-                    session_id, [row["store_id"] for row in stored_rows],
-                )
+                if count < leading_unmapped:
+                    self._covered_prefix_store_ids = covered_ids
+                    return count
+            batch_size = self._COVERED_PREFIX_BATCH
+            while count < len(candidate_raw):
+                batch_ids: List[int] = []
+                for msg in candidate_raw[count:count + batch_size]:
+                    store_id = store_map.get(id(msg))
+                    if store_id is None:
+                        break
+                    batch_ids.append(store_id)
+                if not batch_ids:
+                    break
+                if count == 0 and not self._dag.covered_message_store_ids(
+                    session_id, batch_ids[:1]
+                ):
+                    # Common case: one indexed probe of the oldest row first.
+                    break
+                covered = self._dag.covered_message_store_ids(session_id, batch_ids)
+                matched = 0
+                for store_id in batch_ids:
+                    if store_id not in covered:
+                        break
+                    covered_ids.append(store_id)
+                    matched += 1
+                count += matched
+                if matched < batch_size:
+                    break
         except Exception:
             logger.debug("LCM covered-prefix lookup failed", exc_info=True)
             return 0
-
-        row_identities = [
-            (
-                row["store_id"],
-                self._message_replay_identity(row, stored_row=True),
-            )
-            for row in stored_rows
-        ]
-        row_cursor = 0
-        count = 0
-        for msg in probe:
-            store_id = store_map.get(id(msg))
-            if store_id is not None:
-                if store_id in covered_mapped:
-                    count += 1
-                    continue
-                break
-            if not row_identities:
-                break
-            identity = self._message_replay_identity(msg)
-            cleanup_identity = self._active_cleanup_replay_identity(identity)
-            match = None
-            for index in range(row_cursor, len(row_identities)):
-                row_store_id, row_identity = row_identities[index]
-                if row_identity == identity or (
-                    cleanup_identity is not None
-                    and self._active_cleanup_replay_identity(row_identity) == cleanup_identity
-                ):
-                    match = (index, row_store_id)
-                    break
-            if match is None or match[1] not in covered_rows:
-                break
-            row_cursor = match[0] + 1
-            count += 1
+        self._covered_prefix_store_ids = covered_ids
         if count:
             newest_covered = max(
-                (store_map[id(msg)] for msg in probe[:count] if id(msg) in store_map),
+                (store_map[id(msg)] for msg in candidate_raw[:count] if id(msg) in store_map),
                 default=0,
             )
             if newest_covered > int(self._last_compacted_store_id or 0):
@@ -562,6 +569,105 @@ class CompactionMixin:
                 self._last_compacted_store_id = newest_covered
                 self._persist_frontier_marker()
         return count
+
+    def _covered_unmapped_prefix_len(
+        self,
+        session_id: str,
+        unmapped: List[Dict[str, Any]],
+        frontier: int,
+        covered_ids: Optional[List[int]] = None,
+    ) -> int:
+        """How many of ``unmapped`` (no store-id mapping) match covered rows <= frontier.
+
+        Rows are read newest-first through the frontier, enough for every
+        unmapped message plus slack for stored rows the host no longer
+        replays; older pages are added only while the first message's row is
+        not yet in view. Messages are then matched to rows in order.
+        """
+        identities = [self._message_replay_identity(msg) for msg in unmapped]
+        cleanup = [self._active_cleanup_replay_identity(identity) for identity in identities]
+
+        def row_identity(row: Dict[str, Any]) -> Any:
+            return self._message_replay_identity(row, stored_row=True)
+
+        def matches(index: int, ident: Any) -> bool:
+            return ident == identities[index] or (
+                cleanup[index] is not None
+                and self._active_cleanup_replay_identity(ident) == cleanup[index]
+            )
+
+        page = len(unmapped) + 64
+        rows = self._store.get_session_messages_through(session_id, frontier, limit=page)
+        row_ids: List[Any] = [None] * len(rows)
+
+        def identity_at(position: int) -> Any:
+            if row_ids[position] is None:
+                row_ids[position] = row_identity(rows[position])
+            return row_ids[position]
+
+        last_page_full = len(rows) >= page
+        extra_pages = 0
+        while (
+            rows
+            and last_page_full
+            and extra_pages < self._COVERED_PREFIX_MAX_EXTRA_PAGES
+            and not any(matches(0, identity_at(i)) for i in range(len(rows)))
+        ):
+            older = self._store.get_session_messages_through(
+                session_id, int(rows[0]["store_id"]) - 1, limit=page,
+            )
+            if not older:
+                break
+            last_page_full = len(older) >= page
+            rows = older + rows
+            row_ids = [None] * len(older) + row_ids
+            extra_pages += 1
+        if not rows:
+            return 0
+        covered_rows = self._dag.covered_message_store_ids(
+            session_id, [row["store_id"] for row in rows],
+        )
+        cursor = 0
+        count = 0
+        for index in range(len(unmapped)):
+            match = None
+            for position in range(cursor, len(rows)):
+                if matches(index, identity_at(position)):
+                    match = position
+                    break
+            if match is None or rows[match]["store_id"] not in covered_rows:
+                break
+            if covered_ids is not None:
+                covered_ids.append(int(rows[match]["store_id"]))
+            cursor = match + 1
+            count += 1
+        return count
+
+    def _covering_leaf_tokens_not_yet_counted(self) -> int:
+        """Summary tokens of leaves covering the last dropped covered prefix.
+
+        Each leaf is counted once per compress() call, so a prefix dropped in
+        two steps never charges the same summary twice.
+        """
+        store_ids = list(getattr(self, "_covered_prefix_store_ids", None) or ())
+        if not store_ids or not self._session_id:
+            return 0
+        try:
+            leaves = self._dag.covering_message_leaves(self._session_id, store_ids)
+        except Exception:
+            logger.debug("LCM covering-leaf lookup failed", exc_info=True)
+            return 0
+        counted = getattr(self, "_covered_prefix_leaf_ids_counted", None)
+        if not isinstance(counted, set):
+            counted = set()
+            self._covered_prefix_leaf_ids_counted = counted
+        total = 0
+        for node_id, token_count in leaves:
+            if node_id in counted:
+                continue
+            counted.add(node_id)
+            total += max(0, int(token_count or 0))
+        return total
 
     def _any_summary_route_is_openai_codex(self) -> bool:
         """Whether the primary or any fallback summary route can reach Codex.
@@ -653,18 +759,29 @@ class CompactionMixin:
         already consumed by an earlier compress() call is ignored so a stale
         idle seed cannot widen a later, unrelated compaction.
         """
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        fresh_seed = isinstance(seed, dict) and seed is not getattr(
+            self, "_consumed_compression_seed", None
+        )
+        if fresh_seed:
+            # Consumed by this call even when an explicit trigger wins, so a
+            # later call without ``trigger`` cannot pick up a leftover seed.
+            self._consumed_compression_seed = seed
         if trigger:
             return str(trigger).strip().lower()
-        seed = getattr(self, "_compression_telemetry_seed", None)
-        if not isinstance(seed, dict):
+        if not fresh_seed:
             return ""
-        if seed is getattr(self, "_consumed_compression_seed", None):
-            return ""
-        self._consumed_compression_seed = seed
         return str(seed.get("trigger_source") or "").strip().lower()
 
     def _threshold_sweep_window_for(self, now: float) -> Optional[Dict[str, Any]]:
-        """The current session's sweep wall-time window if ``now`` is inside it."""
+        """The current session's sweep wall-time window if ``now`` is inside it.
+
+        A window whose sweep stopped for a budget, time or route reason stays
+        in force until ``skip_until`` (its deadline, or a short cooldown after
+        the stop when that is later): a sweep that ran into its deadline
+        returns at or after it, and the host's next preflight pass must still
+        see the exhausted window rather than open a fresh budget.
+        """
         window = getattr(self, "_threshold_sweep_window", None)
         if not isinstance(window, dict):
             return None
@@ -674,7 +791,10 @@ class CompactionMixin:
         ):
             return None
         try:
-            if not (float(window["started"]) <= now < float(window["deadline"])):
+            end = float(window["deadline"])
+            if window.get("last_stop") in _SWEEP_WINDOW_STOP_REASONS:
+                end = max(end, float(window.get("skip_until") or end))
+            if not (float(window["started"]) <= now < end):
                 return None
         except (KeyError, TypeError, ValueError):
             return None
@@ -688,6 +808,16 @@ class CompactionMixin:
         if isinstance(window, dict):
             telemetry = getattr(self, "_last_threshold_full_sweep", None) or {}
             window["last_stop"] = str(telemetry.get("stop_reason") or "")
+            if window["last_stop"] in _SWEEP_WINDOW_STOP_REASONS:
+                try:
+                    budget = max(0.0, float(window["deadline"]) - float(window["started"]))
+                except (KeyError, TypeError, ValueError):
+                    budget = _SWEEP_STOP_COOLDOWN_SECONDS
+                cooldown = min(_SWEEP_STOP_COOLDOWN_SECONDS, budget)
+                window["skip_until"] = max(
+                    float(window.get("skip_until") or 0.0),
+                    time.monotonic() + cooldown,
+                )
 
     def _idle_compaction_has_grown(self, active_tokens: int) -> bool:
         """Mirror Hermes' idle growth guard: compact only after real new content.
@@ -875,6 +1005,7 @@ class CompactionMixin:
 
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
+        self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
         entry_clock = getattr(self, "_compress_entry_monotonic", None)
         self._compress_entry_monotonic = None
@@ -989,6 +1120,13 @@ class CompactionMixin:
         sweep_parallelism = max(1, _sweep_setting(
             self._config, "threshold_full_sweep_parallelism", 1, int
         ))
+        if sweep_parallelism > 1 and sweep_max_passes > 1:
+            # Keep at least one call of the pass budget out of the initial
+            # look-ahead, so a retry-worthy failure of the oldest chunk can
+            # still be rescued when max_passes <= parallelism.
+            sweep_parallelism = min(sweep_parallelism, sweep_max_passes - 1)
+        elif sweep_max_passes <= 1:
+            sweep_parallelism = 1
         if (
             threshold_full_sweep_active
             and sweep_parallelism > 1
@@ -1128,17 +1266,22 @@ class CompactionMixin:
         # admitted it (idle gap, size above its floor, growth since the last
         # compaction), so summarize below threshold, bounded by the normal
         # leaf pass limits rather than a full sweep.
-        idle_trigger_active = bool(
+        idle_trigger = (
             getattr(self, "_compress_trigger", "") in _IDLE_COMPACTION_TRIGGERS
+            and not force
             and not force_overflow
             and not threshold_full_sweep_active
-            and self._idle_compaction_has_grown(estimated_active_tokens)
         )
+        idle_grown = idle_trigger and self._idle_compaction_has_grown(estimated_active_tokens)
+        idle_trigger_active = bool(idle_trigger and idle_grown)
+        # The growth guard holds whatever the host reported for the prompt
+        # (``current_tokens`` may be None or 0 on an idle fire).
+        idle_growth_blocked = bool(idle_trigger and not idle_grown)
         if sweep_window_skip_reason:
             # Leave the transcript as it is: the previous sweep of this window
             # already used the budget (or found no route).
             max_leaf_passes = 0
-        below_threshold_leaf_gate = bool(
+        below_threshold_leaf_gate = idle_growth_blocked or bool(
             self._config.enforce_compaction_threshold
             and not force
             and not force_overflow
@@ -1329,9 +1472,13 @@ class CompactionMixin:
                 )
                 dropped_replayed_scaffold_messages = True
                 cut = leading_anchor_count + already_compacted
+                # The leaves covering these rows stand in for them in the
+                # assembled context: swap the raw size for the summary size.
                 estimated_active_tokens = max(
                     0,
-                    estimated_active_tokens - count_messages_tokens(candidate_raw[:already_compacted]),
+                    estimated_active_tokens
+                    - count_messages_tokens(candidate_raw[:already_compacted])
+                    + self._covering_leaf_tokens_not_yet_counted(),
                 )
                 working_messages = working_messages[:leading_anchor_count] + working_messages[cut:]
                 pressure_messages = pressure_messages[:leading_anchor_count] + pressure_messages[cut:]
@@ -1480,6 +1627,13 @@ class CompactionMixin:
                     sweep_stop_reason = "time_budget_exhausted"
                     noop_reason = "threshold full sweep time budget exhausted"
                     break
+                if prefetcher is not None and sweep_leaf_budget_used() >= max_leaf_passes:
+                    # The oldest chunk goes first: take budget back from
+                    # tail-most queued chunks whose call has not started
+                    # instead of discarding every prefetched summary.
+                    prefetcher.reclaim_queued(
+                        sweep_leaf_budget_used() - max_leaf_passes + 1
+                    )
                 if sweep_leaf_budget_used() >= max_leaf_passes:
                     # Calls already spent on prefetched or dropped chunks used
                     # up the budget; an inline call would overspend it.
