@@ -24,7 +24,11 @@ import json
 
 from .config import hermes_compression_route_is_openai_codex
 from .dag import SummaryNode
-from .escalation import SummaryDeadlineExhausted, SummaryRoutesUnavailable
+from .escalation import (
+    SummaryDeadlineExhausted,
+    SummaryRescueBudgetExhausted,
+    SummaryRoutesUnavailable,
+)
 from .message_analysis import _tool_call_id
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
@@ -1185,8 +1189,10 @@ class CompactionMixin:
                                 summary_input_chunk,
                                 deadline=sweep_deadline,
                             )
-                        except SummaryRoutesUnavailable:
-                            # Refused before any request: nothing was spent.
+                        except (SummaryRoutesUnavailable, SummaryDeadlineExhausted):
+                            # Refused before any request, or stopped at the
+                            # deadline: the sweep ends here either way and no
+                            # later pass needs the budget.
                             raise
                         except BaseException:
                             # The taken call started (or may have) and produced
@@ -1267,21 +1273,19 @@ class CompactionMixin:
                         exc,
                     )
                     break
+                except SummaryRescueBudgetExhausted as exc:
+                    if not threshold_full_sweep_active:
+                        raise
+                    # The rescue was cut short by the call budget.
+                    sweep_stop_reason = "pass_budget_exhausted"
+                    noop_reason = "threshold full sweep pass budget exhausted"
+                    logger.info(
+                        "LCM threshold full sweep used its call budget after %d leaf pass(es): %s",
+                        leaf_passes,
+                        exc,
+                    )
+                    break
                 except Exception as exc:
-                    if (
-                        threshold_full_sweep_active
-                        and leaf_compacted_this_turn
-                        and sweep_leaf_budget_used() >= max_leaf_passes
-                    ):
-                        # The rescue was cut short by the call budget.
-                        sweep_stop_reason = "pass_budget_exhausted"
-                        logger.info(
-                            "LCM threshold full sweep used its call budget after %d leaf "
-                            "pass(es); last attempt failed: %s",
-                            leaf_passes,
-                            exc,
-                        )
-                        break
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
                         logger.warning(

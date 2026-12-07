@@ -168,23 +168,23 @@ def sweep_call_scope(
     cancellation = getattr(aux, "AuxiliaryExplicitCancellation", None)
     with contextlib.ExitStack() as stack:
         protection = getattr(aux, "_aux_interrupt_protection", None)
+        protect = getattr(aux, "aux_interrupt_protection", None)
+        check_installed = False
+        if callable(protect):
+            try:
+                stack.enter_context(protect(True, cancel_check=cancel_requested))
+                check_installed = True
+            except TypeError:  # host predates cancel_check
+                _enter(stack, lambda: protect(True))
+            except Exception:
+                logger.debug("LCM sweep could not install interrupt protection", exc_info=True)
         outer_event = getattr(protection, "cancel_event", None)
-        if protection is not None and outer_event is not None:
+        if check_installed and protection is not None and outer_event is not None:
             # Hermes prefers an inherited cancel_event over cancel_check, so an
             # outer Event would hide the composed check. Its is_set is already
-            # part of host_cancelled(); park it for the duration of the scope.
+            # part of host_cancelled(); park it while the check is installed.
             protection.cancel_event = None
             stack.callback(setattr, protection, "cancel_event", outer_event)
-        protect = getattr(aux, "aux_interrupt_protection", None)
-        if callable(protect):
-            def protection_scope() -> Any:
-                try:
-                    # cancel_event stays unset: a host Event would shadow the
-                    # composed cancel_check (Hermes prefers the Event).
-                    return protect(True, cancel_check=cancel_requested)
-                except TypeError:  # host predates cancel_check
-                    return protect(True)
-            _enter(stack, protection_scope)
         if deadline is not None:
             # Belt and braces: Hermes checks the explicit cancel before the
             # stream deadline, so with cancel_check support the cancel wins at

@@ -41,6 +41,7 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryRescueBudgetExhausted,
     SummaryRoutesUnavailable,
     SummarySpendGuard,
     _deadline_call_timeout,
@@ -2076,6 +2077,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
         max_attempts = max(1, int(max_attempts))
+        uncapped_attempts = max_attempts
         cap = getattr(self, "_leaf_rescue_attempt_cap", None)
         if cap is not None:
             # A threshold sweep caps rescue attempts to its remaining call budget.
@@ -2098,10 +2100,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 raise
             except Exception as exc:
                 self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
-                if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
+                if not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
+                    raise
+                if attempt_number >= max_attempts:
+                    if max_attempts < uncapped_attempts:
+                        raise SummaryRescueBudgetExhausted(
+                            f"leaf rescue stopped by the call budget after "
+                            f"{attempt_number} attempt(s): {exc}"
+                        ) from exc
                     raise
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",

@@ -337,8 +337,11 @@ def test_freed_worker_starts_next_chunk_while_oldest_is_still_running(tmp_path, 
         if label == "fact-0":
             oldest_running.set()
             # Hold the oldest chunk until a chunk two places later has started.
-            later_started_while_oldest_ran.wait(timeout=5)
+            later_started_while_oldest_ran.wait(timeout=10)
             oldest_done.set()
+        elif label == "fact-1":
+            # Don't let this worker race ahead before fact-0 is underway.
+            oldest_running.wait(timeout=10)
         elif label == "fact-2" and oldest_running.is_set() and not oldest_done.is_set():
             later_started_while_oldest_ran.set()
         return _first_word_summary(request)
@@ -925,35 +928,44 @@ def test_plan_drops_surplus_and_stale_entries():
 )
 def test_codex_route_detector(summary_model, cfg, expected):
     assert hermes_compression_route_is_openai_codex(
-        summary_model, cfg, runtime_main_provider=""
+        summary_model, cfg, runtime_main_provider="", runtime_main_api_mode=""
     ) is expected
 
 
-def test_codex_route_detector_live_model_switch_named_providers_and_override():
+def test_codex_route_detector_live_model_switch_named_providers_and_override(monkeypatch):
+    import hermes_lcm.model_routing as routing
+
+    detect = hermes_compression_route_is_openai_codex
     cli_proxy = {
         "model": {"provider": "cli-proxy"},
         "auxiliary": {"compression": {"provider": "auto"}},
     }
-    # Live /model switch to Codex on an auto compression task.
-    assert hermes_compression_route_is_openai_codex(
-        "", cli_proxy, runtime_main_provider="openai-codex"
-    ) is True
+    # Live /model switch to Codex, or to a Responses-API custom endpoint.
+    assert detect("", cli_proxy, runtime_main_provider="openai-codex", runtime_main_api_mode="")
+    assert detect("", cli_proxy, runtime_main_provider="custom", runtime_main_api_mode="codex_responses")
     # Named custom provider speaking the Responses API (alias spelling).
     named = {
         "model": {"provider": "cli-proxy"},
         "auxiliary": {"compression": {"provider": "my-gw"}},
         "custom_providers": [{"name": "my-gw", "api_mode": "openai-responses"}],
     }
-    assert hermes_compression_route_is_openai_codex("", named, runtime_main_provider="") is True
-    # An LCM summary_model override routes away from a Codex task provider.
+    assert detect("", named, runtime_main_provider="", runtime_main_api_mode="")
+    # An LCM summary_model override that LCM itself splits off routes away
+    # from a Codex task provider...
+    monkeypatch.setattr(routing, "_provider_route_is_resolvable", lambda p: p == "fast-gw")
     override = {
         "model": {"provider": "cli-proxy"},
         "auxiliary": {"compression": {"provider": "openai-codex"}},
-        "custom_providers": [{"name": "fast-gw", "api_mode": "chat_completions"}],
     }
-    assert hermes_compression_route_is_openai_codex(
-        "fast-gw/some-model", override, runtime_main_provider=""
-    ) is False
+    assert not detect("fast-gw/m", override, runtime_main_provider="", runtime_main_api_mode="")
+    # ...but a model-only override keeps the Codex task provider,
+    assert detect("anthropic/claude", override, runtime_main_provider="", runtime_main_api_mode="")
+    # and the task api_mode still applies to an override provider.
+    responses_task = {
+        "model": {"provider": "cli-proxy"},
+        "auxiliary": {"compression": {"provider": "cli-proxy", "api_mode": "codex_responses"}},
+    }
+    assert detect("fast-gw/m", responses_task, runtime_main_provider="", runtime_main_api_mode="")
 
 
 def test_extraction_runs_under_sweep_scope_and_is_skipped_when_no_call_fits(tmp_path, monkeypatch):
@@ -1085,3 +1097,67 @@ def test_sequential_rescue_attempts_count_against_pass_budget(tmp_path, monkeypa
         assert telemetry["leaf_passes"] + telemetry["prefetch_wasted"] <= 3
     finally:
         instance.shutdown()
+
+
+def test_non_retry_worthy_error_with_full_lookahead_is_leaf_error_not_budget(tmp_path, monkeypatch):
+    """Neon round 4: a fatal error must not be reported as pass_budget_exhausted."""
+    def run_request(request, deadline=None, stop_check=None):
+        if "fact-1 " in request["text"]:
+            raise ValueError("fatal provider response")
+        return _first_word_summary(request)
+
+    instance = _engine(
+        tmp_path, "fatal_full_lookahead", threshold_full_sweep_parallelism=2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=4,
+    )
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(10), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["leaf_passes"] == 1
+        assert telemetry["stop_reason"] == "leaf_summary_error"
+        assert telemetry["budget_exhausted"] is False
+    finally:
+        instance.shutdown()
+
+
+def test_budget_capped_rescue_on_first_pass_stops_cleanly(tmp_path, monkeypatch):
+    def run_request(request, deadline=None, stop_check=None):
+        raise TimeoutError("provider read timed out")
+
+    instance = _engine(
+        tmp_path, "capped_first", threshold_full_sweep_min_call_seconds=0,
+        threshold_full_sweep_max_passes=1,
+    )
+    _two_message_chunks(instance, monkeypatch)
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["stop_reason"] == "pass_budget_exhausted"
+        assert instance.get_status()["last_compression_status"] != "error"
+    finally:
+        instance.shutdown()
+
+
+def test_old_host_without_cancel_check_keeps_host_cancel_event(monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    protection = threading.local()
+    fake_aux = types.ModuleType("agent.auxiliary_client")
+    fake_aux._aux_interrupt_protection = protection
+    fake_aux._aux_stream_deadline = threading.local()
+
+    @contextlib.contextmanager
+    def aux_interrupt_protection(active=True):  # no cancel_check / cancel_event
+        yield
+
+    fake_aux.aux_interrupt_protection = aux_interrupt_protection
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", fake_aux)
+    host_event = threading.Event()
+    protection.cancel_event = host_event
+    with sweep_call_scope(time.monotonic() + 10):
+        assert protection.cancel_event is host_event
+    assert protection.cancel_event is host_event

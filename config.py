@@ -346,24 +346,28 @@ def _is_codex_entry(entry: Any) -> bool:
     return False
 
 
-def _runtime_main_provider() -> str:
-    """The live main provider (a mid-session ``/model`` switch), when bound."""
+def _runtime_main_route() -> dict[str, Any]:
+    """The live main route (a mid-session ``/model`` switch), when bound."""
     try:
         import importlib
 
         aux = importlib.import_module("agent.auxiliary_client")
         runtime = aux._RUNTIME_MAIN_CONTEXT.get()
     except Exception:
-        return ""
+        return {}
     if isinstance(runtime, dict):
-        return str(runtime.get("provider") or "")
-    return ""
+        return {
+            "provider": str(runtime.get("provider") or ""),
+            "api_mode": str(runtime.get("api_mode") or ""),
+        }
+    return {}
 
 
 def hermes_compression_route_is_openai_codex(
     summary_model: str = "",
     cfg: Optional[dict[str, Any]] = None,
     runtime_main_provider: Optional[str] = None,
+    runtime_main_api_mode: Optional[str] = None,
 ) -> bool:
     """Whether LCM summary calls can land on a Hermes Codex auxiliary client.
 
@@ -381,8 +385,12 @@ def hermes_compression_route_is_openai_codex(
 
     if cfg is None:
         cfg = _load_hermes_config_yaml()
-    if runtime_main_provider is None:
-        runtime_main_provider = _runtime_main_provider()
+    if runtime_main_provider is None or runtime_main_api_mode is None:
+        runtime = _runtime_main_route()
+        if runtime_main_provider is None:
+            runtime_main_provider = runtime.get("provider", "")
+        if runtime_main_api_mode is None:
+            runtime_main_api_mode = runtime.get("api_mode", "")
     try:
         auxiliary = cfg.get("auxiliary") or {}
         task = auxiliary.get("compression") if isinstance(auxiliary, dict) else None
@@ -412,14 +420,9 @@ def hermes_compression_route_is_openai_codex(
 
         override_provider = ""
         if summary_model:
-            def resolvable(provider: str) -> bool:
-                if provider in named:
-                    return True
-                from .model_routing import _provider_route_is_resolvable
-
-                return _provider_route_is_resolvable(provider)
-
-            route = parse_lcm_model_override(summary_model, provider_resolver=resolvable)
+            # Same provider split LCM uses when it routes the call
+            # (apply_lcm_model_route), so this sees the provider Hermes gets.
+            route = parse_lcm_model_override(summary_model)
             override_provider = route.provider or ""
             if not override_provider:
                 head, sep, _rest = summary_model.strip().partition("/")
@@ -427,17 +430,20 @@ def hermes_compression_route_is_openai_codex(
                     override_provider = head
         task_provider = str(task.get("provider") or "").strip().lower()
 
-        # Primary route.
+        # Primary route. The task api_mode is carried onto any provider,
+        # including an LCM override, so it counts either way.
+        if _is_codex_entry({"api_mode": task.get("api_mode")}):
+            return True
         if override_provider:
             if provider_is_codex(override_provider):
                 return True
         else:
-            if provider_is_codex(task_provider) or _is_codex_entry(
-                {"api_mode": task.get("api_mode")}
-            ):
+            if provider_is_codex(task_provider):
                 return True
             if task_provider in {"", "auto"} and not task.get("base_url"):
-                if provider_is_codex(runtime_main_provider) or entry_is_codex(main):
+                if provider_is_codex(runtime_main_provider) or _is_codex_entry(
+                    {"api_mode": runtime_main_api_mode}
+                ) or entry_is_codex(main):
                     return True
         # Fallback routes.
         chain = task.get("fallback_chain") or []

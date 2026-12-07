@@ -78,6 +78,15 @@ class SummaryRoutesUnavailable(RuntimeError):
     """
 
 
+class SummaryRescueBudgetExhausted(RuntimeError):
+    """A leaf rescue was cut short by the caller's call budget.
+
+    The last attempt failed with a retry-worthy error and a smaller chunk was
+    available, but the caller's remaining call budget did not allow another
+    attempt. Raised only when the budget cap actually removed attempts.
+    """
+
+
 def _raise_if_stopped(should_stop: Callable[[], bool] | None) -> None:
     if should_stop is None:
         return
