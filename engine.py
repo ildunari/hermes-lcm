@@ -7134,6 +7134,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 return passes, "summary_routes_unavailable"
             except Exception as exc:
+                if _is_compaction_cancellation(exc):
+                    raise
                 logger.warning(
                     "LCM threshold full sweep condensation stopped after %d pass(es): %s",
                     passes,

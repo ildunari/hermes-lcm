@@ -807,7 +807,10 @@ class CompactionMixin:
         window = getattr(self, "_threshold_sweep_window", None)
         if isinstance(window, dict):
             telemetry = getattr(self, "_last_threshold_full_sweep", None) or {}
-            window["last_stop"] = str(telemetry.get("stop_reason") or "")
+            stop_reason = str(telemetry.get("stop_reason") or "")
+            if stop_reason == "sweep_window_exhausted":
+                return
+            window["last_stop"] = stop_reason
             if window["last_stop"] in _SWEEP_WINDOW_STOP_REASONS:
                 try:
                     budget = max(0.0, float(window["deadline"]) - float(window["started"]))
@@ -926,6 +929,10 @@ class CompactionMixin:
             try:
                 return future.result(), summary_input_chunk, 0
             except CancelledError:
+                if not future.cancelled():
+                    # The worker's own call was cancelled (host stop): that
+                    # is a cancellation of the sweep, not a chunk to retry.
+                    raise
                 return None, summary_input_chunk, 0
             except SummaryDeadlineExhausted:
                 raise
@@ -1164,7 +1171,10 @@ class CompactionMixin:
                     "deadline": sweep_clock_start + sweep_max_seconds,
                     "last_stop": "",
                 }
-            self._threshold_sweep_ran = True
+            # A skipped call must not touch the window: re-arming the cooldown
+            # on every skipped turn would keep sliding it forward and lock
+            # the sweep out for as long as turns keep arriving.
+            self._threshold_sweep_ran = not sweep_window_skip_reason
 
         def sweep_call_fits() -> bool:
             remaining = sweep_deadline - time.monotonic()
@@ -1805,6 +1815,8 @@ class CompactionMixin:
                     )
                     break
                 except Exception as exc:
+                    if type(exc).__name__ in {"AuxiliaryExplicitCancellation", "CancelledError"}:
+                        raise
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
                         logger.warning(
