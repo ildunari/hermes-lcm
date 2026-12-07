@@ -570,3 +570,99 @@ def test_last_compression_rough_tokens_survives_engine_rebuild(tmp_path, monkeyp
         assert rebuilt.last_compression_rough_tokens == baseline
     finally:
         rebuilt.shutdown()
+
+
+# -- 4. back-to-back preflight sweeps share one wall-time budget ----------------------
+
+
+def test_three_back_to_back_sweeps_do_not_spend_three_budgets(tmp_path, monkeypatch):
+    """Hermes' _run_preflight_passes calls compress() up to 3x while still over threshold."""
+    clock = {"now": 5_000.0}
+    monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
+    instance = _engine(
+        tmp_path, "preflight_stack", threshold_full_sweep_max_seconds=120.0,
+        threshold_full_sweep_min_call_seconds=30.0, threshold_full_sweep_max_passes=40,
+    )
+    calls = []
+
+    def slow_summary(request, deadline=None, stop_check=None):
+        calls.append(clock["now"])
+        clock["now"] += 50.0
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", slow_summary)
+    started = clock["now"]
+    stops = []
+    try:
+        messages = _sweep_messages(40)
+        for _ in range(3):
+            messages = instance.compress(messages, current_tokens=500_000)
+            stops.append(instance.get_status()["threshold_full_sweep"]["stop_reason"])
+        assert clock["now"] - started <= 120.0 + 50.0  # one budget (+ one in-flight call)
+        assert len(calls) <= 3
+        assert stops[0] == "time_budget_exhausted"
+        assert stops[1:] == ["sweep_window_exhausted", "sweep_window_exhausted"]
+        # Once the window has passed, the next turn gets a fresh budget.
+        clock["now"] += 500.0
+        before = len(calls)
+        instance.compress(messages, current_tokens=500_000)
+        assert len(calls) > before
+    finally:
+        instance.shutdown()
+
+
+def test_sweep_after_pass_budget_stop_is_skipped_within_window(tmp_path, monkeypatch):
+    clock = {"now": 9_000.0}
+    monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
+    instance = _engine(
+        tmp_path, "preflight_share", threshold_full_sweep_max_seconds=100.0,
+        threshold_full_sweep_min_call_seconds=30.0, threshold_full_sweep_max_passes=2,
+    )
+    deadlines = []
+
+    def summary(request, deadline=None, stop_check=None):
+        deadlines.append(deadline)
+        clock["now"] += 10.0
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", summary)
+    try:
+        messages = instance.compress(_sweep_messages(20), current_tokens=500_000)
+        # A pass-budget stop also blocks a same-window retry.
+        assert instance.get_status()["threshold_full_sweep"]["stop_reason"] == "pass_budget_exhausted"
+        count = len(deadlines)
+        instance.compress(messages, current_tokens=500_000)
+        assert len(deadlines) == count
+        assert instance.get_status()["last_compression_noop_reason"].startswith(
+            "threshold full sweep skipped"
+        )
+    finally:
+        instance.shutdown()
+
+
+def test_sweep_after_completed_sweep_gets_only_the_remaining_window(tmp_path, monkeypatch):
+    clock = {"now": 7_000.0}
+    monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
+    instance = _engine(
+        tmp_path, "preflight_remaining", threshold_full_sweep_max_seconds=100.0,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+    )
+    deadlines = []
+
+    def summary(request, deadline=None, stop_check=None):
+        deadlines.append(deadline)
+        clock["now"] += 5.0
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", summary)
+    try:
+        out = instance.compress(_sweep_messages(4), current_tokens=500_000)
+        assert instance.get_status()["threshold_full_sweep"]["stop_reason"] != "time_budget_exhausted"
+        first_deadline = deadlines[0]
+        assert first_deadline == 7_100.0
+        deadlines.clear()
+        more = out[:-2] + _sweep_messages(4, prefix="later")[1:]
+        instance.compress(more, current_tokens=500_000)
+        assert deadlines and all(d == first_deadline for d in deadlines)
+    finally:
+        instance.shutdown()

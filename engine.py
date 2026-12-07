@@ -750,6 +750,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # conversation on session bind so a rebuilt agent keeps it.
         self.last_compression_rough_tokens = 0
         self._compress_trigger = ""
+        # Wall-time window shared by back-to-back threshold sweeps of one
+        # session (Hermes retries preflight compression within a turn).
+        self._threshold_sweep_window: Optional[Dict[str, Any]] = None
+        self._threshold_sweep_ran = False
         # A detached host worker and its successor must not mutate one engine
         # concurrently. Cancellation checks are attempt-local, not overwritten
         # when the host installs the successor's callback on the shared engine.

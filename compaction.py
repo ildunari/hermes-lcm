@@ -49,6 +49,15 @@ _PREFETCH_RESULT_GRACE_SECONDS = 5.0
 _PREFETCH_SUMMARY_RATIO_ESTIMATE = 0.15
 
 
+# A sweep that stopped for one of these reasons is not followed by another
+# sweep in the same session within its wall-time window.
+_SWEEP_WINDOW_STOP_REASONS = frozenset({
+    "pass_budget_exhausted",
+    "time_budget_exhausted",
+    "summary_routes_unavailable",
+    "sweep_window_exhausted",
+})
+
 # Host compaction triggers that run below threshold on an idle session.
 # Hermes: agent/turn_context_compaction.py and gateway/run_watchers_idle.py
 # ("idle"), agent/prompt_cache_lifecycle/edge.py ("cache_expiry").
@@ -654,6 +663,32 @@ class CompactionMixin:
         self._consumed_compression_seed = seed
         return str(seed.get("trigger_source") or "").strip().lower()
 
+    def _threshold_sweep_window_for(self, now: float) -> Optional[Dict[str, Any]]:
+        """The current session's sweep wall-time window if ``now`` is inside it."""
+        window = getattr(self, "_threshold_sweep_window", None)
+        if not isinstance(window, dict):
+            return None
+        if (
+            window.get("session_id") != self._session_id
+            or window.get("conversation_id") != self._conversation_id
+        ):
+            return None
+        try:
+            if not (float(window["started"]) <= now < float(window["deadline"])):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        return window
+
+    def _finish_threshold_sweep_window(self) -> None:
+        if not getattr(self, "_threshold_sweep_ran", False):
+            return
+        self._threshold_sweep_ran = False
+        window = getattr(self, "_threshold_sweep_window", None)
+        if isinstance(window, dict):
+            telemetry = getattr(self, "_last_threshold_full_sweep", None) or {}
+            window["last_stop"] = str(telemetry.get("stop_reason") or "")
+
     def _idle_compaction_has_grown(self, active_tokens: int) -> bool:
         """Mirror Hermes' idle growth guard: compact only after real new content.
 
@@ -720,6 +755,7 @@ class CompactionMixin:
             finally:
                 self._compress_trigger = ""
                 self._close_threshold_sweep_prefetcher()
+                self._finish_threshold_sweep_window()
         finally:
             if had_previous_check:
                 context.cancel_check = previous_check
@@ -970,6 +1006,27 @@ class CompactionMixin:
             self._config, "threshold_full_sweep_target_tokens", 0, int
         ))
         sweep_deadline = sweep_clock_start + sweep_max_seconds
+        sweep_window_skip_reason = ""
+        if threshold_full_sweep_active:
+            window = self._threshold_sweep_window_for(sweep_clock_start)
+            if window is not None and not force:
+                # Hermes re-runs preflight compression up to max_attempts
+                # times per turn while the context stays above threshold.
+                # Back-to-back sweeps share one wall-time window instead of
+                # each starting a full budget, and a sweep that already ran
+                # out of budget or routes is not retried within it.
+                sweep_deadline = min(sweep_deadline, float(window["deadline"]))
+                if window.get("last_stop") in _SWEEP_WINDOW_STOP_REASONS:
+                    sweep_window_skip_reason = str(window["last_stop"])
+            else:
+                self._threshold_sweep_window = {
+                    "session_id": self._session_id,
+                    "conversation_id": self._conversation_id,
+                    "started": sweep_clock_start,
+                    "deadline": sweep_clock_start + sweep_max_seconds,
+                    "last_stop": "",
+                }
+            self._threshold_sweep_ran = True
 
         def sweep_call_fits() -> bool:
             remaining = sweep_deadline - time.monotonic()
@@ -1077,6 +1134,10 @@ class CompactionMixin:
             and not threshold_full_sweep_active
             and self._idle_compaction_has_grown(estimated_active_tokens)
         )
+        if sweep_window_skip_reason:
+            # Leave the transcript as it is: the previous sweep of this window
+            # already used the budget (or found no route).
+            max_leaf_passes = 0
         below_threshold_leaf_gate = bool(
             self._config.enforce_compaction_threshold
             and not force
@@ -1094,6 +1155,12 @@ class CompactionMixin:
 
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
+        if sweep_window_skip_reason:
+            noop_reason = (
+                "threshold full sweep skipped: the previous sweep in this window "
+                f"stopped with {sweep_window_skip_reason}"
+            )
+            sweep_stop_reason = "sweep_window_exhausted"
         sweep_raw_drained = False
         dependent_reply_message_ids: set[int] = set()
         preexisting_dependent_reply_records = self._load_generated_ignored_dependent_reply_records()
