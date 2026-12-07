@@ -21,6 +21,7 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
 - A deadline-bound summary call (threshold full sweep leaf, condensation and
   every L1/L2 fallback route) is no longer started with less than
   `threshold_full_sweep_min_call_seconds` (default 30) left. The sweep stops

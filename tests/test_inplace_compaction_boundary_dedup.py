@@ -125,6 +125,7 @@ def test_boundary_marker_never_swallows_messages_compress_never_saw(engine):
     assert getattr(engine, "_compress_boundary_marker", None) is None
 
 
+@pytest.mark.xfail(strict=True, reason="needs carry aaa3689 (upstream #695 multiset reconcile), dropped on this branch because it conflicts with upstream #722 and can lose a repeated user turn; duplicates on cold resume (#599/#631) are the accepted trade-off until upstream extends receipt reconciliation")
 def test_resume_after_compaction_replays_without_new_rows(engine, tmp_path):
     """A fresh engine (gateway restart / cache eviction) re-binding a compacted session.
 
