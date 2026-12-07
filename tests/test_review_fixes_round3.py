@@ -80,11 +80,13 @@ def test_worker_cancellation_is_not_retried_inline(tmp_path):
         tmp_path, "cancel_worker", threshold_full_sweep_min_call_seconds=0,
         threshold_full_sweep_max_passes=12, threshold_full_sweep_parallelism=2,
     )
-    calls = []
+    chunk0_calls = []
 
     def run_request(request, deadline=None, stop_check=None):
-        calls.append(request["message_count"])
-        if len(calls) == 1:
+        # Cancel the oldest chunk by identity, never by call order: the two
+        # workers race, so whichever runs first must not decide the outcome.
+        if "fact-0 " in request["text"]:
+            chunk0_calls.append(request["message_count"])
             raise CancelledError()
         return _first_word_summary(request)
 
@@ -92,6 +94,9 @@ def test_worker_cancellation_is_not_retried_inline(tmp_path):
     try:
         with pytest.raises(CancelledError):
             instance.compress(_sweep_messages(40), current_tokens=500_000)
+        # The cancelled oldest chunk is never retried inline, and nothing
+        # persists ahead of it (leaves are published oldest-first).
+        assert len(chunk0_calls) == 1
         assert _leaf_nodes(instance) == []
     finally:
         instance.shutdown()
