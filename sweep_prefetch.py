@@ -57,6 +57,10 @@ class PlannedChunk:
     input_ids: tuple[int, ...] = field(default=())
     # Set when this chunk is dropped: its running call stops at the next chunk.
     cancel: threading.Event = field(default_factory=threading.Event)
+    # Set (under ``lock``) once a worker is about to start the provider call;
+    # a chunk dropped before that point cost nothing.
+    started: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
         if not self.ids:
@@ -283,6 +287,64 @@ class _DaemonWorkerPool:
                 self._queue.put(_STOP)
 
 
+class _CallSlots:
+    """Concurrency limit shared by worker calls and the sweep's inline calls.
+
+    A waiting inline call has priority: workers do not take a freed slot
+    while the sweep thread waits for one, so a rescue of the oldest chunk is
+    never starved by younger prefetched work.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        self._running = 0
+        self._inline_waiting = 0
+        self._cond = threading.Condition()
+
+    @property
+    def running(self) -> int:
+        with self._cond:
+            return self._running
+
+    def acquire_worker(self, stopped: Callable[[], bool]) -> bool:
+        with self._cond:
+            while self._running >= self._limit or self._inline_waiting:
+                if stopped():
+                    return False
+                self._cond.wait(0.05)
+            if stopped():
+                return False
+            self._running += 1
+            return True
+
+    def acquire_inline(self, check: Callable[[], None]) -> None:
+        """Block until a slot is free; ``check()`` may raise to give up."""
+        with self._cond:
+            self._inline_waiting += 1
+            try:
+                while self._running >= self._limit:
+                    self._cond.release()
+                    try:
+                        check()
+                    finally:
+                        self._cond.acquire()
+                    if self._running >= self._limit:
+                        self._cond.wait(0.05)
+                self._running += 1
+            finally:
+                self._inline_waiting -= 1
+                self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self._running = max(0, self._running - 1)
+            self._cond.notify_all()
+
+
+class _NotStarted(RuntimeError):
+    """A queued summary was stopped before its provider call started."""
+
+
 class LeafSummaryPrefetcher:
     """Plan upcoming leaf chunks and summarize them on a small daemon pool."""
 
@@ -300,6 +362,7 @@ class LeafSummaryPrefetcher:
         self._workers = max(1, int(workers))
         self._summarize = summarize
         self._pool = _DaemonWorkerPool(self._workers, "lcm-sweep-leaf")
+        self._slots = _CallSlots(self._workers)
         self._plan: dict[int, PlannedChunk] = {}
         self._stop = threading.Event()
         self.submitted = 0
@@ -322,9 +385,11 @@ class LeafSummaryPrefetcher:
         if planned is None or planned.future is None:
             return
         self.discarded += 1
-        planned.cancel.set()
-        if not planned.future.cancel():
-            # Already running (or finished): its call was spent for nothing.
+        with planned.lock:
+            planned.cancel.set()
+            started = planned.started
+        if not planned.future.cancel() and started:
+            # Its provider call started (or finished): spent for nothing.
             self.wasted += 1
 
     def plan(
@@ -390,25 +455,34 @@ class LeafSummaryPrefetcher:
             prepared = prepare(planned.chunk)
             if prepared is not None:
                 planned.input_ids, request = prepared
-                planned.future = self._submit(request, planned.cancel)
+                planned.future = self._submit(request, planned)
         if not planned_chunks:
             return []
         return planned_chunks[0].chunk
 
-    def _submit(self, request: Any, chunk_cancel: threading.Event) -> Future:
+    def _submit(self, request: Any, planned: PlannedChunk) -> Future:
         context = contextvars.copy_context()
         scope = _capture_host_aux_scope()
         summarize = self._summarize
         stop = self._stop
+        slots = self._slots
+        chunk_cancel = planned.cancel
 
         def stop_check() -> bool:
             return stop.is_set() or chunk_cancel.is_set()
 
         def run() -> Any:
-            if stop_check():
-                raise RuntimeError("LCM sweep stopped before this summary started")
-            with scope():
-                return summarize(request, stop_check)
+            if not slots.acquire_worker(stop_check):
+                raise _NotStarted("LCM sweep stopped before this summary started")
+            try:
+                with planned.lock:
+                    if stop_check():
+                        raise _NotStarted("LCM sweep stopped before this summary started")
+                    planned.started = True
+                with scope():
+                    return summarize(request, stop_check)
+            finally:
+                slots.release()
 
         self.submitted += 1
         return self._pool.submit(lambda: context.run(run))
@@ -432,6 +506,38 @@ class LeafSummaryPrefetcher:
             return None
         self._plan.pop(key, None)
         return planned.future
+
+    def reclaim_queued(self, count: int) -> int:
+        """Drop up to ``count`` tail-most planned chunks whose call has not started.
+
+        Frees pass budget for the oldest chunk's rescue without wasting a
+        provider call. Returns how many chunks were dropped.
+        """
+        reclaimed = 0
+        for key in reversed(list(self._plan)):
+            if reclaimed >= count:
+                break
+            planned = self._plan[key]
+            if planned.future is None or planned.future.done():
+                continue
+            with planned.lock:
+                if planned.started:
+                    continue
+                planned.cancel.set()
+            planned.future.cancel()
+            self._plan.pop(key, None)
+            self.discarded += 1
+            reclaimed += 1
+        return reclaimed
+
+    @contextlib.contextmanager
+    def inline_call_slot(self, check: Callable[[], None]) -> Iterator[None]:
+        """Hold one of the shared call slots for an inline call on the sweep thread."""
+        self._slots.acquire_inline(check)
+        try:
+            yield
+        finally:
+            self._slots.release()
 
     def pending(self) -> int:
         """Submitted summaries not yet taken by the sweep (queued, running or done)."""

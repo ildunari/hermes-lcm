@@ -68,6 +68,48 @@ def _parse_arm_weights(raw: str, defaults: dict[str, float]) -> dict[str, float]
     return weights
 
 
+def _finite_float(value: Any) -> float:
+    """``float(value)`` that rejects NaN and +/-inf.
+
+    A non-finite override is never a usable setting: ``inf`` disables the
+    sweep deadline it was meant to bound, and ``NaN`` compares false against
+    everything, so a ``max(0.0, nan)`` clamp turns it into zero.
+    """
+    if isinstance(value, bool):
+        raise ValueError("expected a number")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite value {value!r}")
+    return parsed
+
+
+def _parse_env_value(raw: str, py_type: type) -> Any:
+    """Parse one ``LCM_*`` env string; raise ``ValueError`` when it is unusable."""
+    if py_type is str:
+        return raw
+    if py_type is bool:
+        normalized = raw.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError("expected a boolean")
+    if py_type is float:
+        return _finite_float(raw)
+    return py_type(raw)
+
+
+def _valid_env_override(key: str, py_type: type) -> tuple[bool, Any]:
+    """(True, value) when ``key`` is set to a usable value, else (False, None)."""
+    raw = os.environ.get(key)
+    if raw is None:
+        return False, None
+    try:
+        return True, _parse_env_value(raw, py_type)
+    except (TypeError, ValueError):
+        return False, None
+
+
 def _parse_int_env(key: str, default: int) -> int:
     raw = os.environ.get(key)
     if raw is None:
@@ -83,7 +125,7 @@ def _parse_float_env(key: str, default: float) -> float:
     if raw is None:
         return default
     try:
-        return float(raw)
+        return _finite_float(raw)
     except (TypeError, ValueError):
         return default
 
@@ -129,7 +171,7 @@ def _parse_float_env_with_source(
     if raw is None:
         return default, default_source, None
     try:
-        return float(raw), f"env:{key}", None
+        return _finite_float(raw), f"env:{key}", None
     except (TypeError, ValueError):
         return default, default_source, f"invalid env {key}={raw!r} ignored"
 
@@ -274,7 +316,7 @@ def _resolve_context_threshold(
         if not isinstance(section, dict) or "context_threshold" not in section:
             continue
         try:
-            return float(section["context_threshold"]), source, warnings
+            return _finite_float(section["context_threshold"]), source, warnings
         except (TypeError, ValueError):
             warnings.append(f"invalid {source} ignored")
 
@@ -287,7 +329,7 @@ def _resolve_context_threshold(
         return default, "default", warnings
     try:
         return (
-            float(compression["threshold"]),
+            _finite_float(compression["threshold"]),
             "config_yaml:compression.threshold",
             warnings,
         )
@@ -474,6 +516,34 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
         return default, "default"
 
 
+def effective_summary_spend_max_calls(config: Any) -> int:
+    """Spend-guard call limit after scaling for threshold-sweep parallelism.
+
+    ``summary_spend_max_calls`` (default 24 per 10 minutes) was sized for
+    sequential summaries. A parallel sweep issues the same calls in a fraction
+    of the time, keeps ``parallelism`` calls in flight, and discards up to
+    ``2 x parallelism`` prefetched calls when it stops early, so one or two
+    sweeps at parallelism 6 tripped the 30-minute lockout. Each worker beyond
+    the first adds half the configured budget:
+    ``ceil(configured x (parallelism + 1) / 2)``. Parallelism 1 keeps the
+    configured value exactly; 2 -> 1.5x, 6 -> 3.5x. The limit still grows
+    linearly, so a runaway loop stays bounded. 0 (disabled) stays 0.
+    """
+    try:
+        configured = int(getattr(config, "summary_spend_max_calls", 24))
+    except (TypeError, ValueError):
+        configured = 24
+    if configured <= 0:
+        return configured
+    try:
+        parallelism = max(1, int(getattr(config, "threshold_full_sweep_parallelism", 1)))
+    except (TypeError, ValueError):
+        parallelism = 1
+    if parallelism <= 1:
+        return configured
+    return math.ceil(configured * (parallelism + 1) / 2)
+
+
 SUMMARY_TARGET_RATIO_DEFAULT = 0.20
 
 
@@ -533,6 +603,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("fresh_tail_max_tokens", "LCM_FRESH_TAIL_MAX_TOKENS", int),
     _EnvFieldSpec("leaf_chunk_tokens", "LCM_LEAF_CHUNK_TOKENS", int),
     _EnvFieldSpec("context_threshold", "LCM_CONTEXT_THRESHOLD", float),
+    _EnvFieldSpec("codex_gpt55_autoraise_enabled", "LCM_CODEX_GPT55_AUTORAISE_ENABLED", bool),
     _EnvFieldSpec("incremental_max_depth", "LCM_INCREMENTAL_MAX_DEPTH", int),
     _EnvFieldSpec("condensation_fanin", "LCM_CONDENSATION_FANIN", int),
     _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool),
@@ -679,6 +750,8 @@ def _coerce_yaml_scalar(value: Any, py_type: type) -> tuple[bool, Any]:
             if normalized in {"0", "false", "no", "off"}:
                 return True, False
             return False, None
+        if py_type is float:
+            return True, _finite_float(value)
         return True, py_type(value)
     except (TypeError, ValueError):
         return False, None
@@ -729,7 +802,7 @@ def _apply_profile_yaml_defaults(
         if name in section:
             raw_age = section[name]
             try:
-                setattr(config, name, None if raw_age is None else float(raw_age))
+                setattr(config, name, None if raw_age is None else _finite_float(raw_age))
                 sources[name] = f"{source}.{name}"
             except (TypeError, ValueError):
                 warnings.append(f"invalid {source}.{name} ignored")
@@ -742,6 +815,7 @@ _SOURCE_TRACKED_ENV_FIELDS = frozenset({
     "fresh_tail_max_tokens",
     "leaf_chunk_tokens",
     "context_threshold",
+    "codex_gpt55_autoraise_enabled",
     "summary_spend_max_calls",
     "summary_spend_window_seconds",
     "summary_spend_backoff_seconds",
@@ -780,9 +854,7 @@ def _coerce_plugin_setting(value: Any, value_type: type) -> Any:
             raise ValueError("expected an integer")
         return int(value)
     if value_type is float:
-        if isinstance(value, bool):
-            raise ValueError("expected a number")
-        return float(value)
+        return _finite_float(value)
     raise TypeError(f"unsupported setting type: {value_type!r}")
 
 
@@ -1195,6 +1267,7 @@ class LCMConfig:
             config_sources[field] = source
             if warning:
                 config_source_warnings.append(warning)
+                logger.warning("LCM %s", warning)
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg)
 
@@ -1226,10 +1299,24 @@ class LCMConfig:
             default_source=context_source,
         )
         _record("context_threshold", source, warning)
-        c.codex_gpt55_autoraise_enabled, source = _hermes_codex_gpt55_autoraise_with_source(
-            c.codex_gpt55_autoraise_enabled
-        )
-        _record("codex_gpt55_autoraise_enabled", source)
+        # LCM's own key (context.lcm / lcm) wins over Hermes'
+        # compression.codex_gpt55_autoraise; an LCM_* env override wins over both.
+        if "codex_gpt55_autoraise_enabled" in yaml_sources:
+            autoraise_source = yaml_sources["codex_gpt55_autoraise_enabled"]
+        else:
+            c.codex_gpt55_autoraise_enabled, autoraise_source = _hermes_codex_gpt55_autoraise_with_source(
+                c.codex_gpt55_autoraise_enabled
+            )
+        env_valid, env_value = _valid_env_override("LCM_CODEX_GPT55_AUTORAISE_ENABLED", bool)
+        if env_valid:
+            c.codex_gpt55_autoraise_enabled = env_value
+            autoraise_source = "env:LCM_CODEX_GPT55_AUTORAISE_ENABLED"
+        elif "LCM_CODEX_GPT55_AUTORAISE_ENABLED" in os.environ:
+            config_source_warnings.append(
+                "invalid env LCM_CODEX_GPT55_AUTORAISE_ENABLED="
+                f"{os.environ['LCM_CODEX_GPT55_AUTORAISE_ENABLED']!r} ignored"
+            )
+        _record("codex_gpt55_autoraise_enabled", autoraise_source)
         c.summary_target_ratio, source = _hermes_compression_target_ratio_with_source(
             c.summary_target_ratio, cfg
         )
@@ -1270,8 +1357,17 @@ class LCMConfig:
         for spec in ENV_FIELD_SPECS:
             if spec.name in _SOURCE_TRACKED_ENV_FIELDS:
                 continue
-            parser = _PARSER_BY_TYPE[spec.py_type]
-            setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
+            if spec.env_key not in os.environ:
+                continue
+            env_valid, env_value = _valid_env_override(spec.env_key, spec.py_type)
+            if env_valid:
+                setattr(c, spec.name, env_value)
+            else:
+                # Keep the YAML/default value; from_plugin_context may still
+                # apply a valid plugin setting for this field.
+                warning = f"invalid env {spec.env_key}={os.environ[spec.env_key]!r} ignored"
+                config_source_warnings.append(warning)
+                logger.warning("LCM %s", warning)
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")
@@ -1285,9 +1381,11 @@ class LCMConfig:
         raw_max_age = os.environ.get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:
-                c.empty_lifecycle_gc_max_age_hours = float(raw_max_age)
+                c.empty_lifecycle_gc_max_age_hours = _finite_float(raw_max_age)
             except (TypeError, ValueError):
-                pass
+                config_source_warnings.append(
+                    f"invalid env LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS={raw_max_age!r} ignored"
+                )
 
         raw_arm_weights = os.environ.get("LCM_RECALL_ARM_WEIGHTS")
         if raw_arm_weights is not None:
@@ -1334,7 +1432,11 @@ class LCMConfig:
 
         for spec in ENV_FIELD_SPECS:
             if spec.env_key in os.environ:
-                continue
+                env_valid, _value = _valid_env_override(spec.env_key, spec.py_type)
+                if env_valid:
+                    continue
+                # A malformed env value (already reported by from_env) must not
+                # hide a valid plugin setting: valid env > plugin > YAML > default.
             raw = _read(spec.name)
             if raw is _MISSING:
                 continue
@@ -1375,11 +1477,15 @@ class LCMConfig:
             if source_field:
                 setattr(config, source_field, "plugin_config")
 
-        if "LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS" not in os.environ:
+        env_max_age_valid, _value = _valid_env_override(
+            "LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS", float
+        )
+        if not env_max_age_valid:
+            # A malformed env value must not hide a valid plugin setting.
             raw = _read("empty_lifecycle_gc_max_age_hours")
             if raw is not _MISSING:
                 try:
-                    config.empty_lifecycle_gc_max_age_hours = float(raw)
+                    config.empty_lifecycle_gc_max_age_hours = _finite_float(raw)
                     config.config_sources["empty_lifecycle_gc_max_age_hours"] = (
                         "plugin_config:empty_lifecycle_gc_max_age_hours"
                     )

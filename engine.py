@@ -28,7 +28,12 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import SUMMARY_TARGET_RATIO_DEFAULT, LCMConfig, coerce_summary_target_ratio
+from .config import (
+    SUMMARY_TARGET_RATIO_DEFAULT,
+    LCMConfig,
+    coerce_summary_target_ratio,
+    effective_summary_spend_max_calls,
+)
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -41,10 +46,13 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryInputTooLarge,
     SummaryRescueBudgetExhausted,
     SummaryRoutesUnavailable,
     SummarySpendGuard,
+    SummarySpendGuardPool,
     _deadline_call_timeout,
+    is_input_too_large_error,
     summarize_with_escalation,
 )
 from .sweep_prefetch import sweep_call_scope
@@ -574,8 +582,8 @@ def _summary_target_ratio_or_default(value: Any) -> float:
 
 
 def _is_compaction_cancellation(exc: BaseException) -> bool:
-    """True for the host's cooperative-cancellation exception (never swallow it)."""
-    return type(exc).__name__ == "AuxiliaryExplicitCancellation"
+    """True for a host or future cancellation (never swallow it as a failure)."""
+    return type(exc).__name__ in {"AuxiliaryExplicitCancellation", "CancelledError"}
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -744,6 +752,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.last_reasoning_tokens = 0
         self.cache_metrics_available = False
         self.compression_count = 0
+        # Rough size of the context the last compaction returned. Hermes' idle
+        # admission (and prompt-cache-edge compaction) requires a floor's worth
+        # of new content above it before compacting again. Restored per
+        # conversation on session bind so a rebuilt agent keeps it.
+        self.last_compression_rough_tokens = 0
+        self._compress_trigger = ""
+        # Wall-time window shared by back-to-back threshold sweeps of one
+        # session (Hermes retries preflight compression within a turn).
+        self._threshold_sweep_window: Optional[Dict[str, Any]] = None
+        self._threshold_sweep_ran = False
         # A detached host worker and its successor must not mutate one engine
         # concurrently. Cancellation checks are attempt-local, not overwritten
         # when the host installs the successor's callback on the shared engine.
@@ -772,15 +790,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             failure_threshold=self._config.summary_circuit_breaker_failure_threshold,
             cooldown_seconds=self._config.summary_circuit_breaker_cooldown_seconds,
         )
-        # Summary spend guard: process-local sliding window so a loop that
+        # Summary spend guard: sliding window per conversation so a loop that
         # keeps succeeding cannot burn auxiliary-model budget without bound. When
         # tripped, escalation falls back to deterministic L3 truncation. Set
-        # summary_spend_max_calls=0 to disable.
-        self._summary_spend_guard = SummarySpendGuard(
-            max_calls=int(self._config.summary_spend_max_calls),
+        # summary_spend_max_calls=0 to disable. The limit is scaled for
+        # threshold-sweep parallelism (see effective_summary_spend_max_calls).
+        # One pool is shared by every clone; each conversation gets its own
+        # guard from it (see _summary_spend_guard).
+        self._summary_spend_guard_pool = SummarySpendGuardPool(
+            max_calls=effective_summary_spend_max_calls(self._config),
             window_seconds=float(self._config.summary_spend_window_seconds),
             backoff_seconds=float(self._config.summary_spend_backoff_seconds),
         )
+        self._summary_spend_guard_override: Optional[SummarySpendGuard] = None
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
@@ -935,7 +957,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         clone.summary_target_ratio = _summary_target_ratio_or_default(
             getattr(self, "summary_target_ratio", None)
         )
+        # Route health is process-wide: every clone calls the same auxiliary
+        # routes, so it shares the prototype's circuit breaker (lock-protected)
+        # instead of hammering a route the prototype already found failing.
+        # Spend is bounded per conversation: clones share the guard pool, so
+        # two agents bound to one conversation share one budget, while a busy
+        # chat cannot lock every other chat and cron job in the gateway out of
+        # LLM summaries.
+        clone._summary_circuit_breaker = self._summary_circuit_breaker
+        clone._summary_spend_guard_pool = self._summary_spend_guard_pool
+        clone._summary_spend_guard_override = self._summary_spend_guard_override
         return clone
+
+    @property
+    def _summary_spend_guard(self) -> SummarySpendGuard:
+        """The spend guard of the bound conversation (session id as fallback)."""
+        override = self.__dict__.get("_summary_spend_guard_override")
+        if override is not None:
+            return override
+        key = (
+            self.__dict__.get("_conversation_id")
+            or self.__dict__.get("_session_id")
+            or ""
+        )
+        return self._summary_spend_guard_pool.guard_for(str(key))
+
+    @_summary_spend_guard.setter
+    def _summary_spend_guard(self, guard: SummarySpendGuard) -> None:
+        # Explicit pinning (tests, embedders); None returns to per-conversation.
+        self._summary_spend_guard_override = guard
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":
         """Copy the plugin runtime without pickling SQLite-backed helpers.
@@ -1907,7 +1957,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._record_ingest_failure("per-turn ingest()", e)
 
     def _is_retry_worthy_leaf_summary_error(self, exc: Exception) -> bool:
-        if isinstance(exc, TimeoutError):
+        if isinstance(exc, TimeoutError) or is_input_too_large_error(exc):
             return True
         message = str(exc).lower()
         retry_markers = (
@@ -1995,7 +2045,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source_tokens = count_messages_tokens(chunk)
         token_budget = max(2000, int(source_tokens * 0.20))
         token_budget = min(token_budget, 12000)
+        # Whether the rescue path could retry this chunk smaller. Only then does
+        # a provider input-size rejection surface as SummaryInputTooLarge;
+        # otherwise escalation converges on its deterministic L3 fallback.
+        can_shrink = bool(self._next_leaf_rescue_chunk(chunk, source_tokens))
         return {
+            "can_shrink": can_shrink,
             "text": self._serialize_messages(chunk),
             "source_tokens": source_tokens,
             "token_budget": token_budget,
@@ -2046,6 +2101,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         timeout_seconds: Optional[float],
         deadline_kwargs: Dict[str, Any],
     ) -> tuple[str, int]:
+        if request.get("can_shrink"):
+            # Let the rescue path see input-size rejections and retry smaller
+            # instead of storing a lossy L3 summary of the whole chunk.
+            deadline_kwargs = {**deadline_kwargs, "raise_input_too_large": True}
         return summarize_with_escalation(
             text=request["text"],
             source_tokens=request["source_tokens"],
@@ -2104,8 +2163,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 if not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
+                fallback = exc.fallback if isinstance(exc, SummaryInputTooLarge) else None
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
+                    if fallback is not None:
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 if attempt_number >= max_attempts:
                     if max_attempts < uncapped_attempts:
@@ -2113,6 +2175,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             f"leaf rescue stopped by the call budget after "
                             f"{attempt_number} attempt(s): {exc}"
                         ) from exc
+                    if fallback is not None:
+                        # Out of rescue attempts: converge on the deterministic
+                        # fallback, as escalation did before input-size errors
+                        # were surfaced.
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
@@ -2208,6 +2275,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._last_compacted_store_id = state.current_frontier_store_id
+        self.last_compression_rough_tokens = self._load_last_compression_rough_tokens()
         self._register_active_engine_binding()
         if not self._session_ignored and not self._session_stateless:
             self._remember_foreground_rebind_candidate(session_id)
@@ -2290,6 +2358,43 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _unregister_active_engine_binding(self) -> None:
         with _ACTIVE_ENGINE_REGISTRY_LOCK:
             _remove_registry_entries_for_engine(self)
+
+    def _last_compression_rough_tokens_key(self) -> str:
+        return f"last_compression_rough_tokens:{self._conversation_id}" if self._conversation_id else ""
+
+    def _load_last_compression_rough_tokens(self) -> int:
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return 0
+        try:
+            value = self._store.read_metadata_json(key)
+        except Exception:
+            logger.debug("LCM last-compaction size read failed", exc_info=True)
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+    def _remember_last_compression_rough_tokens(self, tokens: int) -> None:
+        self.last_compression_rough_tokens = max(0, int(tokens))
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return
+        try:
+            self._store.write_metadata_json(
+                [key], json.dumps(self.last_compression_rough_tokens), skip_unchanged=True,
+            )
+        except Exception:
+            logger.debug("LCM last-compaction size write failed", exc_info=True)
+
+    def _forget_last_compression_rough_tokens(self) -> None:
+        """Clear the idle-growth baseline in memory and for this conversation."""
+        self.last_compression_rough_tokens = 0
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return
+        try:
+            self._store.write_metadata_json([key], json.dumps(0), skip_unchanged=True)
+        except Exception:
+            logger.debug("LCM last-compaction size reset failed", exc_info=True)
 
     def _persist_frontier_marker(self) -> None:
         if not self._session_id or not self._conversation_id:
@@ -4184,6 +4289,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._pending_reset_frontier_store_id = self._last_compacted_store_id
         super().on_session_reset()
         self._lifecycle.record_reset(self._conversation_id)
+        # A reset starts a fresh context: the previous session's compaction
+        # output size must not gate idle compaction of the next session that
+        # keeps this conversation id (/new on a DM).
+        self._forget_last_compression_rough_tokens()
         self._reset_session_scoped_runtime_state()
 
         # Retain DAG nodes across sessions based on config.
@@ -6749,10 +6858,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.debug("LCM degraded-summary marker write failed", exc_info=True)
 
     def _degraded_summary_source_text(self, node: SummaryNode) -> tuple[str, int]:
-        """Rebuild summarizer input for ``node`` from its stored sources."""
+        """Rebuild summarizer input for ``node`` from its stored sources.
+
+        Returns ``("", 0)`` unless every source row or child node is still
+        present: a summary of a partial subset would replace the degraded
+        text and clear the degraded flag while silently dropping content.
+        """
         if node.source_type == "nodes":
             children = self._dag.get_source_nodes(node)
-            if not children:
+            if not children or {child.node_id for child in children} != set(node.source_ids or ()):
                 return "", 0
             text = "\n\n---\n\n".join(child.summary for child in children)
             return text, sum(child.token_count for child in children)
@@ -6760,7 +6874,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         messages = []
         for sid in node.source_ids:
             if sid not in rows:
-                continue
+                return "", 0
             msg = self._store.to_openai_msg(rows[sid])
             content = msg.get("content")
             if isinstance(content, str) and is_externalized_placeholder(content):
@@ -6784,7 +6898,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             text = self._serialize_messages(messages)
         finally:
             self._current_compress_store_ids_by_message_id = previous_map
-        return text, count_messages_tokens(messages)
+        # Rows come from lcm.db, where structured content is canonical JSON text.
+        return text, count_messages_tokens(messages, stored=True)
 
     def _hydrate_raw_payload_stub(self, content: str, row: Dict[str, Any]) -> Optional[str]:
         """Return the externalized ``raw_payload`` text behind ``content``.
@@ -6812,15 +6927,33 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         payload_content = payload.get("content")
         return payload_content if isinstance(payload_content, str) else None
 
-    def _maybe_repair_degraded_summary(self) -> bool:
+    def _maybe_repair_degraded_summary(self, deadline: Optional[float] = None) -> bool:
         """Re-summarize at most one degraded node from its stored sources.
 
         Runs only after a successful compaction, never when the summary spend
         guard or circuit breaker would refuse a call, and gives up on a node
         after a bounded number of attempts. Returns True when a node was fixed.
+
+        With a threshold-sweep ``deadline`` the repair runs only when one
+        realistic call still fits before it, and its calls stop at the
+        deadline (no degraded fallback, no attempt recorded).
         """
         if not self._config.degraded_summary_repair_enabled or not self._session_id:
             return False
+        deadline_kwargs: Dict[str, Any] = {}
+        timeout_seconds = self._config.summary_timeout_ms / 1000
+        if deadline is not None:
+            min_call_seconds = self._threshold_sweep_min_call_seconds()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or remaining < min_call_seconds:
+                return False
+            try:
+                timeout_seconds = _deadline_call_timeout(
+                    timeout_seconds, deadline, min_call_seconds
+                )
+            except SummaryDeadlineExhausted:
+                return False
+            deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
         if not self._summary_spend_guard.allows():
             return False
         if not self._summary_circuit_breaker.allows(self._config.summary_model):
@@ -6847,30 +6980,38 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # condensation behind it.
             self._record_repair_attempt_safe(node.node_id, exhaust=True)
             return False
+        # A provider call is about to start: a sweep charges it to its budget.
+        self._degraded_repair_call_started = True
         try:
             if node.source_type == "nodes":
                 token_budget = max(1000, int(source_tokens * 0.40))
             else:
                 token_budget = min(max(2000, int(source_tokens * 0.20)), 12000)
-            summary_text, level = summarize_with_escalation(
-                text=text,
-                source_tokens=source_tokens,
-                token_budget=token_budget,
-                depth=node.depth,
-                model=self._config.summary_model,
-                fallback_models=self._config.summary_fallback_models,
-                circuit_breaker=self._summary_circuit_breaker,
-                spend_guard=self._summary_spend_guard,
-                timeout=self._config.summary_timeout_ms / 1000,
-                l2_budget_ratio=self._config.l2_budget_ratio,
-                l3_truncate_tokens=self._config.l3_truncate_tokens,
-                custom_instructions=self._config.custom_instructions,
-                source_provenance={
-                    "source_type": "summary_nodes" if node.source_type == "nodes" else "messages",
-                    ("node_ids" if node.source_type == "nodes" else "store_ids"): list(node.source_ids),
-                    "repair_of_node_id": node.node_id,
-                },
-            )
+            with sweep_call_scope(deadline):
+                summary_text, level = summarize_with_escalation(
+                    text=text,
+                    source_tokens=source_tokens,
+                    token_budget=token_budget,
+                    depth=node.depth,
+                    model=self._config.summary_model,
+                    fallback_models=self._config.summary_fallback_models,
+                    circuit_breaker=self._summary_circuit_breaker,
+                    spend_guard=self._summary_spend_guard,
+                    timeout=timeout_seconds,
+                    l2_budget_ratio=self._config.l2_budget_ratio,
+                    l3_truncate_tokens=self._config.l3_truncate_tokens,
+                    custom_instructions=self._config.custom_instructions,
+                    source_provenance={
+                        "source_type": "summary_nodes" if node.source_type == "nodes" else "messages",
+                        ("node_ids" if node.source_type == "nodes" else "store_ids"): list(node.source_ids),
+                        "repair_of_node_id": node.node_id,
+                    },
+                    **deadline_kwargs,
+                )
+        except (SummaryDeadlineExhausted, SummaryRoutesUnavailable) as exc:
+            # Out of sweep time or no route: not a failed repair attempt.
+            logger.info("LCM degraded-summary repair of node %d skipped: %s", node.node_id, exc)
+            return False
         except Exception as exc:
             if _is_compaction_cancellation(exc):
                 raise
@@ -6993,6 +7134,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 return passes, "summary_routes_unavailable"
             except Exception as exc:
+                if _is_compaction_cancellation(exc):
+                    raise
                 logger.warning(
                     "LCM threshold full sweep condensation stopped after %d pass(es): %s",
                     passes,
