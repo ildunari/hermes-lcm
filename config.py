@@ -325,56 +325,129 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(default: int) -> tuple[
         return default, "default"
 
 
+_CODEX_API_MODES = frozenset({
+    "codex_responses", "responses", "openai_responses", "openai-responses",
+})
+
+
 def _is_codex_provider(value: Any) -> bool:
     return str(value or "").strip().lower() == "openai-codex"
+
+
+def _is_codex_entry(entry: Any) -> bool:
+    """A provider entry that Hermes serves through its shared Codex client."""
+    if not isinstance(entry, dict):
+        return False
+    if _is_codex_provider(entry.get("provider")):
+        return True
+    for key in ("api_mode", "transport"):
+        if str(entry.get(key) or "").strip().lower() in _CODEX_API_MODES:
+            return True
+    return False
+
+
+def _runtime_main_provider() -> str:
+    """The live main provider (a mid-session ``/model`` switch), when bound."""
+    try:
+        import importlib
+
+        aux = importlib.import_module("agent.auxiliary_client")
+        runtime = aux._RUNTIME_MAIN_CONTEXT.get()
+    except Exception:
+        return ""
+    if isinstance(runtime, dict):
+        return str(runtime.get("provider") or "")
+    return ""
 
 
 def hermes_compression_route_is_openai_codex(
     summary_model: str = "",
     cfg: Optional[dict[str, Any]] = None,
+    runtime_main_provider: Optional[str] = None,
 ) -> bool:
     """Whether LCM summary calls can land on a Hermes Codex auxiliary client.
 
     Hermes shares one Codex client across auxiliary calls and closes it when
     any one call times out, which would sever concurrent sweep summaries.
-    Covers the primary route (an LCM ``provider/model`` override, the task's
-    ``auxiliary.compression`` provider or ``codex_responses`` api_mode, or an
-    ``auto`` task inheriting the main provider) and the routes Hermes falls
-    back to (the task's ``fallback_chain``, the main agent model, and for an
-    ``auto`` task the main ``fallback_providers``). Unknown shapes count as
-    not Codex.
+    Covers the primary route (an LCM ``provider/model`` override first, else
+    the task's ``auxiliary.compression`` provider or Responses api_mode, or an
+    ``auto`` task inheriting the main provider, including a live ``/model``
+    switch) and the routes Hermes falls back to (the task's
+    ``fallback_chain``, the main agent model, and for an ``auto`` task the
+    main ``fallback_providers``). Named custom providers are matched by their
+    ``api_mode``. Unknown shapes count as not Codex.
     """
-    provider, sep, _rest = (summary_model or "").strip().partition("/")
-    if sep and _is_codex_provider(provider):
-        return True
+    from .model_routing import parse_lcm_model_override
+
     if cfg is None:
         cfg = _load_hermes_config_yaml()
+    if runtime_main_provider is None:
+        runtime_main_provider = _runtime_main_provider()
     try:
         auxiliary = cfg.get("auxiliary") or {}
         task = auxiliary.get("compression") if isinstance(auxiliary, dict) else None
         task = task if isinstance(task, dict) else {}
         main = cfg.get("model") or {}
         main = main if isinstance(main, dict) else {}
+        named: dict[str, Any] = {}
+        for section in ("custom_providers", "providers"):
+            entries = cfg.get(section)
+            if isinstance(entries, dict):
+                named.update({str(k).strip().lower(): v for k, v in entries.items()})
+            elif isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("name"):
+                        named[str(entry["name"]).strip().lower()] = entry
+
+        def provider_is_codex(provider: Any) -> bool:
+            key = str(provider or "").strip().lower()
+            if key.startswith("custom:"):
+                key = key.split(":", 1)[1].strip()
+            return _is_codex_provider(key) or _is_codex_entry(named.get(key))
+
+        def entry_is_codex(entry: Any) -> bool:
+            return _is_codex_entry(entry) or (
+                isinstance(entry, dict) and provider_is_codex(entry.get("provider"))
+            )
+
+        override_provider = ""
+        if summary_model:
+            def resolvable(provider: str) -> bool:
+                if provider in named:
+                    return True
+                from .model_routing import _provider_route_is_resolvable
+
+                return _provider_route_is_resolvable(provider)
+
+            route = parse_lcm_model_override(summary_model, provider_resolver=resolvable)
+            override_provider = route.provider or ""
+            if not override_provider:
+                head, sep, _rest = summary_model.strip().partition("/")
+                if sep and _is_codex_provider(head):
+                    override_provider = head
         task_provider = str(task.get("provider") or "").strip().lower()
-        if _is_codex_provider(task_provider):
-            return True
-        if str(task.get("api_mode") or "").strip().lower() in {"codex_responses", "responses"}:
-            return True
+
+        # Primary route.
+        if override_provider:
+            if provider_is_codex(override_provider):
+                return True
+        else:
+            if provider_is_codex(task_provider) or _is_codex_entry(
+                {"api_mode": task.get("api_mode")}
+            ):
+                return True
+            if task_provider in {"", "auto"} and not task.get("base_url"):
+                if provider_is_codex(runtime_main_provider) or entry_is_codex(main):
+                    return True
+        # Fallback routes.
         chain = task.get("fallback_chain") or []
-        if isinstance(chain, list) and any(
-            isinstance(entry, dict) and _is_codex_provider(entry.get("provider"))
-            for entry in chain
-        ):
+        if isinstance(chain, list) and any(entry_is_codex(entry) for entry in chain):
             return True
-        # Last-resort aux fallback is the main agent model, for any task route.
-        if _is_codex_provider(main.get("provider")):
+        if entry_is_codex(main):
             return True
         if task_provider in {"", "auto"} and not task.get("base_url"):
             main_chain = cfg.get("fallback_providers") or []
-            if isinstance(main_chain, list) and any(
-                isinstance(entry, dict) and _is_codex_provider(entry.get("provider"))
-                for entry in main_chain
-            ):
+            if isinstance(main_chain, list) and any(entry_is_codex(e) for e in main_chain):
                 return True
         return False
     except Exception:

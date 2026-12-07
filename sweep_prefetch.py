@@ -167,6 +167,14 @@ def sweep_call_scope(
 
     cancellation = getattr(aux, "AuxiliaryExplicitCancellation", None)
     with contextlib.ExitStack() as stack:
+        protection = getattr(aux, "_aux_interrupt_protection", None)
+        outer_event = getattr(protection, "cancel_event", None)
+        if protection is not None and outer_event is not None:
+            # Hermes prefers an inherited cancel_event over cancel_check, so an
+            # outer Event would hide the composed check. Its is_set is already
+            # part of host_cancelled(); park it for the duration of the scope.
+            protection.cancel_event = None
+            stack.callback(setattr, protection, "cancel_event", outer_event)
         protect = getattr(aux, "aux_interrupt_protection", None)
         if callable(protect):
             def protection_scope() -> Any:
@@ -178,6 +186,9 @@ def sweep_call_scope(
                     return protect(True)
             _enter(stack, protection_scope)
         if deadline is not None:
+            # Belt and braces: Hermes checks the explicit cancel before the
+            # stream deadline, so with cancel_check support the cancel wins at
+            # the deadline; on older hosts this clamp is the only stop.
             _enter(stack, lambda: sweep_stream_deadline(deadline))
         try:
             yield

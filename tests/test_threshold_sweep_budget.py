@@ -17,11 +17,16 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryRoutesUnavailable,
     SummarySpendGuard,
     _deadline_call_timeout,
     summarize_with_escalation,
 )
-from hermes_lcm.sweep_prefetch import LeafSummaryPrefetcher, sweep_stream_deadline
+from hermes_lcm.sweep_prefetch import (
+    LeafSummaryPrefetcher,
+    sweep_call_scope,
+    sweep_stream_deadline,
+)
 from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
 
 
@@ -321,26 +326,29 @@ def test_freed_worker_starts_next_chunk_while_oldest_is_still_running(tmp_path, 
     )
     started = []
     lock = threading.Lock()
-    slow_release = threading.Event()
+    oldest_running = threading.Event()
+    oldest_done = threading.Event()
+    later_started_while_oldest_ran = threading.Event()
 
     def run_request(request, deadline=None, stop_check=None):
         label = request["text"].split()[1]
         with lock:
             started.append(label)
         if label == "fact-0":
-            # Hold the oldest chunk until two later chunks have started.
-            slow_release.wait(timeout=5)
-        elif len(started) >= 3:
-            slow_release.set()
+            oldest_running.set()
+            # Hold the oldest chunk until a chunk two places later has started.
+            later_started_while_oldest_ran.wait(timeout=5)
+            oldest_done.set()
+        elif label == "fact-2" and oldest_running.is_set() and not oldest_done.is_set():
+            later_started_while_oldest_ran.set()
         return _first_word_summary(request)
 
     monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
     try:
         instance.compress(_sweep_messages(6), current_tokens=10_000)
-        assert slow_release.is_set()
-        # Two workers start the first two chunks in either order; the third
-        # chunk starts while fact-0 is still held.
-        assert set(started[:2]) == {"fact-0", "fact-1"} and started[2] == "fact-2"
+        # With 2 workers, fact-2 can only run while fact-0 is held if the
+        # worker freed by fact-1 picked it up without waiting for fact-0.
+        assert later_started_while_oldest_ran.is_set()
         nodes = sorted(instance._dag.get_session_nodes("test-session"), key=lambda n: n.node_id)
         assert [n.summary for n in nodes][:3] == [
             "summary of fact-0", "summary of fact-1", "summary of fact-2",
@@ -916,18 +924,56 @@ def test_plan_drops_surplus_and_stale_entries():
     ],
 )
 def test_codex_route_detector(summary_model, cfg, expected):
-    assert hermes_compression_route_is_openai_codex(summary_model, cfg) is expected
+    assert hermes_compression_route_is_openai_codex(
+        summary_model, cfg, runtime_main_provider=""
+    ) is expected
 
 
-def test_extraction_is_skipped_when_no_sweep_call_fits_and_scoped_otherwise(tmp_path, monkeypatch):
+def test_codex_route_detector_live_model_switch_named_providers_and_override():
+    cli_proxy = {
+        "model": {"provider": "cli-proxy"},
+        "auxiliary": {"compression": {"provider": "auto"}},
+    }
+    # Live /model switch to Codex on an auto compression task.
+    assert hermes_compression_route_is_openai_codex(
+        "", cli_proxy, runtime_main_provider="openai-codex"
+    ) is True
+    # Named custom provider speaking the Responses API (alias spelling).
+    named = {
+        "model": {"provider": "cli-proxy"},
+        "auxiliary": {"compression": {"provider": "my-gw"}},
+        "custom_providers": [{"name": "my-gw", "api_mode": "openai-responses"}],
+    }
+    assert hermes_compression_route_is_openai_codex("", named, runtime_main_provider="") is True
+    # An LCM summary_model override routes away from a Codex task provider.
+    override = {
+        "model": {"provider": "cli-proxy"},
+        "auxiliary": {"compression": {"provider": "openai-codex"}},
+        "custom_providers": [{"name": "fast-gw", "api_mode": "chat_completions"}],
+    }
+    assert hermes_compression_route_is_openai_codex(
+        "fast-gw/some-model", override, runtime_main_provider=""
+    ) is False
+
+
+def test_extraction_runs_under_sweep_scope_and_is_skipped_when_no_call_fits(tmp_path, monkeypatch):
+
+    scoped = []
+    real_scope = sweep_call_scope
+
+    def recording_scope(deadline, stop_check=None):
+        scoped.append(deadline)
+        return real_scope(deadline, stop_check)
+
+    monkeypatch.setattr(engine_module, "sweep_call_scope", recording_scope)
+    calls = []
+    monkeypatch.setattr(
+        engine_module, "extract_before_compaction",
+        lambda **kwargs: calls.append(kwargs["timeout"]),
+    )
     instance = _engine(
         tmp_path, "extraction", threshold_full_sweep_min_call_seconds=0,
         extraction_enabled=True,
-    )
-    seen = []
-    monkeypatch.setattr(
-        instance, "_run_pre_compaction_extraction",
-        lambda messages, timeout_seconds=None, deadline=None: seen.append(deadline),
     )
     monkeypatch.setattr(
         instance, "_run_leaf_summary_request",
@@ -935,6 +981,107 @@ def test_extraction_is_skipped_when_no_sweep_call_fits_and_scoped_otherwise(tmp_
     )
     try:
         instance.compress(_sweep_messages(4), current_tokens=10_000)
-        assert seen and all(isinstance(value, float) for value in seen)
+        assert calls, "extraction ran"
+        assert scoped and all(isinstance(value, float) for value in scoped)
+    finally:
+        instance.shutdown()
+
+    # No call fits the remaining budget: extraction is skipped, not started.
+    calls.clear()
+    clock = {"now": 0.0}
+    monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
+    skip = _engine(
+        tmp_path, "extraction_skip", threshold_full_sweep_min_call_seconds=30.0,
+        threshold_full_sweep_max_seconds=100.0, extraction_enabled=True,
+    )
+
+    def slow_summary(request, deadline=None, stop_check=None):
+        clock["now"] += 80.0  # leaves 20s, below the 30s floor
+        return _first_word_summary(request)
+
+    monkeypatch.setattr(skip, "_run_leaf_summary_request", slow_summary)
+    try:
+        skip.compress(_sweep_messages(6), current_tokens=10_000)
+        assert len(calls) == 1  # only before the first (fitting) call
+        assert skip.get_status()["threshold_full_sweep"]["stop_reason"] == "time_budget_exhausted"
+    finally:
+        skip.shutdown()
+
+
+def test_mid_sweep_routes_unavailable_reports_partial(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def run_request(request, deadline=None, stop_check=None):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise SummaryRoutesUnavailable("summary spend guard active")
+        return _first_word_summary(request)
+
+    instance = _engine(tmp_path, "routes_mid", threshold_full_sweep_min_call_seconds=0)
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(8), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["leaf_passes"] == 2
+        assert telemetry["stop_reason"] == "summary_routes_unavailable"
+        assert telemetry["status"] == "partial"
+        assert instance._dag.count_degraded_nodes("test-session") == 0
+    finally:
+        instance.shutdown()
+
+
+def test_spend_guard_refusal_raises_routes_unavailable_only_with_deadline(monkeypatch):
+    monkeypatch.setattr(escalation_module, "_call_llm_for_summary", lambda *a, **k: "x")
+    guard = SummarySpendGuard(max_calls=1, window_seconds=600.0)
+    assert guard.try_record_call()
+    with pytest.raises(SummaryRoutesUnavailable):
+        summarize_with_escalation(
+            text="source " * 200, source_tokens=400, token_budget=100,
+            spend_guard=guard, deadline=time.monotonic() + 100, min_call_seconds=0,
+        )
+    # Without a deadline (ordinary compaction) the L3 fallback is kept.
+    _summary, level = summarize_with_escalation(
+        text="source " * 2000, source_tokens=4000, token_budget=100, spend_guard=guard,
+    )
+    assert level == 3
+
+
+def test_outer_cancel_event_does_not_hide_sweep_deadline_stop(monkeypatch):
+    fake_aux, protection = _fake_aux_with_protection(monkeypatch)
+    host_event = threading.Event()
+    protection.cancel_event = host_event
+    with pytest.raises(SummaryDeadlineExhausted):
+        with sweep_call_scope(time.monotonic() + 0.1):
+            assert getattr(protection, "cancel_event", None) is None
+            _streaming_call(protection, fake_aux.AuxiliaryExplicitCancellation, seconds=2.0)
+    assert protection.cancel_event is host_event
+    # A real host cancel is re-raised unchanged, not turned into a sweep stop.
+    host_event.set()
+    with pytest.raises(fake_aux.AuxiliaryExplicitCancellation):
+        with sweep_call_scope(time.monotonic() + 10):
+            _streaming_call(protection, fake_aux.AuxiliaryExplicitCancellation, seconds=2.0)
+
+
+def test_sequential_rescue_attempts_count_against_pass_budget(tmp_path, monkeypatch):
+    started = []
+
+    def run_request(request, deadline=None, stop_check=None):
+        started.append(request["message_count"])
+        if request["message_count"] > 1:
+            raise TimeoutError("provider read timed out")
+        return _first_word_summary(request)
+
+    instance = _engine(
+        tmp_path, "seq_rescue_budget", threshold_full_sweep_min_call_seconds=0,
+        threshold_full_sweep_max_passes=3,
+    )
+    _two_message_chunks(instance, monkeypatch)
+    monkeypatch.setattr(instance, "_run_leaf_summary_request", run_request)
+    try:
+        instance.compress(_sweep_messages(12), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert len(started) <= 3
+        assert telemetry["stop_reason"] == "pass_budget_exhausted"
+        assert telemetry["leaf_passes"] + telemetry["prefetch_wasted"] <= 3
     finally:
         instance.shutdown()

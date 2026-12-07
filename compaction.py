@@ -755,11 +755,16 @@ class CompactionMixin:
 
         prefetcher: Optional[LeafSummaryPrefetcher] = None
 
+        # Inline summary calls that started but did not become a persisted
+        # pass (failed rescue attempts), for both sequential and parallel sweeps.
+        inline_spent_calls = [0]
+
         def sweep_leaf_budget_used() -> int:
             """Leaf passes persisted plus calls submitted or spent beyond them."""
+            used = leaf_passes + inline_spent_calls[0]
             if prefetcher is None:
-                return leaf_passes
-            return leaf_passes + prefetcher.pending() + prefetcher.wasted
+                return used
+            return used + prefetcher.pending() + prefetcher.wasted
 
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         sweep_target_tokens = max(
@@ -1168,6 +1173,7 @@ class CompactionMixin:
                         summary_kwargs["deadline"] = sweep_deadline
                     prefetched_result = None
                     rescue_chunk = summary_input_chunk
+                    prefetch_attempts = 0
                     if prefetched_summary is not None and prefetcher is not None:
                         try:
                             (
@@ -1179,42 +1185,58 @@ class CompactionMixin:
                                 summary_input_chunk,
                                 deadline=sweep_deadline,
                             )
+                        except SummaryRoutesUnavailable:
+                            # Refused before any request: nothing was spent.
+                            raise
                         except BaseException:
                             # The taken call started (or may have) and produced
                             # no persisted pass.
                             prefetcher.wasted += 1
                             raise
-                        if prefetched_result is None:
-                            if prefetch_attempts:
-                                # The failed prefetched call was spent.
-                                prefetcher.wasted += 1
-                            remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
-                            if remaining_calls <= 0:
-                                raise _SweepPassBudgetExhausted()
-                            # Inline rescue may not start more calls than the
-                            # budget has left, nor more than 3 attempts in all.
-                            summary_kwargs["max_attempts"] = min(
-                                3 - prefetch_attempts, remaining_calls
-                            )
+                        if prefetched_result is None and prefetch_attempts:
+                            # The failed prefetched call was spent.
+                            prefetcher.wasted += 1
+                    attempt_cap = None
+                    if prefetched_result is None and threshold_full_sweep_active:
+                        remaining_calls = max_leaf_passes - sweep_leaf_budget_used()
+                        if remaining_calls <= 0:
+                            raise _SweepPassBudgetExhausted()
+                        # Inline rescue may not start more calls than the
+                        # budget has left, nor more than 3 attempts in all.
+                        attempt_cap = min(
+                            3 - (prefetch_attempts if prefetched_summary is not None else 0),
+                            remaining_calls,
+                        )
                     if prefetched_result is not None:
                         compacted_chunk = summary_input_chunk
                         source_tokens = count_messages_tokens(summary_input_chunk)
                         summary_text, _level = prefetched_result
                         _rescue_attempts = 1
                     else:
-                        (
-                            compacted_chunk,
-                            source_tokens,
-                            summary_text,
-                            _level,
-                            _rescue_attempts,
-                        ) = self._summarize_leaf_chunk_with_rescue(
-                            rescue_chunk,
-                            **summary_kwargs,
+                        started_before = getattr(self, "_leaf_summary_calls_started", 0)
+                        self._leaf_rescue_attempt_cap = attempt_cap
+                        try:
+                            (
+                                compacted_chunk,
+                                source_tokens,
+                                summary_text,
+                                _level,
+                                _rescue_attempts,
+                            ) = self._summarize_leaf_chunk_with_rescue(
+                                rescue_chunk,
+                                **summary_kwargs,
+                            )
+                        except BaseException:
+                            inline_spent_calls[0] += (
+                                getattr(self, "_leaf_summary_calls_started", 0) - started_before
+                            )
+                            raise
+                        finally:
+                            self._leaf_rescue_attempt_cap = None
+                        # Started attempts before the one that persists.
+                        inline_spent_calls[0] += max(
+                            0, getattr(self, "_leaf_summary_calls_started", 0) - started_before - 1
                         )
-                        if prefetcher is not None and _rescue_attempts > 1:
-                            # Failed inline attempts before the one that persists.
-                            prefetcher.wasted += _rescue_attempts - 1
                 except _SweepPassBudgetExhausted:
                     sweep_stop_reason = "pass_budget_exhausted"
                     noop_reason = "threshold full sweep pass budget exhausted"
@@ -1246,6 +1268,20 @@ class CompactionMixin:
                     )
                     break
                 except Exception as exc:
+                    if (
+                        threshold_full_sweep_active
+                        and leaf_compacted_this_turn
+                        and sweep_leaf_budget_used() >= max_leaf_passes
+                    ):
+                        # The rescue was cut short by the call budget.
+                        sweep_stop_reason = "pass_budget_exhausted"
+                        logger.info(
+                            "LCM threshold full sweep used its call budget after %d leaf "
+                            "pass(es); last attempt failed: %s",
+                            leaf_passes,
+                            exc,
+                        )
+                        break
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
                         logger.warning(
@@ -1361,7 +1397,9 @@ class CompactionMixin:
             # may start during condensation or assembly, and its counters
             # must be final before telemetry and the condensation budget.
             self._close_threshold_sweep_prefetcher()
-        sweep_spent_calls = prefetcher.wasted if prefetcher is not None else 0
+        sweep_spent_calls = inline_spent_calls[0] + (
+            prefetcher.wasted if prefetcher is not None else 0
+        )
         if (
             threshold_full_sweep_active
             and not sweep_raw_drained
@@ -1554,6 +1592,7 @@ class CompactionMixin:
                 "condensation_error",
                 "condensation_no_progress",
                 "no_same_depth_condensation_group",
+                "summary_routes_unavailable",
             }
             self._last_threshold_full_sweep = {
                 "status": "partial" if final_stop_reason in partial_stop_reasons else "completed",

@@ -782,6 +782,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
+        # Leaf summary attempts started through the rescue loop (budget accounting).
+        self._leaf_summary_calls_started = 0
+        self._leaf_rescue_attempt_cap: Optional[int] = None
         self._last_threshold_full_sweep: dict[str, Any] = {
             "status": "never_run",
             "leaf_passes": 0,
@@ -2073,6 +2076,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
         max_attempts = max(1, int(max_attempts))
+        cap = getattr(self, "_leaf_rescue_attempt_cap", None)
+        if cap is not None:
+            # A threshold sweep caps rescue attempts to its remaining call budget.
+            max_attempts = max(1, min(max_attempts, int(cap)))
         attempt_number = 0
 
         while attempt_chunk and attempt_number < max_attempts:
@@ -2082,11 +2089,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
             try:
                 summary_text, level = self._run_leaf_summary_request(request, deadline=deadline)
+                self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except (SummaryDeadlineExhausted, SummaryRoutesUnavailable):
                 # Out of budget or no route: a smaller chunk would not help.
+                # (A call cut off mid-stream at the deadline is not counted;
+                # the sweep stops right after it.)
                 raise
             except Exception as exc:
+                self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
