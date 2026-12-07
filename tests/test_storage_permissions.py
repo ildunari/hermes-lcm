@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -606,3 +608,183 @@ def test_timestamped_backup_flush_failure_leaves_no_empty_artifact(tmp_path, mon
         assert list(backup_dir.glob("*.sqlite3")) == []
     finally:
         store.close()
+
+
+def test_restricting_private_artifacts_keeps_this_process_sqlite_locks(tmp_path):
+    """Re-opening a store must not drop POSIX locks held by live connections.
+
+    fcntl locks belong to the process: closing *any* descriptor for the inode
+    releases every lock this process holds on it. If the permission helper
+    opens and closes an already-private lcm.db or -shm, another process's
+    connection believes it is the last one, checkpoints and unlinks the WAL
+    while this process keeps writing to the orphan, which corrupts the DB.
+    """
+    import subprocess
+    import sys
+    import textwrap
+
+    db_dir = tmp_path / "locks"
+    db_dir.mkdir(mode=0o700)
+    db_path = db_dir / "lcm.db"
+    wal_path = db_path.with_name(db_path.name + "-wal")
+
+    holder = MessageStore(db_path)
+    try:
+        holder.append("lock-holder", {"role": "user", "content": "held by a live connection"})
+        holder.commit()
+        assert wal_path.exists()
+        _assert_private_sqlite_artifacts(db_path)
+
+        # A second store in the same process runs the permission helper again
+        # on artifacts that are already private.
+        second = MessageStore(db_path)
+        second.close()
+
+        # Another process opens and closes a connection. With this process's
+        # locks intact it is not the last connection, so the WAL must survive.
+        script = textwrap.dedent(
+            """
+            import sqlite3, sys
+            conn = sqlite3.connect(sys.argv[1])
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("SELECT count(*) FROM messages").fetchone()
+            conn.close()
+            """
+        )
+        subprocess.run([sys.executable, "-c", script, str(db_path)], check=True)
+        assert wal_path.exists(), "another process deleted the WAL: our locks were dropped"
+
+        holder.append("lock-holder", {"role": "user", "content": "written after the probe"})
+        holder.commit()
+    finally:
+        holder.close()
+
+    check = sqlite3.connect(db_path)
+    try:
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert check.execute("SELECT count(*) FROM messages").fetchone()[0] == 2
+    finally:
+        check.close()
+
+
+def test_already_private_sqlite_artifacts_are_not_reopened(tmp_path, monkeypatch):
+    db_dir = tmp_path / "private"
+    db_dir.mkdir(mode=0o700)
+    db_path = db_dir / "lcm.db"
+    _seed_searchable_store(db_path)
+    _assert_private_sqlite_artifacts(db_path)
+
+    opened: list[str] = []
+    real_open = os.open
+
+    def recording_open(path, flags, *args, **kwargs):
+        name = os.fsdecode(path)
+        if Path(name).name.startswith("lcm.db"):
+            opened.append(Path(name).name)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_util_module.os, "open", recording_open)
+    sqlite_util_module._restrict_existing_sqlite_artifacts(db_path)
+    sqlite_util_module._prepare_private_sqlite_file(db_path)
+    assert opened == []
+
+
+# Carried from the fork's pre-#693 lock fix (3eb03ad): exercise every
+# permission entry point (not just _restrict_existing_sqlite_artifacts) while a
+# live WAL connection is open, and prove another process's close cannot unlink
+# the live -wal/-shm.
+
+
+def _hold_wal_connection(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE held (value TEXT)")
+    conn.execute("INSERT INTO held VALUES ('held')")
+    conn.commit()
+    assert conn.execute("SELECT count(*) FROM held").fetchone()[0] == 1
+    return conn
+
+
+def _run_permission_helper(helper: str, db_path: Path) -> MessageStore | None:
+    if helper == "prepare":
+        sqlite_util_module._prepare_private_sqlite_file(db_path)
+    elif helper == "restrict":
+        sqlite_util_module._restrict_existing_sqlite_artifacts(db_path)
+    else:
+        return MessageStore(db_path)
+    return None
+
+
+def _assert_wal_survives_other_process_close(db_path: Path, held: sqlite3.Connection) -> None:
+    sidecars = [db_path.with_name(db_path.name + suffix) for suffix in ("-wal", "-shm")]
+    before = [os.stat(sidecar).st_ino for sidecar in sidecars]
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[1])\n"
+            "conn.execute(\"INSERT INTO held VALUES ('other process')\")\n"
+            "conn.commit()\n"
+            "conn.close()\n",
+            str(db_path),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+    assert [sidecar.exists() for sidecar in sidecars] == [True, True]
+    assert [os.stat(sidecar).st_ino for sidecar in sidecars] == before
+    held.execute("INSERT INTO held VALUES ('held again')")
+    held.commit()
+    fresh = sqlite3.connect(db_path)
+    try:
+        assert fresh.execute("SELECT count(*) FROM held").fetchone()[0] == 3
+        assert fresh.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    finally:
+        fresh.close()
+
+
+@pytest.mark.parametrize("helper", ["prepare", "restrict", "message_store"])
+def test_permission_helpers_keep_sqlite_locks_on_private_database(tmp_path, helper):
+    db_path = tmp_path / "lcm.db"
+    with _process_umask(0o077):
+        held = _hold_wal_connection(db_path)
+    store = None
+    try:
+        store = _run_permission_helper(helper, db_path)
+
+        _assert_private_sqlite_artifacts(db_path)
+        _assert_wal_survives_other_process_close(db_path, held)
+    finally:
+        if store is not None:
+            store.close()
+        held.close()
+
+
+@pytest.mark.skipif(
+    not (hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd")),
+    reason="tightening without a lock-releasing close requires O_PATH and /proc/self/fd",
+)
+@pytest.mark.parametrize("helper", ["prepare", "restrict", "message_store"])
+def test_permission_helpers_tighten_loose_database_without_releasing_sqlite_locks(
+    tmp_path,
+    helper,
+):
+    db_path = tmp_path / "lcm.db"
+    with _process_umask(0o022):
+        held = _hold_wal_connection(db_path)
+    store = None
+    try:
+        for artifact in _sqlite_artifacts(db_path):
+            if artifact.exists():
+                artifact.chmod(0o644)
+
+        store = _run_permission_helper(helper, db_path)
+
+        _assert_private_sqlite_artifacts(db_path)
+        _assert_wal_survives_other_process_close(db_path, held)
+    finally:
+        if store is not None:
+            store.close()
+        held.close()
