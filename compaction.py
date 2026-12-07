@@ -577,6 +577,9 @@ class CompactionMixin:
         had_previous_check = hasattr(context, "cancel_check")
         previous_check = getattr(context, "cancel_check", None)
         context.cancel_check = getattr(self, "_compression_cancelled_check", None)
+        # The sweep's wall-time budget starts here, so a slow ingest or a wait
+        # for the run lock is charged to it rather than added on top.
+        entry_monotonic = time.monotonic()
         acquired = False
         try:
             while not acquired:
@@ -585,6 +588,7 @@ class CompactionMixin:
             try:
                 self._check_compaction_cancelled()
                 self._compress_boundary_marker = None
+                self._compress_entry_monotonic = entry_monotonic
                 result = self._compress_impl(
                     messages,
                     current_tokens=current_tokens,
@@ -719,6 +723,13 @@ class CompactionMixin:
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
         _compress_started = time.perf_counter()
+        entry_clock = getattr(self, "_compress_entry_monotonic", None)
+        self._compress_entry_monotonic = None
+        sweep_clock_start = (
+            float(entry_clock)
+            if isinstance(entry_clock, (int, float)) and entry_clock <= time.monotonic()
+            else time.monotonic()
+        )
 
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
@@ -841,7 +852,7 @@ class CompactionMixin:
         sweep_active_target = max(0, _sweep_setting(
             self._config, "threshold_full_sweep_target_tokens", 0, int
         ))
-        sweep_deadline = time.monotonic() + sweep_max_seconds
+        sweep_deadline = sweep_clock_start + sweep_max_seconds
 
         def sweep_call_fits() -> bool:
             remaining = sweep_deadline - time.monotonic()

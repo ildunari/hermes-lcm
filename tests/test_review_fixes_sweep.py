@@ -237,3 +237,36 @@ def test_inline_rescue_shares_the_parallelism_limit_with_workers(tmp_path):
         assert active["peak"] <= 2, active
     finally:
         instance.shutdown()
+
+
+# -- 6. the sweep budget starts at compress() entry ---------------------------------
+
+
+def test_slow_ingest_is_charged_to_the_sweep_budget(tmp_path, monkeypatch):
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(compaction_module.time, "monotonic", lambda: clock["now"])
+    instance = _engine(
+        tmp_path, "slow_ingest", threshold_full_sweep_max_seconds=100.0,
+        threshold_full_sweep_min_call_seconds=30.0, threshold_full_sweep_max_passes=40,
+    )
+    real_ingest = instance._ingest_messages
+
+    def slow_ingest(messages):
+        clock["now"] += 80.0  # leaves 20s of a 100s budget: below the 30s floor
+        return real_ingest(messages)
+
+    calls = []
+    monkeypatch.setattr(instance, "_ingest_messages", slow_ingest)
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: calls.append(deadline)
+        or _first_word_summary(request),
+    )
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert calls == []
+        assert telemetry["stop_reason"] == "time_budget_exhausted"
+    finally:
+        instance.shutdown()
+
