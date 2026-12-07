@@ -6812,15 +6812,33 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         payload_content = payload.get("content")
         return payload_content if isinstance(payload_content, str) else None
 
-    def _maybe_repair_degraded_summary(self) -> bool:
+    def _maybe_repair_degraded_summary(self, deadline: Optional[float] = None) -> bool:
         """Re-summarize at most one degraded node from its stored sources.
 
         Runs only after a successful compaction, never when the summary spend
         guard or circuit breaker would refuse a call, and gives up on a node
         after a bounded number of attempts. Returns True when a node was fixed.
+
+        With a threshold-sweep ``deadline`` the repair runs only when one
+        realistic call still fits before it, and its calls stop at the
+        deadline (no degraded fallback, no attempt recorded).
         """
         if not self._config.degraded_summary_repair_enabled or not self._session_id:
             return False
+        deadline_kwargs: Dict[str, Any] = {}
+        timeout_seconds = self._config.summary_timeout_ms / 1000
+        if deadline is not None:
+            min_call_seconds = self._threshold_sweep_min_call_seconds()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or remaining < min_call_seconds:
+                return False
+            try:
+                timeout_seconds = _deadline_call_timeout(
+                    timeout_seconds, deadline, min_call_seconds
+                )
+            except SummaryDeadlineExhausted:
+                return False
+            deadline_kwargs = {"deadline": deadline, "min_call_seconds": min_call_seconds}
         if not self._summary_spend_guard.allows():
             return False
         if not self._summary_circuit_breaker.allows(self._config.summary_model):
@@ -6847,30 +6865,38 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # condensation behind it.
             self._record_repair_attempt_safe(node.node_id, exhaust=True)
             return False
+        # A provider call is about to start: a sweep charges it to its budget.
+        self._degraded_repair_call_started = True
         try:
             if node.source_type == "nodes":
                 token_budget = max(1000, int(source_tokens * 0.40))
             else:
                 token_budget = min(max(2000, int(source_tokens * 0.20)), 12000)
-            summary_text, level = summarize_with_escalation(
-                text=text,
-                source_tokens=source_tokens,
-                token_budget=token_budget,
-                depth=node.depth,
-                model=self._config.summary_model,
-                fallback_models=self._config.summary_fallback_models,
-                circuit_breaker=self._summary_circuit_breaker,
-                spend_guard=self._summary_spend_guard,
-                timeout=self._config.summary_timeout_ms / 1000,
-                l2_budget_ratio=self._config.l2_budget_ratio,
-                l3_truncate_tokens=self._config.l3_truncate_tokens,
-                custom_instructions=self._config.custom_instructions,
-                source_provenance={
-                    "source_type": "summary_nodes" if node.source_type == "nodes" else "messages",
-                    ("node_ids" if node.source_type == "nodes" else "store_ids"): list(node.source_ids),
-                    "repair_of_node_id": node.node_id,
-                },
-            )
+            with sweep_call_scope(deadline):
+                summary_text, level = summarize_with_escalation(
+                    text=text,
+                    source_tokens=source_tokens,
+                    token_budget=token_budget,
+                    depth=node.depth,
+                    model=self._config.summary_model,
+                    fallback_models=self._config.summary_fallback_models,
+                    circuit_breaker=self._summary_circuit_breaker,
+                    spend_guard=self._summary_spend_guard,
+                    timeout=timeout_seconds,
+                    l2_budget_ratio=self._config.l2_budget_ratio,
+                    l3_truncate_tokens=self._config.l3_truncate_tokens,
+                    custom_instructions=self._config.custom_instructions,
+                    source_provenance={
+                        "source_type": "summary_nodes" if node.source_type == "nodes" else "messages",
+                        ("node_ids" if node.source_type == "nodes" else "store_ids"): list(node.source_ids),
+                        "repair_of_node_id": node.node_id,
+                    },
+                    **deadline_kwargs,
+                )
+        except (SummaryDeadlineExhausted, SummaryRoutesUnavailable) as exc:
+            # Out of sweep time or no route: not a failed repair attempt.
+            logger.info("LCM degraded-summary repair of node %d skipped: %s", node.node_id, exc)
+            return False
         except Exception as exc:
             if _is_compaction_cancellation(exc):
                 raise

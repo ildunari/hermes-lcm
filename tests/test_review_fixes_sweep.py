@@ -8,7 +8,7 @@ import time
 import pytest
 
 import hermes_lcm.compaction as compaction_module
-from hermes_lcm.tokens import count_message_tokens
+from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
 
 from .test_threshold_sweep_budget import (
     _engine,
@@ -301,5 +301,122 @@ def test_codex_fallback_summary_route_forces_sequential_sweep(tmp_path, monkeypa
         assert "openai-codex/gpt-5.5" in seen_models
         assert telemetry["parallelism"] == 1
         assert not any(name.startswith("lcm-sweep-leaf") for name in names)
+    finally:
+        instance.shutdown()
+
+
+# -- 3. target-token sweep still condenses and repairs ------------------------------
+
+
+def test_active_target_sweep_condenses_oversized_summary_frontier(tmp_path, monkeypatch):
+    messages = _sweep_messages(12, words=200)
+    total = count_messages_tokens(messages)
+    instance = _engine(
+        tmp_path, "target_condense", threshold_full_sweep_target_tokens=total // 2,
+        threshold_full_sweep_min_call_seconds=0, threshold_full_sweep_max_passes=40,
+        summary_prefix_target_tokens=1,
+    )
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: ("leaf summary " * 20, 1),
+    )
+    condensed = []
+
+    def fake_condensation(*, target_tokens, pass_budget, deadline, focus_topic=None):
+        condensed.append((target_tokens, pass_budget, deadline))
+        return 1, "summary_prefix_target_reached"
+
+    monkeypatch.setattr(instance, "_run_threshold_sweep_condensation", fake_condensation)
+    try:
+        instance.compress(messages, current_tokens=total)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["stop_reason"] == "active_target_reached"
+        assert condensed, "condensation never ran after the active target was reached"
+        assert condensed[0][1] == 40 - telemetry["leaf_passes"]
+        assert telemetry["condensation_passes"] == 1
+    finally:
+        instance.shutdown()
+
+
+def test_threshold_sweep_runs_one_deadline_safe_degraded_repair(tmp_path, monkeypatch):
+    instance = _engine(
+        tmp_path, "sweep_repair", threshold_full_sweep_min_call_seconds=0,
+        threshold_full_sweep_max_passes=40,
+    )
+    repairs = []
+
+    def fake_repair(deadline=None):
+        repairs.append(deadline)
+        instance._degraded_repair_call_started = True
+        return True
+
+    monkeypatch.setattr(instance, "_maybe_repair_degraded_summary", fake_repair)
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: _first_word_summary(request),
+    )
+    budgets = []
+    monkeypatch.setattr(
+        instance, "_run_threshold_sweep_condensation",
+        lambda *, target_tokens, pass_budget, deadline, focus_topic=None: (
+            budgets.append(pass_budget) or (0, "summary_prefix_target_reached")
+        ),
+    )
+    try:
+        instance.compress(_sweep_messages(6), current_tokens=10_000)
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert len(repairs) == 1
+        assert isinstance(repairs[0], float)  # bound to the sweep deadline
+        # The repair call is charged to the shared pass budget.
+        assert budgets == [40 - telemetry["leaf_passes"] - 1]
+    finally:
+        instance.shutdown()
+
+
+def test_degraded_repair_refuses_when_no_call_fits_the_deadline(tmp_path, monkeypatch):
+    import hermes_lcm.engine as engine_module
+
+    instance = _engine(tmp_path, "repair_deadline", threshold_full_sweep_min_call_seconds=30.0)
+    instance._config.degraded_summary_repair_enabled = True
+    calls = []
+    monkeypatch.setattr(
+        engine_module, "summarize_with_escalation", lambda **kw: calls.append(kw) or ("x", 1)
+    )
+    monkeypatch.setattr(instance._dag, "next_degraded_node", lambda session_id: object())
+    try:
+        assert instance._maybe_repair_degraded_summary(deadline=time.monotonic() + 5.0) is False
+        assert calls == []
+    finally:
+        instance.shutdown()
+
+
+def test_no_leaf_sweep_condenses_oversized_summary_prefix(tmp_path, monkeypatch):
+    """Sol: nothing raw left, summary prefix over target -> the sweep used to no-op."""
+    instance = _engine(
+        tmp_path, "no_leaf_condense", threshold_full_sweep_min_call_seconds=0,
+        threshold_full_sweep_max_passes=40,
+    )
+    monkeypatch.setattr(
+        instance, "_run_leaf_summary_request",
+        lambda request, deadline=None, stop_check=None: _first_word_summary(request),
+    )
+    messages = _sweep_messages(6)
+    try:
+        compacted = instance.compress(messages, current_tokens=10_000)
+        frontier_tokens = instance._summary_frontier_tokens()
+        assert frontier_tokens > 0
+        instance._config.summary_prefix_target_tokens = 1
+        condensed = []
+        monkeypatch.setattr(
+            instance, "_run_threshold_sweep_condensation",
+            lambda *, target_tokens, pass_budget, deadline, focus_topic=None: (
+                condensed.append(target_tokens) or (1, "summary_prefix_target_reached")
+            ),
+        )
+        instance.compress(compacted, current_tokens=10_000)
+        assert condensed == [1]
+        telemetry = instance.get_status()["threshold_full_sweep"]
+        assert telemetry["condensation_passes"] == 1
+        assert instance.get_status()["last_compression_status"] == "compacted"
     finally:
         instance.shutdown()

@@ -563,6 +563,51 @@ class CompactionMixin:
                 models.append(fallback)
         return any(hermes_compression_route_is_openai_codex(model) for model in models)
 
+    def _run_threshold_sweep_maintenance(
+        self,
+        *,
+        target_tokens: int,
+        pass_budget: int,
+        deadline: float,
+        focus_topic: Optional[str],
+        allow_repair: bool,
+        stop_reason: str,
+    ) -> tuple[int, str]:
+        """Bounded post-leaf work of a threshold sweep: one repair, then condensation.
+
+        At most one degraded-node repair runs, only while a summary call still
+        fits before ``deadline`` and the pass budget has room; it goes first so
+        a repairable node is fixed before condensation folds it into a parent.
+        Condensation then runs only while the summary frontier exceeds
+        ``target_tokens``. Returns ``(condensation_passes, stop_reason)``; an
+        ``active_target_reached`` stop is kept unless condensation itself was
+        cut short.
+        """
+        if allow_repair and pass_budget > 0:
+            self._degraded_repair_call_started = False
+            self._maybe_repair_degraded_summary(deadline=deadline)
+            if getattr(self, "_degraded_repair_call_started", False):
+                pass_budget -= 1
+            self._degraded_repair_call_started = False
+        if stop_reason == "active_target_reached":
+            if self._summary_frontier_tokens() <= target_tokens:
+                return 0, stop_reason
+            passes, condensation_stop = self._run_threshold_sweep_condensation(
+                target_tokens=target_tokens,
+                pass_budget=max(0, pass_budget),
+                deadline=deadline,
+                focus_topic=focus_topic,
+            )
+            if condensation_stop == "summary_prefix_target_reached":
+                return passes, stop_reason
+            return passes, condensation_stop
+        return self._run_threshold_sweep_condensation(
+            target_tokens=target_tokens,
+            pass_budget=max(0, pass_budget),
+            deadline=deadline,
+            focus_topic=focus_topic,
+        )
+
     def _check_compaction_cancelled(self) -> None:
         """Reject cancelled or superseded work before publishing derived state.
 
@@ -1021,6 +1066,9 @@ class CompactionMixin:
                 fresh_tail_start = self._fresh_tail_start(pressure_messages)
                 if fresh_tail_start <= leading_anchor_count:
                     noop_reason = "selected leaf chunk lacks raw store lineage"
+                    if threshold_full_sweep_active:
+                        # Only replayed summaries were left: nothing raw to sweep.
+                        sweep_raw_drained = True
                     break
 
             if candidate_start < fresh_tail_start:
@@ -1106,6 +1154,8 @@ class CompactionMixin:
                             dependent_reply_message_ids.add(id(tail_msg))
                 if dropped_ignored_backlog and fresh_tail_start <= leading_anchor_count:
                     noop_reason = "selected leaf chunk lacks raw store lineage"
+                    if threshold_full_sweep_active:
+                        sweep_raw_drained = True
                     break
 
             # Auto-derive focus topic from the post-filter compaction view when
@@ -1606,7 +1656,28 @@ class CompactionMixin:
         ):
             sweep_stop_reason = "pass_budget_exhausted"
 
-        if not leaf_compacted_this_turn:
+        condensation_passes = 0
+        sweep_condensed_without_leaf = False
+        if (
+            threshold_full_sweep_active
+            and not leaf_compacted_this_turn
+            and sweep_raw_drained
+            and self._summary_frontier_tokens() > sweep_target_tokens
+        ):
+            # Nothing raw is eligible but an earlier partial sweep left the
+            # summary prefix over its target: condense it within this sweep's
+            # remaining budget instead of returning a no-op.
+            condensation_passes, sweep_stop_reason = self._run_threshold_sweep_maintenance(
+                target_tokens=sweep_target_tokens,
+                pass_budget=max(0, sweep_max_passes - leaf_passes - sweep_spent_calls),
+                deadline=sweep_deadline,
+                focus_topic=focus_topic,
+                allow_repair=True,
+                stop_reason=sweep_stop_reason,
+            )
+            sweep_condensed_without_leaf = condensation_passes > 0
+
+        if not leaf_compacted_this_turn and not sweep_condensed_without_leaf:
             self._refresh_raw_backlog_debt(
                 working_messages,
                 observed_tokens=observed_prompt_tokens,
@@ -1686,10 +1757,10 @@ class CompactionMixin:
                 return self._preserve_session_end_noop_view(messages, sanitized_messages)
             return sanitized_messages
 
-        # Step 6: Check if condensation is needed. A threshold full sweep only
-        # condenses after the eligible raw prefix has been drained, and shares
-        # the same total pass/deadline budget as its leaf work.
-        condensation_passes = 0
+        # Step 6: Check if condensation is needed. A threshold full sweep
+        # condenses once the eligible raw prefix has been drained or its
+        # active-token target was reached, and shares the same total
+        # pass/deadline budget as its leaf work.
         if not force_overflow and not threshold_full_sweep_active and not leaf_l3_this_call:
             # Bounded opportunistic repair of an earlier deterministic-fallback
             # node, now that the summarizer just succeeded. It runs before
@@ -1698,18 +1769,16 @@ class CompactionMixin:
             # attempt) when this call's own leaf pass fell back to L3.
             self._maybe_repair_degraded_summary()
         if threshold_full_sweep_active:
-            if sweep_raw_drained:
-                remaining_passes = max(
-                    0,
-                    sweep_max_passes - leaf_passes - sweep_spent_calls,
-                )
-                condensation_passes, sweep_stop_reason = (
-                    self._run_threshold_sweep_condensation(
-                        target_tokens=sweep_target_tokens,
-                        pass_budget=remaining_passes,
-                        deadline=sweep_deadline,
-                        focus_topic=focus_topic,
-                    )
+            if sweep_condensed_without_leaf:
+                pass
+            elif sweep_raw_drained or sweep_stop_reason == "active_target_reached":
+                condensation_passes, sweep_stop_reason = self._run_threshold_sweep_maintenance(
+                    target_tokens=sweep_target_tokens,
+                    pass_budget=max(0, sweep_max_passes - leaf_passes - sweep_spent_calls),
+                    deadline=sweep_deadline,
+                    focus_topic=focus_topic,
+                    allow_repair=not leaf_l3_this_call,
+                    stop_reason=sweep_stop_reason,
                 )
         else:
             self._maybe_condense(
