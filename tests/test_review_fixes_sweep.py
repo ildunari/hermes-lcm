@@ -420,3 +420,153 @@ def test_no_leaf_sweep_condenses_oversized_summary_prefix(tmp_path, monkeypatch)
         assert instance.get_status()["last_compression_status"] == "compacted"
     finally:
         instance.shutdown()
+
+
+# -- 5. host idle / cache-expiry compaction below threshold ---------------------------
+
+
+def _idle_engine(tmp_path, name, **overrides):
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine import LCMEngine
+
+    settings = {
+        "fresh_tail_count": 2,
+        "leaf_chunk_tokens": 1,
+        "database_path": str(tmp_path / f"{name}.db"),
+    }
+    settings.update(overrides)
+    instance = LCMEngine(config=LCMConfig(**settings))
+    instance.on_session_start("idle-session", platform="cli", context_length=200_000)
+    instance.threshold_tokens = 100_000
+    return instance
+
+
+def _idle_messages(count):
+    return [{"role": "system", "content": "system"}] + [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"idle-{i} " + "word " * 30}
+        for i in range(count)
+    ] + [
+        {"role": "user", "content": "fresh request"},
+        {"role": "assistant", "content": "fresh answer"},
+    ]
+
+
+def test_compress_signature_accepts_optional_trigger():
+    import inspect
+
+    from hermes_lcm.engine import LCMEngine
+
+    params = inspect.signature(LCMEngine.compress).parameters
+    assert "trigger" in params and params["trigger"].default is None
+    for name in ("current_tokens", "focus_topic", "force"):
+        assert name in params
+
+
+def test_idle_trigger_compacts_below_threshold_with_bounded_passes(tmp_path, monkeypatch):
+    import hermes_lcm.engine as engine_module
+
+    instance = _idle_engine(tmp_path, "idle_trigger")
+    calls = []
+    monkeypatch.setattr(
+        engine_module, "summarize_with_escalation",
+        lambda **kw: calls.append(kw) or ("idle summary", 1),
+    )
+    messages = _idle_messages(12)
+    try:
+        # Below threshold without a trigger: the threshold gate keeps it a no-op.
+        out = instance.compress(messages, current_tokens=20_000)
+        assert out == messages and calls == []
+        assert instance.last_compression_rough_tokens == 0
+
+        out = instance.compress(messages, current_tokens=20_000, trigger="idle")
+        assert instance.get_status()["last_compression_status"] == "compacted"
+        assert len(out) < len(messages)
+        leaf_calls = [c for c in calls if not c.get("source_provenance", {}).get("node_ids")]
+        # Bounded by the normal leaf pass limit (dynamic chunking: 4), not a sweep.
+        assert 1 <= len(leaf_calls) <= 4
+        assert instance.last_compression_rough_tokens == count_messages_tokens(out)
+    finally:
+        instance.shutdown()
+
+
+def test_second_idle_fire_with_no_new_messages_is_a_noop(tmp_path, monkeypatch):
+    import hermes_lcm.engine as engine_module
+
+    # Fixed small chunks: the bounded idle pass leaves raw backlog behind,
+    # exactly the "compacted but still above the floor" session.
+    instance = _idle_engine(
+        tmp_path, "idle_twice", leaf_chunk_tokens=40, dynamic_leaf_chunk_max=40,
+        dynamic_leaf_chunk_enabled=True,
+    )
+    instance.threshold_tokens = 100_000
+    calls = []
+    monkeypatch.setattr(
+        engine_module, "summarize_with_escalation",
+        lambda **kw: calls.append(kw) or ("idle summary", 1),
+    )
+    try:
+        out = instance.compress(_idle_messages(30), current_tokens=20_000, trigger="idle")
+        assert instance.get_status()["last_compression_status"] == "compacted"
+        first_calls = len(calls)
+        baseline = instance.last_compression_rough_tokens
+        assert baseline > 0
+        # Same context, next idle window: nothing new to summarize.
+        again = instance.compress(out, current_tokens=baseline, trigger="cache_expiry")
+        assert len(calls) == first_calls
+        assert instance.get_status()["last_compression_status"] in {"noop", "sanitized"}
+        assert len(again) == len(out)
+        assert instance.last_compression_rough_tokens == baseline
+    finally:
+        instance.shutdown()
+
+
+def test_idle_trigger_read_from_host_attempt_seed(tmp_path, monkeypatch):
+    """Hermes does not pass ``trigger`` as a kwarg; it seeds the engine before dispatch."""
+    import hermes_lcm.engine as engine_module
+
+    instance = _idle_engine(tmp_path, "idle_seed")
+    calls = []
+    monkeypatch.setattr(
+        engine_module, "summarize_with_escalation",
+        lambda **kw: calls.append(kw) or ("idle summary", 1),
+    )
+    messages = _idle_messages(12)
+    try:
+        instance._compression_telemetry_seed = {"attempt_id": "a1", "trigger_source": "idle"}
+        instance.compress(messages, current_tokens=20_000)
+        assert calls, "a seeded idle attempt must compact below threshold"
+        # The same (stale) seed object must not widen a later compaction.
+        calls.clear()
+        fresh = _idle_engine(tmp_path, "idle_seed_stale")
+        try:
+            seed = {"attempt_id": "a2", "trigger_source": "idle"}
+            fresh._compression_telemetry_seed = seed
+            fresh._consumed_compression_seed = seed
+            monkeypatch.setattr(
+                engine_module, "summarize_with_escalation",
+                lambda **kw: calls.append(kw) or ("x", 1),
+            )
+            fresh.compress(_idle_messages(12), current_tokens=20_000)
+            assert calls == []
+        finally:
+            fresh.shutdown()
+    finally:
+        instance.shutdown()
+
+
+def test_last_compression_rough_tokens_survives_engine_rebuild(tmp_path, monkeypatch):
+    import hermes_lcm.engine as engine_module
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **kw: ("s", 1))
+    first = _idle_engine(tmp_path, "idle_rebuild")
+    try:
+        first.compress(_idle_messages(12), current_tokens=20_000, trigger="idle")
+        baseline = first.last_compression_rough_tokens
+        assert baseline > 0
+    finally:
+        first.shutdown()
+    rebuilt = _idle_engine(tmp_path, "idle_rebuild")
+    try:
+        assert rebuilt.last_compression_rough_tokens == baseline
+    finally:
+        rebuilt.shutdown()

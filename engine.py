@@ -744,6 +744,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.last_reasoning_tokens = 0
         self.cache_metrics_available = False
         self.compression_count = 0
+        # Rough size of the context the last compaction returned. Hermes' idle
+        # admission (and prompt-cache-edge compaction) requires a floor's worth
+        # of new content above it before compacting again. Restored per
+        # conversation on session bind so a rebuilt agent keeps it.
+        self.last_compression_rough_tokens = 0
+        self._compress_trigger = ""
         # A detached host worker and its successor must not mutate one engine
         # concurrently. Cancellation checks are attempt-local, not overwritten
         # when the host installs the successor's callback on the shared engine.
@@ -2208,6 +2214,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._last_compacted_store_id = state.current_frontier_store_id
+        self.last_compression_rough_tokens = self._load_last_compression_rough_tokens()
         self._register_active_engine_binding()
         if not self._session_ignored and not self._session_stateless:
             self._remember_foreground_rebind_candidate(session_id)
@@ -2290,6 +2297,32 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _unregister_active_engine_binding(self) -> None:
         with _ACTIVE_ENGINE_REGISTRY_LOCK:
             _remove_registry_entries_for_engine(self)
+
+    def _last_compression_rough_tokens_key(self) -> str:
+        return f"last_compression_rough_tokens:{self._conversation_id}" if self._conversation_id else ""
+
+    def _load_last_compression_rough_tokens(self) -> int:
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return 0
+        try:
+            value = self._store.read_metadata_json(key)
+        except Exception:
+            logger.debug("LCM last-compaction size read failed", exc_info=True)
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+    def _remember_last_compression_rough_tokens(self, tokens: int) -> None:
+        self.last_compression_rough_tokens = max(0, int(tokens))
+        key = self._last_compression_rough_tokens_key()
+        if not key:
+            return
+        try:
+            self._store.write_metadata_json(
+                [key], json.dumps(self.last_compression_rough_tokens), skip_unchanged=True,
+            )
+        except Exception:
+            logger.debug("LCM last-compaction size write failed", exc_info=True)
 
     def _persist_frontier_marker(self) -> None:
         if not self._session_id or not self._conversation_id:

@@ -49,6 +49,12 @@ _PREFETCH_RESULT_GRACE_SECONDS = 5.0
 _PREFETCH_SUMMARY_RATIO_ESTIMATE = 0.15
 
 
+# Host compaction triggers that run below threshold on an idle session.
+# Hermes: agent/turn_context_compaction.py and gateway/run_watchers_idle.py
+# ("idle"), agent/prompt_cache_lifecycle/edge.py ("cache_expiry").
+_IDLE_COMPACTION_TRIGGERS = frozenset({"idle", "cache_expiry"})
+
+
 class _SweepPassBudgetExhausted(Exception):
     """Internal: a sweep's started-call budget is used up mid-pass."""
 
@@ -628,11 +634,54 @@ class CompactionMixin:
             from agent.auxiliary_client import AuxiliaryExplicitCancellation
             raise AuxiliaryExplicitCancellation()
 
+    def _resolve_compress_trigger(self, trigger: Optional[str]) -> str:
+        """Why the host runs this compaction (``idle``, ``cache_expiry``, ...).
+
+        Hermes filters compress() kwargs by an allow-list that does not include
+        ``trigger``; it publishes the attempt's trigger as
+        ``_compression_telemetry_seed["trigger_source"]`` on the engine right
+        before dispatch instead. An explicit ``trigger`` wins. A seed object
+        already consumed by an earlier compress() call is ignored so a stale
+        idle seed cannot widen a later, unrelated compaction.
+        """
+        if trigger:
+            return str(trigger).strip().lower()
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        if not isinstance(seed, dict):
+            return ""
+        if seed is getattr(self, "_consumed_compression_seed", None):
+            return ""
+        self._consumed_compression_seed = seed
+        return str(seed.get("trigger_source") or "").strip().lower()
+
+    def _idle_compaction_has_grown(self, active_tokens: int) -> bool:
+        """Mirror Hermes' idle growth guard: compact only after real new content.
+
+        Requires the active context to exceed the last compaction's output by
+        ``threshold_tokens x summary_target_ratio`` (0 = never compacted: no
+        guard), so a host that re-admits an unchanged session every idle
+        window gets a no-op instead of another summarization.
+        """
+        last = getattr(self, "last_compression_rough_tokens", 0)
+        if not isinstance(last, int) or isinstance(last, bool) or last <= 0:
+            return True
+        try:
+            floor = int(self.threshold_tokens * float(self.summary_target_ratio))
+        except (AttributeError, TypeError, ValueError):
+            floor = 0
+        return active_tokens > last + max(0, floor)
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
-                 force: bool = False) -> List[Dict[str, Any]]:
-        """Run compaction and leave a terminal public status on every failure."""
+                 force: bool = False,
+                 trigger: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Run compaction and leave a terminal public status on every failure.
+
+        ``trigger`` names why the host runs this attempt. ``idle`` and
+        ``cache_expiry`` get a bounded below-threshold leaf policy (normal
+        leaf pass limits, never a full sweep); other values change nothing.
+        """
         context = self._compaction_attempt_context
         had_previous_check = hasattr(context, "cancel_check")
         previous_check = getattr(context, "cancel_check", None)
@@ -649,6 +698,7 @@ class CompactionMixin:
                 self._check_compaction_cancelled()
                 self._compress_boundary_marker = None
                 self._compress_entry_monotonic = entry_monotonic
+                self._compress_trigger = self._resolve_compress_trigger(trigger)
                 result = self._compress_impl(
                     messages,
                     current_tokens=current_tokens,
@@ -656,12 +706,19 @@ class CompactionMixin:
                     force=force,
                 )
                 self._remember_compress_boundary(messages, result)
+                if self._last_compression_status == "compacted" and isinstance(result, list):
+                    # What this pass produced: Hermes' idle admission requires
+                    # a floor's worth of new content above it before another
+                    # idle compaction, so an unchanged session is not
+                    # re-summarized every idle window.
+                    self._remember_last_compression_rough_tokens(count_messages_tokens(result))
                 return result
             except BaseException:
                 self._last_compression_status = "error"
                 self._last_compression_noop_reason = ""
                 raise
             finally:
+                self._compress_trigger = ""
                 self._close_threshold_sweep_prefetcher()
         finally:
             if had_previous_check:
@@ -1010,12 +1067,23 @@ class CompactionMixin:
         elif deferred_maintenance_active:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
 
+        # Host idle / prompt-cache-expiry compaction: the host already
+        # admitted it (idle gap, size above its floor, growth since the last
+        # compaction), so summarize below threshold, bounded by the normal
+        # leaf pass limits rather than a full sweep.
+        idle_trigger_active = bool(
+            getattr(self, "_compress_trigger", "") in _IDLE_COMPACTION_TRIGGERS
+            and not force_overflow
+            and not threshold_full_sweep_active
+            and self._idle_compaction_has_grown(estimated_active_tokens)
+        )
         below_threshold_leaf_gate = bool(
             self._config.enforce_compaction_threshold
             and not force
             and not force_overflow
             and not deferred_maintenance_active
             and not threshold_full_sweep_active
+            and not idle_trigger_active
             and observed_prompt_tokens is not None
             and observed_prompt_tokens > 0
             and self.threshold_tokens > 0
@@ -1317,7 +1385,11 @@ class CompactionMixin:
                 # threshold-gated: deterministic cleanup above (ignored-backlog
                 # and replayed-scaffold drops) still runs, but no summary is
                 # produced while the active context is below threshold_tokens.
-                noop_reason = "active context is below compaction threshold"
+                noop_reason = (
+                    "idle compaction: no new content since the last compaction"
+                    if getattr(self, "_compress_trigger", "") in _IDLE_COMPACTION_TRIGGERS
+                    else "active context is below compaction threshold"
+                )
                 break
 
             selected_raw_chunk = to_compact
@@ -1622,7 +1694,12 @@ class CompactionMixin:
                 break
 
             if not force_overflow and not force:
-                if (not deferred_maintenance_active) and self.threshold_tokens > 0 and estimated_active_tokens < self.threshold_tokens:
+                if (
+                    not deferred_maintenance_active
+                    and not idle_trigger_active
+                    and self.threshold_tokens > 0
+                    and estimated_active_tokens < self.threshold_tokens
+                ):
                     break
                 leading_anchor_count = self._leading_anchor_count(working_messages)
                 remaining_fresh_tail_start = self._fresh_tail_start(pressure_messages)
