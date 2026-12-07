@@ -28,7 +28,12 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from .config import SUMMARY_TARGET_RATIO_DEFAULT, LCMConfig, coerce_summary_target_ratio
+from .config import (
+    SUMMARY_TARGET_RATIO_DEFAULT,
+    LCMConfig,
+    coerce_summary_target_ratio,
+    effective_summary_spend_max_calls,
+)
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
@@ -41,10 +46,12 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummaryDeadlineExhausted,
+    SummaryInputTooLarge,
     SummaryRescueBudgetExhausted,
     SummaryRoutesUnavailable,
     SummarySpendGuard,
     _deadline_call_timeout,
+    is_input_too_large_error,
     summarize_with_escalation,
 )
 from .sweep_prefetch import sweep_call_scope
@@ -785,9 +792,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Summary spend guard: process-local sliding window so a loop that
         # keeps succeeding cannot burn auxiliary-model budget without bound. When
         # tripped, escalation falls back to deterministic L3 truncation. Set
-        # summary_spend_max_calls=0 to disable.
+        # summary_spend_max_calls=0 to disable. The limit is scaled for
+        # threshold-sweep parallelism (see effective_summary_spend_max_calls).
         self._summary_spend_guard = SummarySpendGuard(
-            max_calls=int(self._config.summary_spend_max_calls),
+            max_calls=effective_summary_spend_max_calls(self._config),
             window_seconds=float(self._config.summary_spend_window_seconds),
             backoff_seconds=float(self._config.summary_spend_backoff_seconds),
         )
@@ -945,6 +953,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         clone.summary_target_ratio = _summary_target_ratio_or_default(
             getattr(self, "summary_target_ratio", None)
         )
+        # Summary routes and spend are process-wide resources: every clone
+        # calls the same auxiliary routes, so it shares the prototype's circuit
+        # breaker and spend guard (both lock-protected). Fresh guards per clone
+        # let N cached agents spend N budgets and keep hammering a route the
+        # prototype already found failing.
+        clone._summary_circuit_breaker = self._summary_circuit_breaker
+        clone._summary_spend_guard = self._summary_spend_guard
         return clone
 
     def __deepcopy__(self, memo: dict[int, object]) -> "LCMEngine":
@@ -1917,7 +1932,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._record_ingest_failure("per-turn ingest()", e)
 
     def _is_retry_worthy_leaf_summary_error(self, exc: Exception) -> bool:
-        if isinstance(exc, TimeoutError):
+        if isinstance(exc, TimeoutError) or is_input_too_large_error(exc):
             return True
         message = str(exc).lower()
         retry_markers = (
@@ -2005,7 +2020,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source_tokens = count_messages_tokens(chunk)
         token_budget = max(2000, int(source_tokens * 0.20))
         token_budget = min(token_budget, 12000)
+        # Whether the rescue path could retry this chunk smaller. Only then does
+        # a provider input-size rejection surface as SummaryInputTooLarge;
+        # otherwise escalation converges on its deterministic L3 fallback.
+        can_shrink = bool(self._next_leaf_rescue_chunk(chunk, source_tokens))
         return {
+            "can_shrink": can_shrink,
             "text": self._serialize_messages(chunk),
             "source_tokens": source_tokens,
             "token_budget": token_budget,
@@ -2056,6 +2076,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         timeout_seconds: Optional[float],
         deadline_kwargs: Dict[str, Any],
     ) -> tuple[str, int]:
+        if request.get("can_shrink"):
+            # Let the rescue path see input-size rejections and retry smaller
+            # instead of storing a lossy L3 summary of the whole chunk.
+            deadline_kwargs = {**deadline_kwargs, "raise_input_too_large": True}
         return summarize_with_escalation(
             text=request["text"],
             source_tokens=request["source_tokens"],
@@ -2114,8 +2138,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._leaf_summary_calls_started = getattr(self, "_leaf_summary_calls_started", 0) + 1
                 if not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
+                fallback = exc.fallback if isinstance(exc, SummaryInputTooLarge) else None
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
+                    if fallback is not None:
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 if attempt_number >= max_attempts:
                     if max_attempts < uncapped_attempts:
@@ -2123,6 +2150,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             f"leaf rescue stopped by the call budget after "
                             f"{attempt_number} attempt(s): {exc}"
                         ) from exc
+                    if fallback is not None:
+                        # Out of rescue attempts: converge on the deterministic
+                        # fallback, as escalation did before input-size errors
+                        # were surfaced.
+                        return attempt_chunk, source_tokens, fallback[0], fallback[1], attempt_number
                     raise
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
@@ -6821,7 +6853,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             text = self._serialize_messages(messages)
         finally:
             self._current_compress_store_ids_by_message_id = previous_map
-        return text, count_messages_tokens(messages)
+        # Rows come from lcm.db, where structured content is canonical JSON text.
+        return text, count_messages_tokens(messages, stored=True)
 
     def _hydrate_raw_payload_stub(self, content: str, row: Dict[str, Any]) -> Optional[str]:
         """Return the externalized ``raw_payload`` text behind ``content``.
