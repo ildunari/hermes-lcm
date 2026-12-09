@@ -411,3 +411,23 @@ def test_preflight_probe_sizes_the_replay_view(make_engine, ignore_patterns_enab
 
     assert engine._preflight_sees_oversized_newest_turn(messages) is False
     assert engine._preflight_sees_oversized_newest_turn([SYSTEM, _user("word " * 100_000)])
+
+
+def test_later_system_notices_are_history_not_overhead(make_engine, cheap_summaries):
+    """Only the leading system prompt is a permanent anchor; later notices compact."""
+    engine = make_engine(context_length=64_000, leaf_chunk_tokens=5_000)
+    old_notice = {"role": "system", "content": "Background job finished:\n" + "log line\n" * 60_000}
+    messages = [SYSTEM, _user("start"), old_notice, _user("hello")]
+    assert count_messages_tokens(messages) > 64_000
+
+    result = engine.compress(messages, current_tokens=count_messages_tokens(messages))
+
+    assert engine.last_compression_status != "input_too_large"
+    assert messages[-1] in result
+    assert find_oversized_newest_turn(
+        messages,
+        current_tokens=None,
+        context_length=64_000,
+        reserve_tokens_floor=0,
+        tokenizer="estimate",
+    ) is None

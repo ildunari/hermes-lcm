@@ -151,7 +151,7 @@ def find_oversized_newest_turn(
     ordinary history and compaction may summarize it.
 
     Overhead is what must travel with that turn no matter how much history is
-    compacted: system/developer messages in the list, plus whatever the host
+    compacted: the leading system/developer message, plus whatever the host
     counted in ``current_tokens`` beyond the listed messages (its system
     prompt and tool schemas), capped at a quarter of the budget. Without a
     host figure only the listed system messages are known, and
@@ -176,10 +176,14 @@ def find_oversized_newest_turn(
     if budget is None:
         return None
     newest_tokens = count_message_tokens(newest)
-    listed_overhead = sum(
-        count_message_tokens(msg)
-        for msg in messages[:-1]
-        if isinstance(msg, dict) and msg.get("role") in _OVERHEAD_ROLES
+    # Only the leading system/developer message is a permanent anchor (the
+    # engine's ``_leading_anchor_count``); later system notices are ordinary
+    # history that compaction may summarize, so they are not overhead.
+    first = messages[0] if len(messages) > 1 else None
+    listed_overhead = (
+        count_message_tokens(first)
+        if isinstance(first, dict) and first.get("role") in _OVERHEAD_ROLES
+        else 0
     )
     host_gap = 0
     overhead_known = False
