@@ -12,10 +12,11 @@ char-estimate fallback that CI uses.
 """
 
 import copy
+import re
 
 import pytest
 
-from hermes_lcm import escalation
+from hermes_lcm import escalation, message_patterns
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import load_externalized_payload
@@ -54,6 +55,29 @@ def make_engine(tmp_path):
     yield make
     for engine in engines:
         engine.shutdown()
+
+
+class _StdlibTimeoutPattern:
+    """``regex``-shaped pattern over stdlib ``re``; the optional ``regex`` package is not in CI."""
+
+    def __init__(self, pattern):
+        self._compiled = re.compile(pattern)
+
+    def search(self, text, *, timeout=None):
+        return self._compiled.search(text)
+
+
+class _StdlibRegexEngine:
+    error = re.error
+
+    @staticmethod
+    def compile(pattern):
+        return _StdlibTimeoutPattern(pattern)
+
+
+@pytest.fixture
+def ignore_patterns_enabled(monkeypatch):
+    monkeypatch.setattr(message_patterns, "_regex_engine", _StdlibRegexEngine)
 
 
 @pytest.fixture
@@ -339,7 +363,7 @@ def test_next_turn_after_a_refused_turn_compacts_the_big_message(make_engine, ch
 
 @pytest.mark.parametrize("ignored_role", ["system", "user"])
 def test_ingest_cleanup_that_makes_the_request_fit_is_not_refused(
-    make_engine, ignored_role
+    make_engine, ignore_patterns_enabled, ignored_role
 ):
     """Size what will be sent: an ignored notice is replaced by a small placeholder."""
     engine = make_engine(
@@ -358,7 +382,7 @@ def test_ingest_cleanup_that_makes_the_request_fit_is_not_refused(
     assert count_messages_tokens(result) < 64_000
 
 
-def test_host_gap_is_measured_against_the_list_the_host_counted(make_engine):
+def test_host_gap_is_measured_against_the_list_the_host_counted(make_engine, ignore_patterns_enabled):
     """Content removed by cleanup must not come back as host overhead."""
     engine = make_engine(
         context_length=64_000, ignore_message_patterns=["^Cronjob Response:"]
@@ -372,7 +396,7 @@ def test_host_gap_is_measured_against_the_list_the_host_counted(make_engine):
     assert engine.last_compression_status != "input_too_large"
 
 
-def test_preflight_probe_sizes_the_replay_view(make_engine):
+def test_preflight_probe_sizes_the_replay_view(make_engine, ignore_patterns_enabled):
     """The preflight probe must not force compress() for a turn that cleanup shrinks.
 
     (Preflight may still request a cleanup-only compress() for its own reasons;
