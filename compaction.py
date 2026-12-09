@@ -33,9 +33,15 @@ from .escalation import (
 )
 from .message_analysis import _tool_call_id
 from .message_content import text_content_for_pattern_matching
+from .oversized_turn import OversizedTurnError, find_oversized_newest_turn
 from .sanitize import _contains_sensitive_redaction
 from .sweep_prefetch import LeafSummaryPrefetcher
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import (
+    active_tokenizer_name,
+    count_message_tokens,
+    count_messages_tokens,
+    count_tokens,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +140,17 @@ class CompactionMixin:
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
         self._discard_session_end_handoff()
-        if not self._should_compress_preflight(messages):
+        wants_compress = self._should_compress_preflight(messages)
+        if (
+            not wants_compress
+            and not self._compression_boundary_cooldown_active()
+            and self._oversized_newest_turn(messages, None) is not None
+        ):
+            # compress() is where the split-input error is raised; the host
+            # swallows exceptions from this hook, so ask it to call compress().
+            self._preflight_cleanup_only = False
+            wants_compress = True
+        if not wants_compress:
             return False
         self._arm_session_end_preflight(messages)
         return True
@@ -881,6 +897,9 @@ class CompactionMixin:
                     # re-summarized every idle window.
                     self._remember_last_compression_rough_tokens(count_messages_tokens(result))
                 return result
+            except OversizedTurnError:
+                # Status was set where the error was raised.
+                raise
             except BaseException:
                 self._last_compression_status = "error"
                 self._last_compression_noop_reason = ""
@@ -896,6 +915,50 @@ class CompactionMixin:
                 del context.cancel_check
             if acquired:
                 self._compaction_run_lock.release()
+
+    def _oversized_newest_turn(
+        self,
+        messages: List[Dict[str, Any]],
+        current_tokens: Optional[int],
+    ) -> Optional[OversizedTurnError]:
+        if not messages or not self._session_id or self._bypasses_lcm_context_management():
+            return None
+        return find_oversized_newest_turn(
+            messages,
+            current_tokens=current_tokens,
+            context_length=int(self.context_length or 0),
+            reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
+            tokenizer=active_tokenizer_name(),
+        )
+
+    def _raise_if_oversized_newest_turn(
+        self,
+        messages: List[Dict[str, Any]],
+        current_tokens: Optional[int],
+    ) -> None:
+        error = self._oversized_newest_turn(messages, current_tokens)
+        if error is None:
+            return
+        try:
+            error.store_id = self._get_store_id_map_for_messages(messages).get(id(messages[-1]))
+        except Exception:  # pragma: no cover - the id is diagnostic only
+            logger.debug("LCM could not map the oversized turn to a store row", exc_info=True)
+        self._last_compression_status = "input_too_large"
+        self._last_compression_noop_reason = str(error)
+        self._last_overflow_recovery_failed = True
+        self._last_oversized_turn = error.to_dict()
+        logger.warning(
+            "LCM newest user turn cannot fit the provider budget: %d turn + %d overhead "
+            "> %d budget (context %d, margin %d, %d over); raising %s",
+            error.newest_turn_tokens,
+            error.overhead_tokens,
+            error.provider_budget,
+            error.context_length,
+            error.reserve_tokens,
+            error.overage_tokens,
+            error.code,
+        )
+        raise error
 
     def _await_prefetched_leaf_summary(
         self,
@@ -1012,6 +1075,10 @@ class CompactionMixin:
 
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
+        if getattr(self, "_last_oversized_turn", None):
+            # The flag was set by the guard, not by an assembly attempt.
+            self._last_overflow_recovery_failed = False
+        self._last_oversized_turn = None
         self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
         entry_clock = getattr(self, "_compress_entry_monotonic", None)
@@ -1065,6 +1132,10 @@ class CompactionMixin:
         # or provider context after the durable row has been written.
         native_save = self._take_session_end_preflight(messages)
         working_messages = self._ingest_messages(messages)
+        # The newest user turn is now stored byte-exact. If it cannot fit the
+        # provider window by itself, no compaction can make this request
+        # sendable, so fail loudly instead of returning an over-budget list.
+        self._raise_if_oversized_newest_turn(messages, current_tokens)
         save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
         save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages

@@ -1,9 +1,11 @@
 """Offline regressions for the gate, L3, and quality sidecar on 2f98be6.
 
 Findings 5, 6 and 7 are fixed and their tests run normally. Finding 8 (an
-oversized newest user turn) was only PARTIAL and is out of scope for this fix;
-its strict xfail stays as a marker until a split-input guard lands.
+oversized newest user turn) is fixed by the split-input guard in
+``oversized_turn.py``; its former strict xfail now asserts that guard.
 """
+
+import copy
 
 import pytest
 
@@ -16,6 +18,10 @@ from hermes_lcm.db_bootstrap import (
     classify_version_mismatch,
 )
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.oversized_turn import (
+    OVERSIZED_TURN_MIN_MARGIN_TOKENS,
+    OversizedTurnError,
+)
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
 
 
@@ -287,27 +293,47 @@ def test_fresh_tail_60k_exposes_multi_turn_backlog_for_compaction(
 
 
 @pytest.mark.parametrize("reserve", [0, 20_000], ids=["yaml-defaults", "with-reserve"])
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="#8: newest user message alone exceeds usable context",
-)
 def test_fresh_tail_60k_does_not_allow_oversize_prompt(make_engine, reserve):
+    """#8: a newest user turn that cannot fit raises instead of passing through.
+
+    Before the split-input guard this returned the 510k-token turn unchanged
+    (reserve 0: noop; reserve 20k: ``overflow_recovery_failed`` but still
+    returned). Now compress() refuses with OversizedTurnError and leaves the
+    user's text untouched.
+    """
     context_length = 500_000
     engine = _overflow_engine(make_engine, tail_limit=60_000, reserve=reserve)
     newest = {"role": "user", "content": " red" * 510_000}
-    messages = [{"role": "system", "content": "System instruction"}, newest]
-    budget = context_length - reserve
+    system = {"role": "system", "content": "System instruction"}
+    messages = [system, newest]
+    snapshot = copy.deepcopy(messages)
+    margin = max(reserve, OVERSIZED_TURN_MIN_MARGIN_TOKENS)
+    budget = context_length - margin
     assert count_messages_tokens([newest]) > context_length
-    preflight = engine.should_compress_preflight(messages)
+
+    # The host only calls compress() when preflight asks for it, so the guard
+    # must ask even when no assembly cap is configured (reserve 0).
+    assert engine.should_compress_preflight(messages) is True
+
     input_tokens = count_messages_tokens(messages)
-    result = engine.compress(messages, current_tokens=input_tokens)
-    result_tokens = count_messages_tokens(result)
-    evidence = (
-        f"tail_limit=60000, reserve={reserve}, budget={budget}, preflight={preflight}, "
-        f"input={input_tokens}, output={result_tokens}, "
-        f"newest_preserved={newest in result}, status={engine.last_compression_status}, "
-        f"recovery_failed={engine.get_status()['overflow_recovery_failed']}"
-    )
-    print(evidence)
-    assert result_tokens <= budget, evidence
+    with pytest.raises(OversizedTurnError) as caught:
+        engine.compress(messages, current_tokens=input_tokens)
+    error = caught.value
+
+    newest_tokens = count_messages_tokens([newest])
+    overhead = count_messages_tokens([system])
+    assert error.code == "lcm_input_too_large"
+    assert error.provider_budget == budget
+    assert error.reserve_tokens == margin
+    assert error.context_length == context_length
+    assert error.newest_turn_tokens == newest_tokens
+    assert error.overhead_tokens == overhead
+    assert error.overhead_known is True
+    assert error.overage_tokens == newest_tokens + overhead - budget
+    assert error.message_index == 1
+    assert f"{error.overage_tokens:,} tokens over" in str(error)
+    assert messages == snapshot and messages[1] is newest
+    assert engine.last_compression_status == "input_too_large"
+    status = engine.get_status()
+    assert status["overflow_recovery_failed"] is True
+    assert status["oversized_turn"]["overage_tokens"] == error.overage_tokens

@@ -29,6 +29,14 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   out, stores a degraded L3 summary and can get the provider marked unhealthy.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
+- A newest user turn that cannot fit the provider window by itself (plus the
+  system prompt and tool overhead the host counted, and a `max(reserve_tokens_floor,
+  16000)` margin) now makes `compress()` raise `OversizedTurnError`
+  (`code="lcm_input_too_large"`) instead of returning the over-budget context
+  unchanged. The text is stored byte-exact and never truncated; the error carries
+  the token count, budget and overage, and its message tells the user to split
+  the message or send it as a file. `lcm_status` reports it under
+  `oversized_turn`. Backlog compaction and the compaction threshold are unchanged.
 
 ## v1.0.0-rc.1 - 2026-09-03
 

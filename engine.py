@@ -852,6 +852,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._summary_spend_guard_override: Optional[SummarySpendGuard] = None
         self._last_overflow_recovery_failed = False
+        self._last_oversized_turn: Optional[dict[str, Any]] = None
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
         self._leaf_summary_calls_started = 0
@@ -3439,6 +3440,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     self._ingest_cursor = 0
                     self._last_compacted_store_id = 0
                     self._last_overflow_recovery_failed = False
+                    self._last_oversized_turn = None
                     self._last_condensation_suppressed_reason = ""
                 self._lcm_current_start_allows_bypass_lineage = True
                 self._apply_session_start_metadata(session_id, kwargs)
@@ -3506,6 +3508,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._ingest_cursor = 0
             self._last_compacted_store_id = 0
             self._last_overflow_recovery_failed = False
+            self._last_oversized_turn = None
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(
@@ -4787,6 +4790,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             status["ignore_pattern_dropped_count"] = self._ignore_pattern_dropped_count
             status["ingest_reconciliation"] = dict(self._last_ingest_reconciliation)
             status["overflow_recovery_failed"] = self._last_overflow_recovery_failed
+            status["oversized_turn"] = (
+                dict(self._last_oversized_turn) if self._last_oversized_turn else None
+            )
             status["condensation_suppressed_reason"] = self._last_condensation_suppressed_reason
             status["conversation_id"] = conversation_id
             if lifecycle_state is not None:
