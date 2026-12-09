@@ -144,7 +144,7 @@ class CompactionMixin:
         if (
             not wants_compress
             and not self._compression_boundary_cooldown_active()
-            and self._oversized_newest_turn(messages, None) is not None
+            and self._preflight_sees_oversized_newest_turn(messages)
         ):
             # compress() is where the split-input error is raised; the host
             # swallows exceptions from this hook, so ask it to call compress().
@@ -916,16 +916,31 @@ class CompactionMixin:
             if acquired:
                 self._compaction_run_lock.release()
 
+    def _preflight_sees_oversized_newest_turn(self, messages: List[Dict[str, Any]]) -> bool:
+        """Cheap preflight probe on the replay-safe view ingest just produced."""
+        if not messages or not self._session_id:
+            return False
+        replay = None
+        cached = getattr(self, "_cached_active_replay_messages", None)
+        if callable(cached):
+            try:
+                replay = cached(messages)
+            except Exception:  # pragma: no cover - the probe only decides whether to call compress()
+                logger.debug("LCM oversized-turn preflight could not read the replay view", exc_info=True)
+        return self._oversized_newest_turn(replay if replay is not None else messages, None) is not None
+
     def _oversized_newest_turn(
         self,
         messages: List[Dict[str, Any]],
         current_tokens: Optional[int],
+        host_counted_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[OversizedTurnError]:
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return None
         return find_oversized_newest_turn(
             messages,
             current_tokens=current_tokens,
+            host_counted_messages=host_counted_messages,
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
             tokenizer=active_tokenizer_name(),
@@ -934,9 +949,14 @@ class CompactionMixin:
     def _raise_if_oversized_newest_turn(
         self,
         messages: List[Dict[str, Any]],
+        working_messages: List[Dict[str, Any]],
         current_tokens: Optional[int],
     ) -> None:
-        error = self._oversized_newest_turn(messages, current_tokens)
+        # Size what will be sent (the replay-safe view), but take the host's
+        # overhead gap against the list the host actually measured.
+        error = self._oversized_newest_turn(
+            working_messages, current_tokens, host_counted_messages=messages
+        )
         if error is None:
             return
         try:
@@ -1135,7 +1155,7 @@ class CompactionMixin:
         # The newest user turn is now stored byte-exact. If it cannot fit the
         # provider window by itself, no compaction can make this request
         # sendable, so fail loudly instead of returning an over-budget list.
-        self._raise_if_oversized_newest_turn(messages, current_tokens)
+        self._raise_if_oversized_newest_turn(messages, working_messages, current_tokens)
         save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
         save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages

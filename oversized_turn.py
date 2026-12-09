@@ -142,6 +142,7 @@ def find_oversized_newest_turn(
     context_length: int,
     reserve_tokens_floor: int,
     tokenizer: str,
+    host_counted_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[OversizedTurnError]:
     """Return the error to raise when the newest user turn cannot fit.
 
@@ -155,6 +156,13 @@ def find_oversized_newest_turn(
     prompt and tool schemas), capped at a quarter of the budget. Without a
     host figure only the listed system messages are known, and
     ``overhead_known`` is False.
+
+    ``messages`` is what will actually be sent (the replay-safe view after
+    ingest cleanup, e.g. ignored notices replaced by placeholders).
+    ``host_counted_messages`` is the list the host measured for
+    ``current_tokens``; the host-only gap is taken against it, so content the
+    cleanup removed is not added back as overhead. It defaults to
+    ``messages``.
     """
     if not messages:
         return None
@@ -177,8 +185,9 @@ def find_oversized_newest_turn(
     overhead_known = False
     if current_tokens is not None and current_tokens > 0:
         overhead_known = True
+        counted = messages if host_counted_messages is None else host_counted_messages
         host_gap = min(
-            max(0, int(current_tokens) - count_messages_tokens(messages)),
+            max(0, int(current_tokens) - count_messages_tokens(counted)),
             budget // _HOST_OVERHEAD_MAX_BUDGET_FRACTION,
         )
     overhead = listed_overhead + host_gap

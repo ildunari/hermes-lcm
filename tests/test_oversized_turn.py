@@ -335,3 +335,55 @@ def test_next_turn_after_a_refused_turn_compacts_the_big_message(make_engine, ch
     assert follow_up[-1] in result
     assert big not in result
     assert count_messages_tokens(result) <= context_length
+
+
+@pytest.mark.parametrize("ignored_role", ["system", "user"])
+def test_ingest_cleanup_that_makes_the_request_fit_is_not_refused(
+    make_engine, ignored_role
+):
+    """Size what will be sent: an ignored notice is replaced by a small placeholder."""
+    engine = make_engine(
+        context_length=64_000, ignore_message_patterns=["^Cronjob Response:"]
+    )
+    notice = {"role": ignored_role, "content": "Cronjob Response: " + "word " * 100_000}
+    messages = [SYSTEM, notice, _user("hello")]
+    if ignored_role == "user":
+        # A big ignored user notice as the newest message.
+        messages = [SYSTEM, _user("hello"), notice]
+    assert count_messages_tokens(messages) > 64_000
+
+    result = engine.compress(messages, current_tokens=count_messages_tokens(messages))
+
+    assert engine.last_compression_status != "input_too_large"
+    assert count_messages_tokens(result) < 64_000
+
+
+def test_host_gap_is_measured_against_the_list_the_host_counted(make_engine):
+    """Content removed by cleanup must not come back as host overhead."""
+    engine = make_engine(
+        context_length=64_000, ignore_message_patterns=["^Cronjob Response:"]
+    )
+    notice = {"role": "system", "content": "Cronjob Response: " + "word " * 100_000}
+    messages = [SYSTEM, notice, _user("hello")]
+    host_extra = 3_000
+
+    engine.compress(messages, current_tokens=count_messages_tokens(messages) + host_extra)
+
+    assert engine.last_compression_status != "input_too_large"
+
+
+def test_preflight_probe_sizes_the_replay_view(make_engine):
+    """The preflight probe must not force compress() for a turn that cleanup shrinks.
+
+    (Preflight may still request a cleanup-only compress() for its own reasons;
+    that path is unchanged and does not raise, see the compress() test above.)
+    """
+    engine = make_engine(
+        context_length=64_000, ignore_message_patterns=["^Cronjob Response:"]
+    )
+    notice = {"role": "user", "content": "Cronjob Response: " + "word " * 100_000}
+    messages = [SYSTEM, _user("hello"), notice]
+    engine._ingest_messages(messages)
+
+    assert engine._preflight_sees_oversized_newest_turn(messages) is False
+    assert engine._preflight_sees_oversized_newest_turn([SYSTEM, _user("word " * 100_000)])
