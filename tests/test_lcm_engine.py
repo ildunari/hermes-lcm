@@ -12270,7 +12270,10 @@ class TestEngineCompress:
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "A " * 40},
             {"role": "assistant", "content": "B " * 40},
-            {"role": "user", "content": "Tail " * 60},
+            # Fits max_assembly_tokens with the system prompt, so the
+            # oversized-turn guard (which applies that cap via min) lets the
+            # forced overflow pass run.
+            {"role": "user", "content": "Tail " * 50},
         ]
 
         import hermes_lcm.engine as engine_module

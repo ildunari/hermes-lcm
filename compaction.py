@@ -33,7 +33,13 @@ from .escalation import (
 )
 from .message_analysis import _tool_call_id
 from .message_content import text_content_for_pattern_matching
-from .oversized_turn import OversizedTurnError, find_oversized_newest_turn
+from .oversized_turn import (
+    GUARD_REASON_NO_BUDGET,
+    OVERSIZED_TURN_MIN_MARGIN_TOKENS,
+    OversizedTurnError,
+    find_oversized_newest_turn,
+    oversized_turn_guard_state,
+)
 from .sanitize import _contains_sensitive_redaction
 from .sweep_prefetch import LeafSummaryPrefetcher
 from .tokens import (
@@ -128,8 +134,9 @@ class CompactionMixin:
             if self.threshold_tokens <= 0:
                 return False
             return tokens >= self.threshold_tokens
+        self._oversized_turn_only_request = False
         if self._compression_boundary_cooldown_active():
-            return False
+            return self._cooldown_oversized_turn_request()
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
         if self._should_force_overflow_recovery(observed_tokens=tokens):
             return True
@@ -140,15 +147,17 @@ class CompactionMixin:
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
         self._discard_session_end_handoff()
+        self._oversized_turn_only_request = False
         wants_compress = self._should_compress_preflight(messages)
-        if (
-            not wants_compress
-            and not self._compression_boundary_cooldown_active()
-            and self._preflight_sees_oversized_newest_turn(messages)
-        ):
+        if not wants_compress and self._preflight_sees_oversized_newest_turn(messages):
             # compress() is where the split-input error is raised; the host
             # swallows exceptions from this hook, so ask it to call compress().
+            # This runs even during a boundary cooldown: the refusal produces
+            # no summary, and the cooldown exists only to hold back summary
+            # work. Under the cooldown, mark the request so that, should
+            # compress() find the turn fits after all, it runs no summary.
             self._preflight_cleanup_only = False
+            self._oversized_turn_only_request = self._compression_boundary_cooldown_active()
             wants_compress = True
         if not wants_compress:
             return False
@@ -906,6 +915,7 @@ class CompactionMixin:
                 raise
             finally:
                 self._compress_trigger = ""
+                self._active_replay_view_pending_send = False
                 self._close_threshold_sweep_prefetcher()
                 self._finish_threshold_sweep_window()
         finally:
@@ -915,6 +925,31 @@ class CompactionMixin:
                 del context.cancel_check
             if acquired:
                 self._compaction_run_lock.release()
+
+    def _cooldown_oversized_turn_request(self) -> bool:
+        """During a boundary cooldown, still ask for compress() to refuse a turn.
+
+        ``should_compress`` gets no messages, so this reads the replay view the
+        last ingest produced, and only while no compress() has run since (in
+        Hermes, ingest by ``should_compress_preflight`` before the in-loop
+        pre-API check). Only the view's anchors count as overhead here, so a
+        stale or partial view can only miss a refusal, never invent one. The
+        request is marked so compress() runs no summary work if the turn turns
+        out to fit: the cooldown still holds for backlog.
+        """
+        if not getattr(self, "_active_replay_view_pending_send", False):
+            # No ingest since the last compress(): the view is an old request.
+            return False
+        view = getattr(self, "_last_active_replay_messages", None)
+        if not view:
+            return False
+        # No host figure here: it was measured against the host's list, and
+        # this view may be smaller after ingest cleanup, so the gap could add
+        # removed content back as overhead. compress() charges it properly.
+        if self._oversized_newest_turn(list(view), None) is None:
+            return False
+        self._oversized_turn_only_request = True
+        return True
 
     def _preflight_sees_oversized_newest_turn(self, messages: List[Dict[str, Any]]) -> bool:
         """Cheap preflight probe on the replay-safe view ingest just produced."""
@@ -937,6 +972,7 @@ class CompactionMixin:
     ) -> Optional[OversizedTurnError]:
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return None
+        self._note_oversized_turn_guard_state()
         return find_oversized_newest_turn(
             messages,
             current_tokens=current_tokens,
@@ -944,7 +980,34 @@ class CompactionMixin:
             anchor_count=self._leading_anchor_count(messages),
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
+            max_assembly_tokens=int(self._config.max_assembly_tokens or 0),
             tokenizer=active_tokenizer_name(),
+        )
+
+    def _oversized_turn_guard_status(self) -> Dict[str, Any]:
+        return oversized_turn_guard_state(
+            context_length=int(self.context_length or 0),
+            reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
+            max_assembly_tokens=int(self._config.max_assembly_tokens or 0),
+        )
+
+    def _note_oversized_turn_guard_state(self) -> None:
+        """Warn once per configuration when the recorded budget leaves no room."""
+        state = self._oversized_turn_guard_status()
+        if state["reason"] != GUARD_REASON_NO_BUDGET:
+            return
+        key = (state["context_length"], state["margin_tokens"])
+        if getattr(self, "_oversized_turn_guard_warned", None) == key:
+            return
+        self._oversized_turn_guard_warned = key
+        logger.warning(
+            "LCM oversized-turn guard inactive: context_length=%d leaves no budget after the "
+            "%d-token margin (max(reserve_tokens_floor=%d, %d)); oversized user turns are not "
+            "refused for this window",
+            state["context_length"],
+            state["margin_tokens"],
+            state["reserve_tokens_floor"],
+            OVERSIZED_TURN_MIN_MARGIN_TOKENS,
         )
 
     def _raise_if_oversized_newest_turn(
@@ -960,6 +1023,10 @@ class CompactionMixin:
         )
         if error is None:
             return
+        # A refused turn consumes this compress() call; a cleanup-only request
+        # armed by a hook must not leak into the next call.
+        self._preflight_cleanup_only = False
+        self._oversized_turn_only_request = False
         try:
             error.store_id = self._get_store_id_map_for_messages(messages).get(id(messages[-1]))
         except Exception:  # pragma: no cover - the id is diagnostic only
@@ -969,13 +1036,15 @@ class CompactionMixin:
         self._last_overflow_recovery_failed = True
         self._last_oversized_turn = error.to_dict()
         logger.warning(
-            "LCM newest user turn cannot fit the provider budget: %d turn + %d overhead "
-            "> %d budget (context %d, margin %d, %d over); raising %s",
+            "LCM newest user turn cannot fit the provider budget: %d turn + %d overhead (%s) "
+            "> %d budget (context %d, margin %d, max_assembly %d, %d over); raising %s",
             error.newest_turn_tokens,
             error.overhead_tokens,
+            error.overhead_source,
             error.provider_budget,
             error.context_length,
             error.reserve_tokens,
+            error.max_assembly_tokens,
             error.overage_tokens,
             error.code,
         )
@@ -1089,6 +1158,13 @@ class CompactionMixin:
         4. Check if condensation is needed
         5. Assemble new active context: summaries + fresh tail
         """
+        # Guard-owned state describes one compress() call. Clear it on every
+        # call, including an empty one, so a refusal never outlives the
+        # request it was about. ``overflow_recovery_failed`` is only reset
+        # here when the guard set it; an assembly attempt owns it otherwise.
+        if getattr(self, "_last_oversized_turn", None):
+            self._last_overflow_recovery_failed = False
+        self._last_oversized_turn = None
         if not messages:
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = "empty message list"
@@ -1096,10 +1172,14 @@ class CompactionMixin:
 
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
-        if getattr(self, "_last_oversized_turn", None):
-            # The flag was set by the guard, not by an assembly attempt.
-            self._last_overflow_recovery_failed = False
-        self._last_oversized_turn = None
+        # Set by should_compress() when it asked for this call only so the
+        # oversized-turn guard can refuse during a boundary cooldown.
+        # Honoured only while the cooldown it stands in for is still active,
+        # so a request the host never followed up cannot suppress later work.
+        oversized_turn_only_request = bool(
+            getattr(self, "_oversized_turn_only_request", False)
+        ) and self._compression_boundary_cooldown_active()
+        self._oversized_turn_only_request = False
         self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
         entry_clock = getattr(self, "_compress_entry_monotonic", None)
@@ -1164,7 +1244,7 @@ class CompactionMixin:
             self._preflight_cleanup_only
             and not force_overflow
             and not force
-        )
+        ) or bool(oversized_turn_only_request and not force)
         self._preflight_cleanup_only = False
         if preflight_cleanup_only:
             sanitized_messages = self._sanitize_active_context_messages(

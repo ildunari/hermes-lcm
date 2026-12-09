@@ -29,14 +29,28 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   out, stores a degraded L3 summary and can get the provider marked unhealthy.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
-- A newest user turn that cannot fit the provider window by itself (plus the
-  system prompt and tool overhead the host counted, and a `max(reserve_tokens_floor,
-  16000)` margin) now makes `compress()` raise `OversizedTurnError`
-  (`code="lcm_input_too_large"`) instead of returning the over-budget context
-  unchanged. The text is stored byte-exact and never truncated; the error carries
-  the token count, budget and overage, and its message tells the user to split
-  the message or send it as a file. `lcm_status` reports it under
-  `oversized_turn`. Backlog compaction and the compaction threshold are unchanged.
+- A newest user turn that cannot fit the provider budget by itself now makes
+  `compress()` raise `OversizedTurnError` (`code="lcm_input_too_large"`,
+  importable from `hermes_lcm.errors`) instead of returning the over-budget
+  context unchanged. Budget, per the recorded design decision:
+  `context_length - max(reserve_tokens_floor, 16000)`, then
+  `min(..., max_assembly_tokens)` when that cap is set. Overhead is the leading
+  system message plus the host's `current_tokens` gap (system prompt and tool
+  schemas) less an allowance for estimator drift on compactable history; a host
+  figure that alone fills the budget is treated as stale and not charged. When
+  the window is unknown or the margin leaves no budget (windows of 16K or less,
+  or a reserve at/above the window), the guard is off and says so in
+  `lcm_status.oversized_turn_guard` and a one-time warning. The text is stored
+  byte-exact and never truncated; the error carries the token counts, budget
+  and overage, and `lcm_status.oversized_turn` holds them until the next
+  `compress()` call (an empty call included). Both engine hooks request
+  `compress()` for such a turn even during a boundary cooldown; the cooldown
+  still blocks summary work. Hermes' local clients show the error text; its
+  chat gateway shows a generic failure reply. Limitation: a host path that
+  never calls the engine (for example Hermes' cheap preflight gate on a short
+  transcript below threshold, which can happen when `0.85 x window` exceeds the
+  budget, i.e. windows under about 107K) is not covered. Backlog compaction and
+  the compaction threshold are unchanged.
 
 ## v1.0.0-rc.1 - 2026-09-03
 

@@ -853,6 +853,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._summary_spend_guard_override: Optional[SummarySpendGuard] = None
         self._last_overflow_recovery_failed = False
         self._last_oversized_turn: Optional[dict[str, Any]] = None
+        # Set by should_compress()/should_compress_preflight() when they ask the
+        # host for compress() only so the oversized-turn guard can refuse.
+        self._oversized_turn_only_request = False
+        self._active_replay_view_pending_send = False
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
         self._leaf_summary_calls_started = 0
@@ -4793,6 +4797,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             status["oversized_turn"] = (
                 dict(self._last_oversized_turn) if self._last_oversized_turn else None
             )
+            status["oversized_turn_guard"] = self._oversized_turn_guard_status()
             status["condensation_suppressed_reason"] = self._last_condensation_suppressed_reason
             status["conversation_id"] = conversation_id
             if lifecycle_state is not None:
@@ -5074,6 +5079,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
             active_replay_messages
         )
+        # A view ingested outside compress() describes the request the host is
+        # about to send; compress() marks it consumed when it finishes.
+        self._active_replay_view_pending_send = True
         self._write_generated_ignored_placeholder_hash_counts(
             self._generated_placeholder_digest_budget_for_active_replay(active_replay_messages)
         )
