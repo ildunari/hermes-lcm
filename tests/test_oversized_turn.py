@@ -25,6 +25,7 @@ from hermes_lcm.oversized_turn import (
     OVERSIZED_TURN_ERROR_CODE,
     OVERSIZED_TURN_MIN_MARGIN_TOKENS,
     OversizedTurnError,
+    default_anchor_count,
     find_oversized_newest_turn,
     oversized_turn_margin,
     oversized_turn_provider_budget,
@@ -431,3 +432,18 @@ def test_later_system_notices_are_history_not_overhead(make_engine, cheap_summar
         reserve_tokens_floor=0,
         tokenizer="estimate",
     ) is None
+
+
+def test_leading_developer_message_is_history_not_overhead(make_engine, cheap_summaries):
+    """The engine anchors only a leading system message; a developer message compacts."""
+    engine = make_engine(context_length=64_000, leaf_chunk_tokens=5_000)
+    developer = {"role": "developer", "content": "Rules:\n" + "rule line\n" * 60_000}
+    messages = [developer, _user("hello")]
+    assert count_messages_tokens(messages) > 64_000
+
+    result = engine.compress(messages, current_tokens=count_messages_tokens(messages))
+
+    assert engine.last_compression_status != "input_too_large"
+    assert messages[-1] in result
+    assert default_anchor_count(messages) == engine._leading_anchor_count(messages) == 0
+    assert default_anchor_count([SYSTEM, _user("x")]) == engine._leading_anchor_count([SYSTEM, _user("x")]) == 1

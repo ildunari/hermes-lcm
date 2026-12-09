@@ -941,6 +941,7 @@ class CompactionMixin:
             messages,
             current_tokens=current_tokens,
             host_counted_messages=host_counted_messages,
+            anchor_count=self._leading_anchor_count(messages),
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
             tokenizer=active_tokenizer_name(),

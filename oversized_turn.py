@@ -30,7 +30,6 @@ OVERSIZED_TURN_ERROR_CODE = "lcm_input_too_large"
 OVERSIZED_TURN_MIN_MARGIN_TOKENS = 16_000
 _MIN_MARGIN_MAX_WINDOW_FRACTION = 4
 
-_OVERHEAD_ROLES = frozenset({"system", "developer"})
 
 # The host's ``current_tokens`` may describe the previous request, and its
 # estimator differs from cl100k on every message, so the gap between it and
@@ -135,6 +134,12 @@ def oversized_turn_provider_budget(
     return max(1, budget)
 
 
+def default_anchor_count(messages: List[Dict[str, Any]]) -> int:
+    """Mirror of ``LCMEngine._leading_anchor_count``: only a leading system message."""
+    first = messages[0] if messages else None
+    return 1 if isinstance(first, dict) and first.get("role") == "system" else 0
+
+
 def find_oversized_newest_turn(
     messages: List[Dict[str, Any]],
     *,
@@ -143,6 +148,7 @@ def find_oversized_newest_turn(
     reserve_tokens_floor: int,
     tokenizer: str,
     host_counted_messages: Optional[List[Dict[str, Any]]] = None,
+    anchor_count: Optional[int] = None,
 ) -> Optional[OversizedTurnError]:
     """Return the error to raise when the newest user turn cannot fit.
 
@@ -151,7 +157,8 @@ def find_oversized_newest_turn(
     ordinary history and compaction may summarize it.
 
     Overhead is what must travel with that turn no matter how much history is
-    compacted: the leading system/developer message, plus whatever the host
+    compacted: the engine's non-compactable leading anchors (``anchor_count``,
+    the leading system message by default), plus whatever the host
     counted in ``current_tokens`` beyond the listed messages (its system
     prompt and tool schemas), capped at a quarter of the budget. Without a
     host figure only the listed system messages are known, and
@@ -176,14 +183,15 @@ def find_oversized_newest_turn(
     if budget is None:
         return None
     newest_tokens = count_message_tokens(newest)
-    # Only the leading system/developer message is a permanent anchor (the
-    # engine's ``_leading_anchor_count``); later system notices are ordinary
-    # history that compaction may summarize, so they are not overhead.
-    first = messages[0] if len(messages) > 1 else None
-    listed_overhead = (
-        count_message_tokens(first)
-        if isinstance(first, dict) and first.get("role") in _OVERHEAD_ROLES
-        else 0
+    # Only messages the engine never compacts are overhead: by default the
+    # leading system message (``LCMEngine._leading_anchor_count``). Later
+    # system notices and developer messages are history that compaction may
+    # summarize.
+    if anchor_count is None:
+        anchor_count = default_anchor_count(messages)
+    anchor_count = max(0, min(int(anchor_count), len(messages) - 1))
+    listed_overhead = sum(
+        count_message_tokens(msg) for msg in messages[:anchor_count] if isinstance(msg, dict)
     )
     host_gap = 0
     overhead_known = False
