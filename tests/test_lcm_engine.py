@@ -13150,7 +13150,13 @@ class TestSessionRollover:
         engine.threshold_tokens = 100000
         engine._last_boundary_skip_time = time.time()
 
-        assert not engine.should_compress(200000)
+        # Over the threshold but within the oversized-turn budget
+        # (200,000 - 16,000): the cooldown holds compaction back.
+        assert not engine.should_compress(184000)
+        # A figure over that budget asks for one no-summary admission pass
+        # (hermes_lcm.oversized_turn); summaries stay held back.
+        assert engine.should_compress(200000)
+        assert engine._oversized_turn_only_request is True
 
     def test_live_auxiliary_child_session_does_not_rebind_shared_engine(self, tmp_path):
         hermes_home = tmp_path / "hermes-home"

@@ -36,6 +36,9 @@ class ResetStateMixin:
         self._last_oversized_turn = None
         self._oversized_turn_only_request = False
         self._active_replay_view_pending_send = False
+        self._last_active_replay_source_host_tokens = None
+        self._host_tokens_for_preflight = None
+        self._oversized_turn_admission_spent = False
         self._last_condensation_suppressed_reason = ""
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""

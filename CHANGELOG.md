@@ -34,23 +34,28 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   importable from `hermes_lcm.errors`) instead of returning the over-budget
   context unchanged. Budget, per the recorded design decision:
   `context_length - max(reserve_tokens_floor, 16000)`, then
-  `min(..., max_assembly_tokens)` when that cap is set. Overhead is the leading
-  system message plus the host's `current_tokens` gap (system prompt and tool
-  schemas) less an allowance for estimator drift on compactable history; a host
-  figure that alone fills the budget is treated as stale and not charged. When
-  the window is unknown or the margin leaves no budget (windows of 16K or less,
-  or a reserve at/above the window), the guard is off and says so in
-  `lcm_status.oversized_turn_guard` and a one-time warning. The text is stored
+  `min(..., max_assembly_tokens)` when that cap is set; a turn is refused when
+  it needs strictly more. Overhead is the leading system message plus the
+  host's `current_tokens` gap (system prompt and tool schemas), measured with
+  Hermes' own `estimate_messages_tokens_rough` (the plugin's counter only when
+  that is not importable) and charged in full. If the margin leaves no budget
+  (windows of 16K or less, or a reserve at/above the window), the configuration
+  is reported as invalid and the guard checks against the whole window instead
+  (approved by Kosta). Only an unknown window disables it. The text is stored
   byte-exact and never truncated; the error carries the token counts, budget
   and overage, and `lcm_status.oversized_turn` holds them until the next
-  `compress()` call (an empty call included). Both engine hooks request
-  `compress()` for such a turn even during a boundary cooldown; the cooldown
-  still blocks summary work. Hermes' local clients show the error text; its
-  chat gateway shows a generic failure reply. Limitation: a host path that
-  never calls the engine (for example Hermes' cheap preflight gate on a short
-  transcript below threshold, which can happen when `0.85 x window` exceeds the
-  budget, i.e. windows under about 107K) is not covered. Backlog compaction and
-  the compaction threshold are unchanged.
+  `compress()` call (an empty call included). During a boundary cooldown the
+  engine hooks still request one no-summary `compress()` admission pass when
+  the turn, or the host's figure, exceeds the budget; summary work stays held
+  back. Hermes' local clients show the error text; its chat gateway shows a
+  generic failure reply. Limitations: host paths that never call the engine
+  (for example `compression_enabled` off) are not covered. Outside a cooldown,
+  a short transcript below the compaction threshold, where Hermes skips the
+  turn-start hooks, is not covered either. There the in-loop `should_compress()`
+  gets only a below-threshold figure and no messages; an admission pass for
+  every such request was not added. That only arises when `0.85 x window`
+  exceeds the budget, i.e. windows under about 107K. Backlog compaction and the
+  compaction threshold are unchanged.
 
 ## v1.0.0-rc.1 - 2026-09-03
 

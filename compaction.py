@@ -20,7 +20,7 @@ import logging
 import math
 import time
 from concurrent.futures import CancelledError, wait as wait_for_futures
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import hashlib
 import json
 
@@ -135,29 +135,41 @@ class CompactionMixin:
                 return False
             return tokens >= self.threshold_tokens
         self._oversized_turn_only_request = False
+        self._host_tokens_for_preflight = None
         if self._compression_boundary_cooldown_active():
-            return self._cooldown_oversized_turn_request()
-        tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
-        if self._should_force_overflow_recovery(observed_tokens=tokens):
-            return True
-        if self.threshold_tokens <= 0:
-            return False
-        return tokens >= self.threshold_tokens
+            wants = self._oversized_turn_admission_request(prompt_tokens)
+        else:
+            tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
+            wants = self._should_force_overflow_recovery(observed_tokens=tokens) or (
+                self.threshold_tokens > 0 and tokens >= self.threshold_tokens
+            )
+        if not wants and prompt_tokens is not None and prompt_tokens > 0:
+            # Hermes' turn-start pass calls should_compress(figure) and, only
+            # when that says no, should_compress_preflight(messages) on the
+            # list it measured. Keep the figure for that hook so its
+            # oversized-turn probe sees the host's system prompt and tool
+            # schemas. compress() and a provider response discard it.
+            self._host_tokens_for_preflight = int(prompt_tokens)
+        return wants
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
         self._discard_session_end_handoff()
         self._oversized_turn_only_request = False
+        host_tokens = getattr(self, "_host_tokens_for_preflight", None)
+        self._host_tokens_for_preflight = None
         wants_compress = self._should_compress_preflight(messages)
-        if not wants_compress and self._preflight_sees_oversized_newest_turn(messages):
+        if not wants_compress and self._preflight_sees_oversized_newest_turn(
+            messages, host_tokens
+        ):
             # compress() is where the split-input error is raised; the host
             # swallows exceptions from this hook, so ask it to call compress().
             # This runs even during a boundary cooldown: the refusal produces
             # no summary, and the cooldown exists only to hold back summary
-            # work. Under the cooldown, mark the request so that, should
-            # compress() find the turn fits after all, it runs no summary.
+            # work. The request is an admission pass: should compress() find
+            # the turn fits after all, it runs no summary.
             self._preflight_cleanup_only = False
-            self._oversized_turn_only_request = self._compression_boundary_cooldown_active()
+            self._oversized_turn_only_request = True
             wants_compress = True
         if not wants_compress:
             return False
@@ -926,33 +938,56 @@ class CompactionMixin:
             if acquired:
                 self._compaction_run_lock.release()
 
-    def _cooldown_oversized_turn_request(self) -> bool:
-        """During a boundary cooldown, still ask for compress() to refuse a turn.
+    def _oversized_turn_admission_request(self, prompt_tokens: Optional[int]) -> bool:
+        """During a boundary cooldown, ask for a no-summary compress() when needed.
 
-        ``should_compress`` gets no messages, so this reads the replay view the
-        last ingest produced, and only while no compress() has run since (in
-        Hermes, ingest by ``should_compress_preflight`` before the in-loop
-        pre-API check). Only the view's anchors count as overhead here, so a
-        stale or partial view can only miss a refusal, never invent one. The
-        request is marked so compress() runs no summary work if the turn turns
-        out to fit: the cooldown still holds for backlog.
+        ``should_compress`` gets the host's figure but no messages.
+
+        * If this request was already ingested (no compress() and no provider
+          response since), the figure is paired with that replay view and the
+          host list, and compress() is requested only if the newest turn
+          cannot fit. The host gap is measured with the host's estimator
+          against that list (``oversized_turn.host_overhead_gap``).
+        * If it was not (Hermes' cheap turn-start gate skips the engine hooks
+          for a short transcript below the threshold), the figure alone is
+          the evidence: when it exceeds the provider budget, one admission
+          pass is requested so compress() can see the messages. Only one per
+          request: after it, this path says no until a provider response.
+
+        A request made here is tagged, so compress() runs no summary work if
+        the turn fits after all: the cooldown still holds for backlog.
         """
-        if not getattr(self, "_active_replay_view_pending_send", False):
-            # No ingest since the last compress(): the view is an old request.
-            return False
-        view = getattr(self, "_last_active_replay_messages", None)
-        if not view:
-            return False
-        # No host figure here: it was measured against the host's list, and
-        # this view may be smaller after ingest cleanup, so the gap could add
-        # removed content back as overhead. compress() charges it properly.
-        if self._oversized_newest_turn(list(view), None) is None:
-            return False
+        current = int(prompt_tokens) if prompt_tokens is not None and prompt_tokens > 0 else None
+        if getattr(self, "_active_replay_view_pending_send", False):
+            view = getattr(self, "_last_active_replay_messages", None)
+            if not view:
+                return False
+            if self._oversized_newest_turn(
+                list(view),
+                current,
+                host_counted_tokens=getattr(self, "_last_active_replay_source_host_tokens", None),
+            ) is None:
+                return False
+        else:
+            if current is None or getattr(self, "_oversized_turn_admission_spent", False):
+                return False
+            if not self._session_id or self._bypasses_lcm_context_management():
+                return False
+            budget = self._oversized_turn_guard_status().get("provider_budget")
+            if budget is None or current <= int(budget):
+                return False
         self._oversized_turn_only_request = True
         return True
 
-    def _preflight_sees_oversized_newest_turn(self, messages: List[Dict[str, Any]]) -> bool:
-        """Cheap preflight probe on the replay-safe view ingest just produced."""
+    def _preflight_sees_oversized_newest_turn(
+        self, messages: List[Dict[str, Any]], host_tokens: Optional[int] = None
+    ) -> bool:
+        """Preflight probe on the replay-safe view ingest just produced.
+
+        ``host_tokens`` is the figure Hermes passed to should_compress() for
+        this same list just before calling this hook; without it only the
+        listed anchors count as overhead.
+        """
         if not messages or not self._session_id:
             return False
         replay = None
@@ -962,13 +997,18 @@ class CompactionMixin:
                 replay = cached(messages)
             except Exception:  # pragma: no cover - the probe only decides whether to call compress()
                 logger.debug("LCM oversized-turn preflight could not read the replay view", exc_info=True)
-        return self._oversized_newest_turn(replay if replay is not None else messages, None) is not None
+        return self._oversized_newest_turn(
+            replay if replay is not None else messages,
+            host_tokens,
+            host_counted_messages=messages,
+        ) is not None
 
     def _oversized_newest_turn(
         self,
         messages: List[Dict[str, Any]],
         current_tokens: Optional[int],
         host_counted_messages: Optional[List[Dict[str, Any]]] = None,
+        host_counted_tokens: Optional[Tuple[int, str]] = None,
     ) -> Optional[OversizedTurnError]:
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return None
@@ -977,6 +1017,7 @@ class CompactionMixin:
             messages,
             current_tokens=current_tokens,
             host_counted_messages=host_counted_messages,
+            host_counted_tokens=host_counted_tokens,
             anchor_count=self._leading_anchor_count(messages),
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
@@ -1001,13 +1042,14 @@ class CompactionMixin:
             return
         self._oversized_turn_guard_warned = key
         logger.warning(
-            "LCM oversized-turn guard inactive: context_length=%d leaves no budget after the "
-            "%d-token margin (max(reserve_tokens_floor=%d, %d)); oversized user turns are not "
-            "refused for this window",
+            "LCM oversized-turn guard: context_length=%d leaves no budget after the %d-token "
+            "margin (max(reserve_tokens_floor=%d, %d)); this configuration is invalid, so user "
+            "turns are checked against the full %d-token window instead",
             state["context_length"],
             state["margin_tokens"],
             state["reserve_tokens_floor"],
             OVERSIZED_TURN_MIN_MARGIN_TOKENS,
+            state["provider_budget"],
         )
 
     def _raise_if_oversized_newest_turn(
@@ -1172,14 +1214,23 @@ class CompactionMixin:
 
         self._last_compression_status = "running"
         self._last_compression_noop_reason = ""
-        # Set by should_compress() when it asked for this call only so the
-        # oversized-turn guard can refuse during a boundary cooldown.
-        # Honoured only while the cooldown it stands in for is still active,
-        # so a request the host never followed up cannot suppress later work.
+        # Set by a hook that asked for this call only so the oversized-turn
+        # guard can refuse (an admission pass). If the turn fits after all,
+        # this call runs no summary work. Honoured only for the request the
+        # hook saw (no compress() and no provider response since), so a
+        # request the host never followed up cannot suppress later work.
         oversized_turn_only_request = bool(
             getattr(self, "_oversized_turn_only_request", False)
-        ) and self._compression_boundary_cooldown_active()
+        ) and (
+            bool(getattr(self, "_active_replay_view_pending_send", False))
+            or self._compression_boundary_cooldown_active()
+        )
+        if oversized_turn_only_request:
+            # One admission pass per request: should_compress() will not ask
+            # again on the figure alone until a provider response.
+            self._oversized_turn_admission_spent = True
         self._oversized_turn_only_request = False
+        self._host_tokens_for_preflight = None
         self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
         entry_clock = getattr(self, "_compress_entry_monotonic", None)

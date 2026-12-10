@@ -156,6 +156,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .store import MessageStore, _normalize_observed_at
+from .oversized_turn import host_messages_tokens
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
@@ -857,6 +858,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # host for compress() only so the oversized-turn guard can refuse.
         self._oversized_turn_only_request = False
         self._active_replay_view_pending_send = False
+        self._last_active_replay_source_host_tokens: Optional[tuple[int, str]] = None
+        self._host_tokens_for_preflight: Optional[int] = None
+        self._oversized_turn_admission_spent = False
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
         self._leaf_summary_calls_started = 0
@@ -1537,6 +1541,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        # A provider response means the ingested request was sent: its replay
+        # view and the host figure kept for the oversized-turn probes are spent.
+        self._active_replay_view_pending_send = False
+        self._host_tokens_for_preflight = None
+        self._oversized_turn_admission_spent = False
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
@@ -5079,8 +5088,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
             active_replay_messages
         )
+        # During a boundary cooldown should_compress() gets no messages, so keep
+        # the host-estimator size of the list the host handed in for its
+        # oversized-turn check (a count, never the messages themselves).
+        self._last_active_replay_source_host_tokens = (
+            host_messages_tokens(original_messages)
+            if self._compression_boundary_cooldown_active()
+            else None
+        )
         # A view ingested outside compress() describes the request the host is
-        # about to send; compress() marks it consumed when it finishes.
+        # about to send; compress() or a provider response marks it consumed.
         self._active_replay_view_pending_send = True
         self._write_generated_ignored_placeholder_hash_counts(
             self._generated_placeholder_digest_budget_for_active_replay(active_replay_messages)

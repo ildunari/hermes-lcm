@@ -18,6 +18,8 @@ from hermes_lcm.db_bootstrap import (
     classify_version_mismatch,
 )
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.externalize import load_externalized_payload
+from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.oversized_turn import (
     OVERSIZED_TURN_MIN_MARGIN_TOKENS,
     OversizedTurnError,
@@ -337,3 +339,16 @@ def test_fresh_tail_60k_does_not_allow_oversize_prompt(make_engine, reserve):
     status = engine.get_status()
     assert status["overflow_recovery_failed"] is True
     assert status["oversized_turn"]["overage_tokens"] == error.overage_tokens
+    # The refused turn is stored: the raw row (or its byte-exact externalized
+    # payload) equals the original text, and every input row has a store row.
+    rows = engine._store.get_session_messages("verification")
+    assert len(rows) == len(messages)
+    by_id = {row["store_id"]: row for row in rows}
+    assert error.store_id in by_id
+    stored = by_id[error.store_id]["content"]
+    refs = extract_all_externalized_payload_refs(stored)
+    if refs:
+        stored = load_externalized_payload(
+            refs[0], config=engine._config, hermes_home=engine._hermes_home
+        )["content"]
+    assert stored == newest["content"]
