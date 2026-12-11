@@ -36,6 +36,7 @@ from .message_content import text_content_for_pattern_matching
 from .oversized_turn import (
     GUARD_REASON_NO_BUDGET,
     OVERSIZED_TURN_MIN_MARGIN_TOKENS,
+    HostOverheadEvidence,
     OversizedTurnError,
     find_oversized_newest_turn,
     oversized_turn_guard_state,
@@ -943,25 +944,29 @@ class CompactionMixin:
 
         ``should_compress`` gets the host's figure but no messages.
 
-        * If this request was already ingested (no compress() and no provider
-          response since), the figure is paired with that replay view and the
-          host list, and compress() is requested only if the newest turn
-          cannot fit. The host gap is measured with the host's estimator
-          against that list (``oversized_turn.host_overhead_gap``).
-        * If it was not (Hermes' cheap turn-start gate skips the engine hooks
-          for a short transcript below the threshold), the figure alone is
-          the evidence: when it exceeds the provider budget, one admission
-          pass is requested so compress() can see the messages. Only one per
-          request: after it, this path says no until a provider response.
+        * If this request was already ingested by the turn-start hook (no
+          compress() and no provider response since) and that view ends with
+          the user turn being sent, the figure is paired with that replay view
+          and the host list, and compress() is requested only if the newest
+          turn cannot fit.
+        * Otherwise (Hermes' cheap turn-start gate skips the engine hooks for
+          a short transcript below the threshold, or the only ingested view is
+          a completed transcript), the figure alone is the evidence: when it
+          exceeds the provider budget, one admission pass is requested so
+          compress() can see the messages. One per request: a provider
+          response, a refusal or the next turn's ``pre_llm_call`` ends the
+          request, so the next request gets its own pass.
 
         A request made here is tagged, so compress() runs no summary work if
         the turn fits after all: the cooldown still holds for backlog.
         """
         current = int(prompt_tokens) if prompt_tokens is not None and prompt_tokens > 0 else None
-        if getattr(self, "_active_replay_view_pending_send", False):
-            view = getattr(self, "_last_active_replay_messages", None)
-            if not view:
-                return False
+        view = (
+            getattr(self, "_last_active_replay_messages", None)
+            if getattr(self, "_active_replay_view_pending_send", False)
+            else None
+        )
+        if view and isinstance(view[-1], dict) and view[-1].get("role") == "user":
             if self._oversized_newest_turn(
                 list(view),
                 current,
@@ -1013,11 +1018,16 @@ class CompactionMixin:
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return None
         self._note_oversized_turn_guard_state()
+        evidence = getattr(self, "_host_overhead_evidence", None)
+        if evidence is None:
+            evidence = self._host_overhead_evidence = HostOverheadEvidence()
         return find_oversized_newest_turn(
             messages,
             current_tokens=current_tokens,
             host_counted_messages=host_counted_messages,
             host_counted_tokens=host_counted_tokens,
+            host_overhead_evidence=evidence,
+            usage_epoch=int(getattr(self, "_host_usage_epoch", 0) or 0),
             anchor_count=self._leading_anchor_count(messages),
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
@@ -1066,9 +1076,12 @@ class CompactionMixin:
         if error is None:
             return
         # A refused turn consumes this compress() call; a cleanup-only request
-        # armed by a hook must not leak into the next call.
+        # armed by a hook must not leak into the next call. The refusal also
+        # ends this request without a provider call, so the next attempt is a
+        # new request and gets its own admission pass.
         self._preflight_cleanup_only = False
         self._oversized_turn_only_request = False
+        self._oversized_turn_admission_spent = False
         try:
             error.store_id = self._get_store_id_map_for_messages(messages).get(id(messages[-1]))
         except Exception:  # pragma: no cover - the id is diagnostic only
@@ -1227,7 +1240,8 @@ class CompactionMixin:
         )
         if oversized_turn_only_request:
             # One admission pass per request: should_compress() will not ask
-            # again on the figure alone until a provider response.
+            # again on the figure alone until the request ends (a provider
+            # response, a refusal, or the next turn's pre_llm_call).
             self._oversized_turn_admission_spent = True
         self._oversized_turn_only_request = False
         self._host_tokens_for_preflight = None

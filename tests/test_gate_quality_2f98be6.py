@@ -330,7 +330,9 @@ def test_fresh_tail_60k_does_not_allow_oversize_prompt(make_engine, reserve):
     assert error.context_length == context_length
     assert error.newest_turn_tokens == newest_tokens
     assert error.overhead_tokens == overhead
-    assert error.overhead_known is True
+    # Only the listed system message is overhead; the host figure here is a
+    # first, unproven estimate, so nothing beyond it is charged.
+    assert error.overhead_known is False
     assert error.overage_tokens == newest_tokens + overhead - budget
     assert error.message_index == 1
     assert f"{error.overage_tokens:,} tokens over" in str(error)

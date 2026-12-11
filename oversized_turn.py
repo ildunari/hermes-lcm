@@ -26,9 +26,19 @@ the guard falls back to the physical window: a turn that needs more than the
 whole window is still refused. Both states show in
 :func:`oversized_turn_guard_state` and ``lcm_status``.
 
-Host overhead is measured with the host's own estimator (see
-:func:`host_overhead_gap`), so estimator drift on history is not mistaken for
-fixed overhead and real fixed overhead is never discounted.
+Host overhead (system prompt, tool schemas) is charged only when it is
+proven (Kosta chose this, option A of the round-three provenance decision).
+Hermes' ``current_tokens`` is not always a plain estimate: it is often real
+provider usage from the previous response plus a rough estimate of what was
+appended since, sometimes floored at that usage or built from a
+provider-native projection of the transcript. ``current_tokens`` minus an
+estimate of the messages is then a mix of fixed overhead and history drift
+that no subtraction can separate, and the plugin cannot see the host's tool
+schemas or which formula produced the figure. :class:`HostOverheadEvidence`
+proves the overhead from the figures themselves; until it has, the turn is
+checked with only the overhead the plugin can see (the leading system
+message) and ``overhead_known`` is False. A turn that is really too big then
+reaches the provider, which rejects it with its own overflow error.
 """
 
 from __future__ import annotations
@@ -56,6 +66,8 @@ OVERSIZED_TURN_MIN_MARGIN_TOKENS = 16_000
 OVERHEAD_SOURCE_LISTED = "listed"
 OVERHEAD_SOURCE_HOST_ESTIMATOR = "listed+host_gap(host_estimator)"
 OVERHEAD_SOURCE_PLUGIN_ESTIMATOR = "listed+host_gap(plugin_estimator)"
+# The host figure left a gap, but no fixed overhead is proven yet: not charged.
+OVERHEAD_SOURCE_UNVERIFIED = "listed;host_gap_unverified"
 
 HOST_ESTIMATOR = "host_estimator"
 PLUGIN_ESTIMATOR = "plugin_estimator"
@@ -99,6 +111,7 @@ class OversizedTurnError(RuntimeError):
         overhead_source: str = OVERHEAD_SOURCE_LISTED,
         max_assembly_tokens: int = 0,
         budget_basis: str = GUARD_REASON_ACTIVE,
+        observed_host_gap_tokens: int = 0,
     ) -> None:
         self.newest_turn_tokens = int(newest_turn_tokens)
         self.overhead_tokens = int(overhead_tokens)
@@ -119,6 +132,7 @@ class OversizedTurnError(RuntimeError):
         self.host_gap_tokens = int(host_gap_tokens)
         self.overhead_source = overhead_source
         self.budget_basis = budget_basis
+        self.observed_host_gap_tokens = int(observed_host_gap_tokens)
         super().__init__(user_message(self.overage_tokens))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -130,6 +144,7 @@ class OversizedTurnError(RuntimeError):
             "overhead_source": self.overhead_source,
             "listed_overhead_tokens": self.listed_overhead_tokens,
             "host_gap_tokens": self.host_gap_tokens,
+            "observed_host_gap_tokens": self.observed_host_gap_tokens,
             "overhead_alone_exceeds_budget": self.overhead_tokens >= self.provider_budget,
             "budget_basis": self.budget_basis,
             "reserve_tokens": self.reserve_tokens,
@@ -262,14 +277,79 @@ def host_messages_tokens(messages: List[Dict[str, Any]]) -> Tuple[int, str]:
 def host_overhead_gap(
     host_counted_messages: List[Dict[str, Any]], current_tokens: int
 ) -> Tuple[int, str]:
-    """What the host counted beyond its messages: system prompt, tool schemas.
+    """``current_tokens`` minus the host's estimate of its messages.
 
-    Charged in full. It is not discounted for compactable history and not
-    rejected for its size: measured with the host's own estimator it carries
-    no drift on the messages, so all of it travels with the request.
+    For a plain host estimate this is exactly the system prompt and tool
+    schemas. For a usage-anchored figure it also carries the difference
+    between real usage and the estimate of older history, so on its own it
+    proves nothing; see :class:`HostOverheadEvidence`.
     """
     counted, estimator = host_messages_tokens(host_counted_messages)
     return max(0, int(current_tokens) - counted), estimator
+
+
+class HostOverheadEvidence:
+    """Proves when part of a host figure is fixed overhead.
+
+    A plain host estimate is ``estimate(messages) + estimate(system prompt) +
+    estimate(tool schemas)``, so ``figure - estimate(messages)`` (the gap) is
+    the same number for every message list. A usage-anchored figure is real
+    prompt + completion tokens from the latest provider response plus an
+    estimate of the messages appended since. Its gap is also constant while
+    that one anchor prices a growing list (a retry, a tool loop), but it moves
+    whenever a new provider response re-anchors it, because real tokens and
+    the estimate of the history differ.
+
+    So a gap is proven only when the same gap was seen for two message lists
+    of different size *and* in two different usage epochs (a provider response
+    with real usage in between). The proven gap is the host's own estimate of
+    its system prompt and tool schemas, which travel with every request, so it
+    is then charged in full: a later figure whose gap is larger (history the
+    anchor counts as more tokens than the estimate) cannot raise the charge,
+    and one whose gap is smaller cannot lower it. Without proof nothing is
+    charged.
+
+    A different gap proven later replaces the earlier one. The proof is reset
+    with the session counters and on a model switch (the system prompt and
+    tool set can change there). Nothing is persisted.
+    """
+
+    MAX_KEYS = 32
+    MAX_PER_KEY = 4
+
+    def __init__(self) -> None:
+        self._seen: Dict[Tuple[str, int], List[Tuple[int, int]]] = {}
+        self.proven: Optional[Tuple[str, int]] = None
+
+    def observe(self, gap: int, counted_tokens: int, estimator: str, usage_epoch: int) -> None:
+        """Record one ``(figure, message list)`` pair seen in ``usage_epoch``."""
+        gap = int(gap)
+        if gap <= 0:
+            return
+        key = (str(estimator), gap)
+        sample = (int(counted_tokens), int(usage_epoch))
+        samples = self._seen.get(key)
+        if samples is None:
+            if len(self._seen) >= self.MAX_KEYS:
+                self._seen.pop(next(iter(self._seen)))
+            samples = self._seen[key] = []
+        if any(c != sample[0] and e != sample[1] for c, e in samples):
+            self.proven = key
+        if sample not in samples and len(samples) < self.MAX_PER_KEY:
+            samples.append(sample)
+
+    def charge(self, estimator: str) -> int:
+        """Proven fixed overhead for figures from ``estimator`` (0 if none)."""
+        if self.proven is None or self.proven[0] != str(estimator):
+            return 0
+        return self.proven[1]
+
+    def proven_tokens(self) -> Optional[int]:
+        return self.proven[1] if self.proven else None
+
+    def reset(self) -> None:
+        self._seen.clear()
+        self.proven = None
 
 
 def default_anchor_count(messages: List[Dict[str, Any]]) -> int:
@@ -289,6 +369,8 @@ def find_oversized_newest_turn(
     host_counted_messages: Optional[List[Dict[str, Any]]] = None,
     anchor_count: Optional[int] = None,
     host_counted_tokens: Optional[Tuple[int, str]] = None,
+    host_overhead_evidence: Optional[HostOverheadEvidence] = None,
+    usage_epoch: int = 0,
 ) -> Optional[OversizedTurnError]:
     """Return the error to raise when the newest user turn cannot fit.
 
@@ -303,10 +385,14 @@ def find_oversized_newest_turn(
       leading system message by default), counted with the plugin's tokenizer;
     * what the host counted in ``current_tokens`` beyond its messages (its
       system prompt and tool schemas), measured with the host's own estimator
-      (:func:`host_overhead_gap`) and charged in full.
+      (:func:`host_overhead_gap`), charged only once ``host_overhead_evidence``
+      has proven it fixed overhead (``usage_epoch`` counts provider responses
+      with real usage). The proven value is charged, not this figure's own
+      gap, which is reported as ``observed_host_gap_tokens``.
 
-    Without a host figure only the anchors are known and ``overhead_known`` is
-    False. ``messages`` is what will actually be sent (the replay-safe view
+    The same rule applies when the budget falls back to the physical window.
+    Without a proven host gap only the anchors are known and
+    ``overhead_known`` is False. ``messages`` is what will actually be sent (the replay-safe view
     after ingest cleanup); ``host_counted_messages`` is the list the host
     measured for ``current_tokens`` and defaults to ``messages``;
     ``host_counted_tokens`` is that list's ``host_messages_tokens`` result when
@@ -337,27 +423,31 @@ def find_oversized_newest_turn(
         count_message_tokens(msg) for msg in messages[:anchor_count] if isinstance(msg, dict)
     )
     host_gap = 0
+    observed_gap = 0
     overhead_known = False
     source = OVERHEAD_SOURCE_LISTED
-    if state["reason"] == GUARD_REASON_NO_BUDGET:
-        # Configuration-error path: the recorded margin leaves no budget, so
-        # the guard is a physical-window backstop for what it measures itself
-        # (the turn and its anchors): a message larger than the whole window
-        # is refused. The host figure is not charged on this path.
-        source = OVERHEAD_SOURCE_LISTED
-    elif current_tokens is not None and current_tokens > 0:
+    if current_tokens is not None and current_tokens > 0:
+        # The physical-window fallback (``margin_leaves_no_budget``) prices
+        # the same request, so it charges the same proven overhead.
         if host_counted_tokens is not None:
             counted_tokens, estimator = host_counted_tokens
-            host_gap = max(0, int(current_tokens) - int(counted_tokens))
+            counted_tokens = int(counted_tokens)
         else:
             counted = messages if host_counted_messages is None else host_counted_messages
-            host_gap, estimator = host_overhead_gap(counted, int(current_tokens))
-        overhead_known = True
-        source = (
-            OVERHEAD_SOURCE_HOST_ESTIMATOR
-            if estimator == HOST_ESTIMATOR
-            else OVERHEAD_SOURCE_PLUGIN_ESTIMATOR
-        )
+            counted_tokens, estimator = host_messages_tokens(counted)
+        observed_gap = max(0, int(current_tokens) - counted_tokens)
+        if host_overhead_evidence is not None:
+            host_overhead_evidence.observe(observed_gap, counted_tokens, estimator, usage_epoch)
+            host_gap = host_overhead_evidence.charge(estimator)
+        if host_gap > 0:
+            overhead_known = True
+            source = (
+                OVERHEAD_SOURCE_HOST_ESTIMATOR
+                if estimator == HOST_ESTIMATOR
+                else OVERHEAD_SOURCE_PLUGIN_ESTIMATOR
+            )
+        elif observed_gap > 0:
+            source = OVERHEAD_SOURCE_UNVERIFIED
     overhead = listed_overhead + host_gap
     if newest_tokens + overhead <= budget:
         return None
@@ -375,4 +465,5 @@ def find_oversized_newest_turn(
         overhead_source=source,
         max_assembly_tokens=max_assembly_tokens,
         budget_basis=state["reason"],
+        observed_host_gap_tokens=observed_gap,
     )

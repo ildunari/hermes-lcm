@@ -116,6 +116,21 @@ def _context_for(newest, *, overhead_tokens, margin, delta):
     return count_message_tokens(newest) + overhead_tokens + margin - delta
 
 
+def _prove_host_overhead(engine, overhead):
+    """Show the engine a plain host estimate twice, as a real session does.
+
+    A plain estimate leaves the same ``figure - estimate(messages)`` gap for
+    every message list; seen for two lists in two usage epochs (a provider
+    response with real usage in between), the gap is proven fixed overhead.
+    Uses throwaway one-message lists the guard checks but never stores.
+    """
+    for text in ("first plain estimate", "second, longer plain estimate"):
+        probe = [_user(text)]
+        engine._oversized_newest_turn(probe, count_messages_tokens(probe) + overhead)
+        engine.update_from_response({"prompt_tokens": 100, "completion_tokens": 1})
+    assert engine._host_overhead_evidence.proven_tokens() == overhead
+
+
 def _stored_text(engine, store_id):
     rows = {row["store_id"]: row for row in engine._store.get_session_messages("oversized")}
     content = rows[store_id]["content"]
@@ -207,6 +222,7 @@ def test_host_overhead_alone_can_push_a_fitting_turn_over(make_engine):
     engine = make_engine(context_length=context_length)
     messages = [SYSTEM, newest]
     host_extra = 5_000  # e.g. tool schemas the plugin never sees
+    _prove_host_overhead(engine, host_extra)
 
     with pytest.raises(OversizedTurnError) as caught:
         engine.compress(messages, current_tokens=count_messages_tokens(messages) + host_extra)
@@ -591,9 +607,11 @@ def test_large_host_overhead_is_charged_in_full(make_engine):
     """Quickfire P2-1: 64K window, 16K reserve, 35,004 newest, 30,000 host-only gap.
 
     The old guard capped the gap at a quarter of the budget (12,000) and let a
-    request bigger than the whole window through as ``noop``.
+    request bigger than the whole window through as ``noop``. Proven host
+    overhead is still charged in full.
     """
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    _prove_host_overhead(engine, 30_000)
     newest = _turn_of(35_004)
     messages = [newest]  # no listed anchors: all overhead comes from the host
     newest_tokens = count_message_tokens(newest)
@@ -618,6 +636,7 @@ def test_large_host_overhead_boundary(make_engine):
     """With 30,000 of host overhead, budget-overhead fits and one more token does not."""
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
     host_gap = 30_000
+    _prove_host_overhead(engine, host_gap)
     fits = _turn_of(48_000 - host_gap)
     engine.compress([fits], current_tokens=count_message_tokens(fits) + host_gap)
     assert engine.last_compression_status != "input_too_large"
@@ -631,9 +650,10 @@ def test_large_host_overhead_boundary(make_engine):
 # --- Quickfire round 2 -------------------------------------------------------
 #
 # The host's figure is measured against its own messages with its own
-# estimator (Hermes' ``estimate_messages_tokens_rough``), so the gap is the
-# system prompt and tool schemas the plugin cannot see. It is charged in full:
-# never rejected for its size, never discounted for history.
+# estimator (Hermes' ``estimate_messages_tokens_rough``), so a plain estimate
+# leaves exactly the system prompt and tool schemas the plugin cannot see.
+# Once proven (round 3), that overhead is charged in full: never rejected for
+# its size, never discounted for history.
 
 
 @pytest.mark.parametrize("gap", [47_999, 48_000, 60_000])
@@ -644,6 +664,7 @@ def test_real_host_overhead_at_and_past_the_budget_is_still_charged(make_engine,
     returned noop). The refusal is now continuous across the cutoff.
     """
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    _prove_host_overhead(engine, gap)
     newest = _turn_of(20_004)
 
     with pytest.raises(OversizedTurnError) as caught:
@@ -663,6 +684,7 @@ def test_real_host_overhead_with_history_is_not_discounted(make_engine, cheap_su
     Round 2 took a quarter of the history (10,001) off the gap and compacted.
     """
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000, leaf_chunk_tokens=5_000)
+    _prove_host_overhead(engine, 20_000)
     reply = {"role": "assistant", "content": "ok"}
     history = [_turn_of(40_001 - count_message_tokens(reply)), reply]
     newest = _turn_of(35_004)
@@ -679,6 +701,7 @@ def test_real_host_overhead_with_history_is_not_discounted(make_engine, cheap_su
 def test_control_real_overhead_with_history_that_fits(make_engine, cheap_summaries):
     """Control: the same history and gap with a turn that fits compacts normally."""
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000, leaf_chunk_tokens=5_000)
+    _prove_host_overhead(engine, 20_000)
     history = [_turn_of(39_995), {"role": "assistant", "content": "ok"}]
     newest = _turn_of(28_000)
     messages = [*history, newest]
@@ -692,6 +715,7 @@ def test_control_real_overhead_with_history_that_fits(make_engine, cheap_summari
 def test_control_real_overhead_exactly_at_the_cutoff_fits(make_engine):
     """Control: newest + real overhead == budget is sent."""
     engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    _prove_host_overhead(engine, 48_000 - 20_004)
     newest = _turn_of(20_004)
     engine.compress([newest], current_tokens=20_004 + (48_000 - 20_004))
     assert engine.last_compression_status != "input_too_large"
@@ -731,6 +755,10 @@ def test_host_gap_is_measured_with_the_host_estimator(make_engine, cheap_summari
     newest = _turn_of(35_004)
     messages = [*history, newest]
     real_overhead = 20_000
+    # Proof from two earlier plain estimates, measured with the host estimator.
+    for text in ("a", "bb" * 50):
+        engine._oversized_newest_turn([_user(text)], host_estimator([_user(text)]) + real_overhead)
+        engine.update_from_response({"prompt_tokens": 100, "completion_tokens": 1})
     host_figure = host_estimator(messages) + real_overhead
     assert host_figure - count_messages_tokens(messages) != real_overhead  # estimators disagree
 
@@ -768,6 +796,7 @@ def test_genuine_refusal_does_not_compact_or_summarize(make_engine, monkeypatch)
     )
     history = [_turn_of(39_995), {"role": "assistant", "content": "ok"}]
     messages = [*history, _turn_of(35_004)]
+    _prove_host_overhead(engine, 20_000)
 
     with pytest.raises(OversizedTurnError):
         engine.compress(messages, current_tokens=count_messages_tokens(messages) + 20_000)
@@ -818,6 +847,7 @@ def test_cooldown_host_overhead_only_refusal_reaches_compress(make_engine, monke
     monkeypatch.setattr(
         escalation, "_invoke_summary_llm_chain", lambda *a, **kw: summaries.append(1) or "S."
     )
+    _prove_host_overhead(engine, 20_000)
     _start_boundary_cooldown(engine)
 
     if order == "hermes":
@@ -849,6 +879,7 @@ def test_preflight_charges_the_figure_from_the_preceding_should_compress(make_en
     messages = [_turn_of(35_004)]
     figure = engine.threshold_tokens - 1
     assert 48_000 < figure < engine.threshold_tokens
+    _prove_host_overhead(engine, figure - 35_004)
 
     assert engine.should_compress(figure) is False
     assert engine.should_compress_preflight(messages) is True
@@ -900,6 +931,7 @@ def test_cooldown_in_loop_hook_alone_requests_one_admission_pass(make_engine, mo
     monkeypatch.setattr(
         escalation, "_invoke_summary_llm_chain", lambda *a, **kw: summaries.append(1) or "S."
     )
+    _prove_host_overhead(engine, 20_000)
     _start_boundary_cooldown(engine)
 
     assert engine.should_compress(55_004) is True
@@ -946,8 +978,10 @@ def test_cooldown_should_compress_alone_reads_only_a_fresh_view(make_engine):
     assert engine.should_compress(40_000) is True
     with pytest.raises(OversizedTurnError):
         engine.compress(big, current_tokens=40_000)
-    # The view and the one admission pass were consumed; no re-trigger.
-    assert engine.should_compress(70_000) is False
+    # The view was consumed. The refusal ended that request, so a later
+    # request whose figure alone is over the budget gets its own pass.
+    assert engine.should_compress(40_000) is False
+    assert engine.should_compress(70_000) is True
 
 
 def test_cooldown_still_holds_back_fitting_backlog(make_engine, monkeypatch):
@@ -1017,3 +1051,292 @@ def test_error_is_importable_from_the_documented_path():
 
     assert Public is OversizedTurnError
     assert code == "lcm_input_too_large"
+
+
+
+# --- Quickfire round 3 -------------------------------------------------------
+#
+# P2-1 (approved option A): Hermes' figure is often provider usage plus an
+# estimate of what was appended since. The gap left after subtracting an
+# estimate of the messages is then not fixed overhead, so it is charged only
+# once proven (``_prove_host_overhead``).
+
+
+def _anchored_figure(messages, real_prior, priced):
+    """Hermes' anchored pressure: real usage for ``priced`` rows + estimate of the rest."""
+    return real_prior + count_messages_tokens(messages[priced:])
+
+
+def test_anchored_figure_drift_is_not_fixed_overhead(make_engine, cheap_summaries):
+    """Round 3 P2-1: 64K/48K budget, 32,005 new turn, anchored on compactable history.
+
+    The provider reported 53,000 prompt tokens for ~33,000 estimated tokens of
+    history, so the figure is ~20K above the estimate of the list. Round 2
+    charged that difference as overhead and refused 3,982 over without
+    compacting. Unproven, it is now reported, not charged, and the backlog
+    compacts.
+    """
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000,
+                         fresh_tail_count=1, leaf_chunk_tokens=5_000)
+    history = [_user(" red" * 33_000), {"role": "assistant", "content": "ok"}]
+    newest = _turn_of(32_005)
+    messages = [*history, newest]
+    figure = _anchored_figure(messages, 53_000 + 1, priced=2)
+    drift = figure - count_messages_tokens(messages)
+    assert 32_005 + drift > 48_000  # charged, the drift alone would refuse
+
+    engine.compress(messages, current_tokens=figure)
+
+    # Not refused: the backlog is compacted, as without the guard. What the
+    # pre-existing overflow recovery then assembles is outside this guard.
+    assert engine.last_compression_status == "compacted"
+    assert engine.get_status()["oversized_turn"] is None
+    assert len(engine._dag.get_session_nodes("oversized")) >= 1
+
+
+def test_anchored_figure_drift_does_not_raise_proven_overhead(make_engine, cheap_summaries):
+    """Drift upward on top of proven overhead: only the proven amount is charged."""
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000,
+                         fresh_tail_count=1, leaf_chunk_tokens=5_000)
+    _prove_host_overhead(engine, 4_000)
+    history = [_user(" red" * 33_000), {"role": "assistant", "content": "ok"}]
+    newest = _turn_of(32_005)
+    messages = [*history, newest]
+    figure = _anchored_figure(messages, 53_000 + 1, priced=2) + 4_000
+
+    engine.compress(messages, current_tokens=figure)
+
+    assert engine.last_compression_status == "compacted"  # 32,005 + 4,000 fits
+    assert engine.get_status()["oversized_turn"] is None
+
+
+def test_anchored_figure_drift_downward_does_not_hide_proven_overhead(make_engine):
+    """Drift the other way: history the provider counts as fewer tokens than the
+    estimate shrinks the observed gap, but the proven overhead is still charged."""
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    _prove_host_overhead(engine, 20_000)
+    history = [_user(" red" * 33_000), {"role": "assistant", "content": "ok"}]
+    newest = _turn_of(35_004)
+    messages = [*history, newest]
+    # Real usage 18,000 below the estimate of the history: observed gap ~2,000.
+    real_prior = count_messages_tokens(history) - 18_000 + 20_000
+    figure = _anchored_figure(messages, real_prior, priced=2)
+    assert figure - count_messages_tokens(messages) < 20_000
+
+    with pytest.raises(OversizedTurnError) as caught:
+        engine.compress(messages, current_tokens=figure)
+
+    error = caught.value
+    assert error.host_gap_tokens == 20_000
+    assert error.overhead_known is True
+    assert error.observed_host_gap_tokens == figure - count_messages_tokens(messages)
+    assert error.overage_tokens == 35_004 + 20_000 - 48_000
+
+
+def test_unproven_gap_is_reported_and_only_the_turn_is_checked(make_engine):
+    """No proof yet: a turn that alone exceeds the budget is still refused, with
+    the host gap reported but not charged."""
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    newest = _turn_of(48_001)
+
+    with pytest.raises(OversizedTurnError) as caught:
+        engine.compress([newest], current_tokens=48_001 + 9_000)
+
+    error = caught.value
+    assert error.overhead_tokens == 0
+    assert error.overhead_known is False
+    assert error.overhead_source == "listed;host_gap_unverified"
+    assert error.observed_host_gap_tokens == 9_000
+    assert error.overage_tokens == 1
+
+
+def test_unproven_gap_control_turn_at_budget_is_sent(make_engine):
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    engine.compress([_turn_of(48_000)], current_tokens=48_000 + 9_000)
+    assert engine.last_compression_status != "input_too_large"
+
+
+def test_constant_gap_within_one_usage_epoch_is_not_proof(make_engine):
+    """One anchor prices a growing list with a constant gap; that is not proof."""
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    for text in ("one", "two two", "three three three"):
+        probe = [_user(text)]
+        engine._oversized_newest_turn(probe, count_messages_tokens(probe) + 20_000)
+    assert engine._host_overhead_evidence.proven_tokens() is None
+    engine.update_from_response({"prompt_tokens": 100, "completion_tokens": 1})
+    probe = [_user("four four four four")]
+    engine._oversized_newest_turn(probe, count_messages_tokens(probe) + 20_000)
+    assert engine._host_overhead_evidence.proven_tokens() == 20_000
+
+
+def test_same_list_in_two_epochs_is_not_proof(make_engine):
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    probe = [_user("same list")]
+    for _ in range(2):
+        engine._oversized_newest_turn(probe, count_messages_tokens(probe) + 20_000)
+        engine.update_from_response({"prompt_tokens": 100, "completion_tokens": 1})
+    assert engine._host_overhead_evidence.proven_tokens() is None
+
+
+def test_proof_resets_with_the_session_and_the_model(make_engine):
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    _prove_host_overhead(engine, 20_000)
+    engine.update_model("other-model", 64_000)
+    assert engine._host_overhead_evidence.proven_tokens() is None
+    _prove_host_overhead(engine, 20_000)
+    engine._reset_session_counters()
+    assert engine._host_overhead_evidence.proven_tokens() is None
+
+
+# P2-2: cooldown admission state is scoped to one request.
+
+_COOLDOWN_TOOLS = 20_024
+
+
+def _cooldown_engine(make_engine, monkeypatch, summaries):
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000)
+    monkeypatch.setattr(
+        escalation, "_invoke_summary_llm_chain", lambda *a, **kw: summaries.append(1) or "S."
+    )
+    _prove_host_overhead(engine, _COOLDOWN_TOOLS)
+    _start_boundary_cooldown(engine)
+    return engine
+
+
+def test_cooldown_completed_turn_ingest_does_not_suppress_the_next_request(
+    make_engine, monkeypatch
+):
+    """Round 3 P2-2 (1): post_llm_call ingests the finished [user, assistant]
+    transcript after the response. That view must not stand in for the next
+    request: the figure-only check still asks for the admission pass."""
+    summaries = []
+    engine = _cooldown_engine(make_engine, monkeypatch, summaries)
+    history = [_user("small prior request"), {"role": "assistant", "content": "ok"}]
+    engine.update_from_response({"prompt_tokens": 30, "completion_tokens": 1})
+    engine.ingest(history)  # what the registered post_llm_call hook does
+    assert engine._active_replay_view_pending_send is False
+
+    messages = [*history, _turn_of(32_005)]
+    figure = count_messages_tokens(messages) + _COOLDOWN_TOOLS
+    assert engine.should_compress(figure) is True
+    with pytest.raises(OversizedTurnError) as caught:
+        engine.compress(messages, current_tokens=figure)
+    assert caught.value.host_gap_tokens == _COOLDOWN_TOOLS
+    assert summaries == []
+
+
+def test_cooldown_refusal_does_not_spend_the_next_attempts_admission_pass(
+    make_engine, monkeypatch
+):
+    """Round 3 P2-2 (2): the same refused request sent again in one cooldown is
+    checked again; the first refusal does not leave the pass spent."""
+    summaries = []
+    engine = _cooldown_engine(make_engine, monkeypatch, summaries)
+    history = [_user("small prior request"), {"role": "assistant", "content": "ok"}]
+    messages = [*history, _turn_of(32_005)]
+    figure = count_messages_tokens(messages) + _COOLDOWN_TOOLS
+
+    for _attempt in (1, 2):
+        engine.begin_turn_request()  # pre_llm_call of each attempt
+        assert engine.should_compress(figure) is True
+        with pytest.raises(OversizedTurnError):
+            engine.compress(list(messages), current_tokens=figure)
+        assert engine.last_compression_status == "input_too_large"
+    # Even without a pre_llm_call in between (an in-turn retry), the refusal
+    # ended the request, so the check runs again.
+    assert engine.should_compress(figure) is True
+    assert summaries == []
+    assert engine._compression_boundary_cooldown_active()
+
+
+def test_refusal_status_clears_when_a_later_request_is_sent(make_engine, monkeypatch):
+    summaries = []
+    engine = _cooldown_engine(make_engine, monkeypatch, summaries)
+    figure = 32_005 + _COOLDOWN_TOOLS
+    assert engine.should_compress(figure) is True
+    with pytest.raises(OversizedTurnError):
+        engine.compress([_turn_of(32_005)], current_tokens=figure)
+    assert engine.get_status()["oversized_turn"] is not None
+
+    engine.begin_turn_request()
+    assert engine.should_compress(500 + _COOLDOWN_TOOLS) is False  # small turn fits
+    engine.update_from_response({"prompt_tokens": 600, "completion_tokens": 3})
+    status = engine.get_status()
+    assert status["oversized_turn"] is None
+    assert status["overflow_recovery_failed"] is False
+    assert engine.last_compression_status != "input_too_large"
+
+
+def test_usage_less_response_also_ends_the_request(make_engine, monkeypatch):
+    summaries = []
+    engine = _cooldown_engine(make_engine, monkeypatch, summaries)
+    figure = 32_005 + _COOLDOWN_TOOLS
+    assert engine.should_compress(figure) is True
+    with pytest.raises(OversizedTurnError):
+        engine.compress([_turn_of(32_005)], current_tokens=figure)
+    engine.note_usage_less_response()
+    assert engine.get_status()["oversized_turn"] is None
+    assert engine.last_compression_status != "input_too_large"
+
+
+def test_cooldown_admission_pass_for_fitting_input_runs_no_summary(make_engine, monkeypatch):
+    """Control: an admission pass after a completed-turn ingest, whose turn fits
+    after all, runs zero summaries and leaves the DAG empty."""
+    engine = make_engine(context_length=64_000, reserve_tokens_floor=16_000, leaf_chunk_tokens=5_000)
+    summaries = []
+    monkeypatch.setattr(
+        escalation, "_invoke_summary_llm_chain", lambda *a, **kw: summaries.append(1) or "S."
+    )
+    backlog = [_user(f"Turn {i}." + " red" * 6_000) for i in range(10)]
+    completed = [SYSTEM, *backlog, {"role": "assistant", "content": "ok"}]
+    messages = [*completed, _user("hello")]
+    figure = count_messages_tokens(messages)
+    assert figure > 48_000
+    engine.update_from_response({"prompt_tokens": 30, "completion_tokens": 1})
+    engine.ingest(completed)
+    _start_boundary_cooldown(engine)
+
+    assert engine.should_compress(figure) is True
+    engine.compress(messages, current_tokens=figure)
+    assert engine.last_compression_status != "input_too_large"
+    assert summaries == []
+    assert engine._dag.get_session_nodes("oversized") == []
+
+
+# P2-3: the physical-window fallback prices the same request.
+
+
+@pytest.mark.parametrize("delta,raises", [(0, False), (1, True)])
+def test_physical_window_fallback_charges_proven_overhead(make_engine, caplog, delta, raises):
+    """16,000 window, 2,000 proven fixed overhead: 14,000 fits, 14,001 is refused.
+
+    Round 2 dropped the host gap on this path, so a 15,005 turn with 2,000 of
+    overhead (17,005 in a 16,000 window) came back ``noop``.
+    """
+    engine = make_engine(context_length=16_000)
+    with caplog.at_level("WARNING"):
+        _prove_host_overhead(engine, 2_000)
+        newest = _turn_of(14_000 + delta)
+        if raises:
+            with pytest.raises(OversizedTurnError) as caught:
+                engine.compress([newest], current_tokens=14_000 + delta + 2_000)
+            error = caught.value
+            assert error.overage_tokens == 1
+            assert error.host_gap_tokens == 2_000
+            assert error.budget_basis == "margin_leaves_no_budget"
+            assert error.provider_budget == 16_000
+        else:
+            engine.compress([newest], current_tokens=14_000 + 2_000)
+            assert engine.last_compression_status != "input_too_large"
+    guard = engine.get_status()["oversized_turn_guard"]
+    assert guard["reason"] == "margin_leaves_no_budget"
+    assert guard["configured_budget"] == 0
+    assert "configuration is invalid" in caplog.text
+
+
+def test_physical_window_fallback_review_case_15005_plus_2000(make_engine):
+    engine = make_engine(context_length=16_000)
+    _prove_host_overhead(engine, 2_000)
+    with pytest.raises(OversizedTurnError) as caught:
+        engine.compress([_turn_of(15_005)], current_tokens=15_005 + 2_000)
+    assert caught.value.overage_tokens == 1_005
