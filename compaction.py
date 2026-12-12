@@ -36,7 +36,6 @@ from .message_content import text_content_for_pattern_matching
 from .oversized_turn import (
     GUARD_REASON_NO_BUDGET,
     OVERSIZED_TURN_MIN_MARGIN_TOKENS,
-    HostOverheadEvidence,
     OversizedTurnError,
     find_oversized_newest_turn,
     oversized_turn_guard_state,
@@ -1018,16 +1017,11 @@ class CompactionMixin:
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return None
         self._note_oversized_turn_guard_state()
-        evidence = getattr(self, "_host_overhead_evidence", None)
-        if evidence is None:
-            evidence = self._host_overhead_evidence = HostOverheadEvidence()
         return find_oversized_newest_turn(
             messages,
             current_tokens=current_tokens,
             host_counted_messages=host_counted_messages,
             host_counted_tokens=host_counted_tokens,
-            host_overhead_evidence=evidence,
-            usage_epoch=int(getattr(self, "_host_usage_epoch", 0) or 0),
             anchor_count=self._leading_anchor_count(messages),
             context_length=int(self.context_length or 0),
             reserve_tokens_floor=int(self._config.reserve_tokens_floor or 0),
