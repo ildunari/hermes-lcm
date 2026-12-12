@@ -33,6 +33,16 @@ class ResetStateMixin:
         self._context_probed = False
         self._context_probe_persistable = False
         self._last_overflow_recovery_failed = False
+        self._last_oversized_turn = None
+        self._oversized_turn_only_request = False
+        self._active_replay_view_pending_send = False
+        self._last_active_replay_source_host_tokens = None
+        self._host_tokens_for_preflight = None
+        self._oversized_turn_admission_spent = False
+        evidence = getattr(self, "_host_overhead_evidence", None)
+        if evidence is not None:
+            evidence.reset()
+        self._host_usage_epoch = 0
         self._last_condensation_suppressed_reason = ""
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""

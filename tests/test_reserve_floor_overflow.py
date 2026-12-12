@@ -67,9 +67,10 @@ def test_reserve_floor_forced_recovery_summarizes_despite_threshold_gate(tmp_pat
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
     try:
         messages = _messages()
-        # Host-observed request (system prompt + tools) is over the reserve cap
-        # even though the message bodies alone are tiny.
-        engine.compress(messages, current_tokens=490_000)
+        # Host-observed request (system prompt + tools) reaches the reserve cap
+        # even though the message bodies alone are tiny. At the cap the newest
+        # turn still fits its budget, so the oversized-turn guard stays out.
+        engine.compress(messages, current_tokens=480_000)
         assert calls, "forced overflow recovery must not be blocked"
         assert engine._dag.get_session_nodes("reserve-session")
     finally:

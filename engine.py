@@ -156,6 +156,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .store import MessageStore, _normalize_observed_at
+from .oversized_turn import HostOverheadEvidence, host_messages_tokens
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
@@ -852,6 +853,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._summary_spend_guard_override: Optional[SummarySpendGuard] = None
         self._last_overflow_recovery_failed = False
+        self._last_oversized_turn: Optional[dict[str, Any]] = None
+        # Set by should_compress()/should_compress_preflight() when they ask the
+        # host for compress() only so the oversized-turn guard can refuse.
+        self._oversized_turn_only_request = False
+        self._active_replay_view_pending_send = False
+        self._last_active_replay_source_host_tokens: Optional[tuple[int, str]] = None
+        self._host_tokens_for_preflight: Optional[int] = None
+        # The current request already had its cooldown admission pass.
+        self._oversized_turn_admission_spent = False
+        # Proof that part of the host figure is fixed overhead, and the count
+        # of provider responses with real usage it is measured against.
+        self._host_overhead_evidence = HostOverheadEvidence()
+        self._host_usage_epoch = 0
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
         self._leaf_summary_calls_started = 0
@@ -1471,6 +1485,45 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     # -- ContextEngine required methods ------------------------------------
 
+    def _note_request_sent(self) -> None:
+        """A provider answered the request: per-request guard state is spent.
+
+        The ingested replay view, the host figure kept for the oversized-turn
+        probes and the cooldown admission pass all described that request. A
+        refusal recorded for an earlier attempt no longer describes the
+        session either, so its status is cleared.
+        """
+        self._active_replay_view_pending_send = False
+        self._host_tokens_for_preflight = None
+        self._oversized_turn_admission_spent = False
+        if getattr(self, "_last_oversized_turn", None):
+            self._last_oversized_turn = None
+            self._last_overflow_recovery_failed = False
+            if self._last_compression_status == "input_too_large":
+                self._last_compression_status = "idle"
+                self._last_compression_noop_reason = ""
+
+    def begin_turn_request(self) -> None:
+        """A new user turn starts (``pre_llm_call``): per-request state resets.
+
+        Anything kept for the previous request (an ingested view the host
+        never sent, a spent admission pass after an interrupted turn) must not
+        decide the new request's checks. A recorded refusal stays visible in
+        ``lcm_status`` until the next compress() call or provider response.
+        """
+        if self._thread_context_stateless():
+            return
+        self._active_replay_view_pending_send = False
+        self._host_tokens_for_preflight = None
+        self._oversized_turn_admission_spent = False
+        self._oversized_turn_only_request = False
+
+    def note_usage_less_response(self) -> None:
+        """Hermes calls this for a provider response that carried no usage."""
+        if self._thread_context_stateless():
+            return
+        self._note_request_sent()
+
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():
             auxiliary_session_id = self._thread_context_session_id()
@@ -1532,6 +1585,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        # A provider response means the ingested request was sent: its replay
+        # view and the host figure kept for the oversized-turn probes are spent.
+        self._note_request_sent()
+        if self.last_prompt_tokens > 0:
+            # Real usage re-anchors Hermes' figures: a new usage epoch for the
+            # host-overhead proof. A usage-less response does not.
+            self._host_usage_epoch = int(getattr(self, "_host_usage_epoch", 0) or 0) + 1
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
@@ -1995,6 +2055,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     conversation_id=self._conversation_id,
                 )
                 self._ingest_messages(messages)
+                # A completed transcript (post_llm_call) is not a request about
+                # to be sent; it must not stand in for the next request in the
+                # cooldown admission check.
+                self._active_replay_view_pending_send = False
                 self._record_ingest_success()
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 logger.debug(
@@ -3439,6 +3503,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     self._ingest_cursor = 0
                     self._last_compacted_store_id = 0
                     self._last_overflow_recovery_failed = False
+                    self._last_oversized_turn = None
                     self._last_condensation_suppressed_reason = ""
                 self._lcm_current_start_allows_bypass_lineage = True
                 self._apply_session_start_metadata(session_id, kwargs)
@@ -3506,6 +3571,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._ingest_cursor = 0
             self._last_compacted_store_id = 0
             self._last_overflow_recovery_failed = False
+            self._last_oversized_turn = None
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(
@@ -4787,6 +4853,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             status["ignore_pattern_dropped_count"] = self._ignore_pattern_dropped_count
             status["ingest_reconciliation"] = dict(self._last_ingest_reconciliation)
             status["overflow_recovery_failed"] = self._last_overflow_recovery_failed
+            status["oversized_turn"] = (
+                dict(self._last_oversized_turn) if self._last_oversized_turn else None
+            )
+            status["oversized_turn_guard"] = self._oversized_turn_guard_status()
             status["condensation_suppressed_reason"] = self._last_condensation_suppressed_reason
             status["conversation_id"] = conversation_id
             if lifecycle_state is not None:
@@ -4849,6 +4919,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        # A new model can bring a different system prompt and tool set.
+        evidence = getattr(self, "_host_overhead_evidence", None)
+        if evidence is not None:
+            evidence.reset()
         self._set_context_length(context_length, source="update_model")
         self._update_model_pending_session_start = True
 
@@ -5068,6 +5142,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
             active_replay_messages
         )
+        # During a boundary cooldown should_compress() gets no messages, so keep
+        # the host-estimator size of the list the host handed in for its
+        # oversized-turn check (a count, never the messages themselves).
+        self._last_active_replay_source_host_tokens = (
+            host_messages_tokens(original_messages)
+            if self._compression_boundary_cooldown_active()
+            else None
+        )
+        # A view ingested outside compress() describes the request the host is
+        # about to send; compress() or a provider response marks it consumed.
+        self._active_replay_view_pending_send = True
         self._write_generated_ignored_placeholder_hash_counts(
             self._generated_placeholder_digest_budget_for_active_replay(active_replay_messages)
         )

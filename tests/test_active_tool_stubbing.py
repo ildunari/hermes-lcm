@@ -373,7 +373,12 @@ def test_flag_off_plain_preflight_cooldown_blocks_threshold_and_overflow(make_en
     )
     engine.threshold_tokens = 1
     engine._last_boundary_skip_time = time.time()
-    messages = [{"role": "user", "content": "plain branch pressure " * 100}]
+    # Backlog pressure, not a newest user turn: an oversized newest user turn
+    # is refused even during the cooldown (tests/test_oversized_turn.py).
+    messages = [
+        {"role": "user", "content": "plain branch pressure " * 100},
+        {"role": "assistant", "content": "ok"},
+    ]
 
     assert engine._should_force_overflow_recovery(messages=messages) is True
     assert engine.should_compress_preflight(messages) is False

@@ -541,6 +541,14 @@ def register(ctx):
                 )
                 if active_engine is None or getattr(active_engine, "name", None) != "lcm":
                     return None
+                # A new user turn is a new request for the oversized-turn
+                # guard: state kept for the previous request must not leak in.
+                begin_turn = getattr(active_engine, "begin_turn_request", None)
+                if callable(begin_turn):
+                    try:
+                        begin_turn()
+                    except Exception:
+                        logger.debug("LCM begin_turn_request failed", exc_info=True)
                 return _pre_llm_context(active_engine, recall_policy, payload)
 
             register_hook("pre_llm_call", _on_pre_llm_call)

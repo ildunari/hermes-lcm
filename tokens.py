@@ -93,6 +93,11 @@ def _get_encoder():
     return _encoder if _encoder_ready else None
 
 
+def active_tokenizer_name() -> str:
+    """Name of the tokenizer behind current counts (``estimate`` without tiktoken)."""
+    return "cl100k_base" if _get_encoder() is not None else "estimate"
+
+
 def _fallback_token_estimate(text: str) -> int:
     # Latin text is ~4 chars/token, but CJK and other non-Latin scripts
     # tokenize far denser (~1-2 tokens/char). A flat len//4 undercounts them
