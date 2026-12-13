@@ -156,7 +156,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .store import MessageStore, _normalize_observed_at
-from .oversized_turn import HostOverheadEvidence, host_messages_tokens
+from .oversized_turn import host_messages_tokens
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
@@ -862,10 +862,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._host_tokens_for_preflight: Optional[int] = None
         # The current request already had its cooldown admission pass.
         self._oversized_turn_admission_spent = False
-        # Proof that part of the host figure is fixed overhead, and the count
-        # of provider responses with real usage it is measured against.
-        self._host_overhead_evidence = HostOverheadEvidence()
-        self._host_usage_epoch = 0
         self._last_condensation_suppressed_reason = ""
         # Leaf summary attempts started through the rescue loop (budget accounting).
         self._leaf_summary_calls_started = 0
@@ -1588,10 +1584,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # A provider response means the ingested request was sent: its replay
         # view and the host figure kept for the oversized-turn probes are spent.
         self._note_request_sent()
-        if self.last_prompt_tokens > 0:
-            # Real usage re-anchors Hermes' figures: a new usage epoch for the
-            # host-overhead proof. A usage-less response does not.
-            self._host_usage_epoch = int(getattr(self, "_host_usage_epoch", 0) or 0) + 1
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
@@ -4919,10 +4911,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
-        # A new model can bring a different system prompt and tool set.
-        evidence = getattr(self, "_host_overhead_evidence", None)
-        if evidence is not None:
-            evidence.reset()
         self._set_context_length(context_length, source="update_model")
         self._update_model_pending_session_start = True
 
