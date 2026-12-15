@@ -954,6 +954,50 @@ def is_externalized_placeholder(text: str) -> bool:
     return bool(_EXTERNALIZED_REF_RE.fullmatch(stripped))
 
 
+def verified_replay_payload(
+    ref: str, *, role: str, session_id: str, config, hermes_home: str,
+) -> Dict[str, Any] | None:
+    """Resolve a durable reference only if its scope, lengths and digest still match."""
+    if not ref or Path(ref).name != ref or not ref.endswith(".json"):
+        return None
+    directory = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+    payload = _read_legacy_externalized_payload_json(directory / ref, storage_dir=directory)
+    if not payload or payload.get("session_id") != session_id or payload.get("role") != role:
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str) or not content or payload.get("content_chars") != len(content):
+        return None
+    try:
+        if (payload.get("content_bytes") != len(content.encode("utf-8"))
+                or not ref.rpartition("_")[0].endswith(f"_{_content_digest_prefix(content)}")):
+            return None
+    except UnicodeEncodeError:
+        return None
+    return {**payload, "ref": ref}
+
+
+def verified_externalized_replay_content(
+    marker: str, *, role: str, call_id: str | None, session_id: str, config, hermes_home: str,
+    saved_generation: Dict[str, Any] | None = None, preview_sha256: str | None = None,
+) -> str | None:
+    """Only the durable row can identify a sidecar. Verify the entire marker."""
+    payload = verified_replay_payload(
+        extract_externalized_ref(marker) or "", role=role, session_id=session_id, config=config, hermes_home=hermes_home,
+    )
+    kinds = ("tool_result",) if role == "tool" else ("raw_payload", "media_payload")
+    if (not payload or payload.get("kind") not in kinds
+            or (payload.get("tool_call_id") or "") != (call_id or "")
+            or _build_externalized_placeholder(payload) != marker):
+        return None
+    if saved_generation is not None and not any(
+        all(entry.get(field) == value for field, value in saved_generation.items())
+        and _persisted_output_marker_matches_preview_digest(entry, preview_sha256 or "", config=config)
+        for entry in _persisted_output_marker_entries(payload)
+    ):
+        return None
+    return payload["content"]
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None
@@ -2063,16 +2107,19 @@ def externalize_ingest_payload(
         return None
 
     summary = _externalized_summary(path, payload)
-    placeholder = (
-        f"[Externalized LCM ingest payload: kind={_placeholder_metadata(summary.get('kind') or kind)}; "
-        f"field={_placeholder_metadata(summary.get('field_path') or '?')}; chars={summary.get('content_chars', 0)}; "
-        f"bytes={summary.get('content_bytes', 0)}; ref={summary.get('ref', '')}]"
-    )
     return {
-        "placeholder": placeholder,
+        "placeholder": build_ingest_placeholder(summary),
         "path": path,
         "payload": payload,
     }
+
+
+def build_ingest_placeholder(summary: Dict[str, Any]) -> str:
+    return (
+        f"[Externalized LCM ingest payload: kind={_placeholder_metadata(summary['kind'])}; "
+        f"field={_placeholder_metadata(summary.get('field_path') or '?')}; chars={summary.get('content_chars', 0)}; "
+        f"bytes={summary.get('content_bytes', 0)}; ref={summary.get('ref', '')}]"
+    )
 
 
 def maybe_externalize_tool_output(

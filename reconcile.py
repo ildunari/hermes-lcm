@@ -21,13 +21,15 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
+    is_externalized_placeholder,
     load_externalized_payload,
+    verified_externalized_replay_content,
 )
 from .ingest_protection import (
     _add_inline_persisted_output_generation_metadata,
@@ -38,18 +40,61 @@ from .ingest_protection import (
     _is_hermes_persisted_output_marker,
     _json_has_duplicate_object_keys,
     _persisted_output_marker_identity_digest,
+    _persisted_output_preview_prefix_digest,
     _persisted_output_saved_path,
+    extract_ingest_externalized_refs,
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
+    restore_verified_replay_value,
 )
 from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
+from .store import _normalize_observed_at
 
 import logging
 
 logger = logging.getLogger(__name__)
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
+_ORDERED_REPLAY_LIMIT = 512
+
+
+class _ReplayKey(NamedTuple):
+    role: str
+    content: str
+    call_id: str | None
+    calls: str
+    tool_name: str | None
+    observed_at: float | None
+
+
+class _CallOccurrence(NamedTuple):
+    index: int
+    request_stamp: float | None
+    call_stamp: float | None
+
+    def distinct_from(self, other: _CallOccurrence, separator: int) -> bool:
+        return (other.index < separator < self.index
+                or (self.call_stamp is not None and other.call_stamp is not None
+                    and self.call_stamp != other.call_stamp)
+                or (self.request_stamp is not None and other.request_stamp is not None
+                    and self.request_stamp != other.request_stamp))
+
+
+def _same_replay_stamp(msg: dict, row: dict) -> bool:
+    stored = row.get("observed_at") if row.get("observed_at_source") == "host_message_timestamp" else None
+    # Gateway replay strips the timestamp key from assistant and tool rows.
+    # Only the omitted field is neutral; payload and scope still have to match.
+    if stored is not None and "timestamp" not in msg:
+        role = msg.get("role")
+        return role in ("assistant", "tool") and role == row.get("role")
+    # Hermes can add a timestamp to an undated event on reload from state.db.
+    incoming = _normalize_observed_at(msg.get("timestamp"))
+    return incoming == stored or (
+        stored is None and incoming is not None
+        and msg.get("_db_persisted") is True and bool(msg.get("message_uid"))
+        and incoming <= (row.get("ingested_at") or 0)
+    )
 
 
 class ReconcileMixin:
@@ -404,7 +449,8 @@ class ReconcileMixin:
     def _stored_tail_for_sanitized_active_replay(
         self,
         stored_tail: list[tuple[str, str, str, str]],
-    ) -> list[tuple[str, str, str, str]]:
+        rows: list[Dict[str, Any]] | None,
+    ) -> tuple[list[tuple[str, str, str, str]], list[Dict[str, Any]]]:
         """Mirror active-context cleanup for restart replay reconciliation.
 
         Raw storage remains lossless. This view is used only to reconcile a
@@ -412,11 +458,14 @@ class ReconcileMixin:
         assistant rows may be removed or have internal content stripped.
         """
         sanitized_tail: list[tuple[str, str, str, str]] = []
-        for identity in stored_tail:
+        sanitized_rows = []
+        for index, identity in enumerate(stored_tail):
             cleaned_identity = self._active_cleanup_replay_identity(identity)
             if cleaned_identity is not None:
                 sanitized_tail.append(cleaned_identity)
-        return sanitized_tail
+                if rows:
+                    sanitized_rows.append(rows[index])
+        return sanitized_tail, sanitized_rows
 
     def _find_reconciled_cursor_for_store_tail(
         self,
@@ -428,7 +477,7 @@ class ReconcileMixin:
         session_count: int,
         raw_session_count: int,
     ) -> int | None:
-        sanitized_replay_tail = self._stored_tail_for_sanitized_active_replay(stored_tail)
+        sanitized_replay_tail, sanitized_rows = self._stored_tail_for_sanitized_active_replay(stored_tail, stored_tail_rows)
         effective_session_count = len(sanitized_replay_tail)
         sanitized_tail_collapsed = len(sanitized_replay_tail) < len(stored_tail)
         boundary_messages = list(stored_tail_rows or [])
@@ -444,6 +493,57 @@ class ReconcileMixin:
                     "tool_call_id": tool_call_id,
                     "tool_calls": decoded_tool_calls,
                 })
+
+        def checked_cursor(cursor, candidate, *, sanitized=False):
+            # Legacy equivalence cannot overrule contrary evidence on the
+            # actual suffix it selected, even if the first tool group failed.
+            if not stored_tail_rows or not any(m.get("tool_calls") for m in candidate):
+                return cursor
+            rows = sanitized_rows if sanitized else stored_tail_rows
+            if sanitized and sanitized_tail_collapsed:
+                # A corrupt or foreign payload cannot prove that a row was
+                # reasoning-only and the host was allowed to omit it.
+                visible = {id(row) for row in rows}
+                for row in stored_tail_rows:
+                    if id(row) not in visible and (
+                        not self._same_replay_scope(row)
+                        or (self._has_replay_reference(row) and self._full_replay_pair({}, row)[1] is None)
+                    ):
+                        return 0
+            for msg, row in zip(reversed(candidate), reversed(rows)):
+                if (not self._same_replay_scope(msg) or not self._same_replay_scope(row)
+                        or not _same_replay_stamp(msg, row)
+                        or (self._is_replayed_context_scaffold_message(messages[0])
+                            and msg.get("role") == "tool" and _is_hermes_persisted_output_marker(msg.get("content"))
+                            and is_externalized_placeholder(row.get("content"))
+                            and self._saved_tool_replay_key(msg, row) is None)
+                        or (self._has_replay_reference(row) and self._full_replay_pair(msg, row)[1] is None)):
+                    return next((i for i, m in enumerate(messages[:cursor])
+                                 if not self._is_replayed_context_scaffold_message(m)), cursor)
+            # The fallback handles histories beyond the ordered window. A
+            # matching redaction or repeat cannot prove an unanswered run.
+            pending_start = len(candidate)
+            while pending_start and candidate[pending_start - 1].get("role") == "user":
+                pending_start -= 1
+            if pending_start < len(candidate):
+                prior = set()
+                for index, msg in enumerate(candidate):
+                    if msg.get("role") != "user":
+                        continue
+                    text = normalize_content_value(msg.get("content")) or ""
+                    if index >= pending_start and (_has_lossy_sensitive_redaction(text) or text in prior):
+                        # A host may reuse the same dict for repeated turns.
+                        # Count from the matched end, skipping filtered rows.
+                        pos = len(candidate) - 1
+                        for i in range(cursor - 1, -1, -1):
+                            if messages[i] is candidate[pos]:
+                                if pos == pending_start:
+                                    return i
+                                pos -= 1
+                        return 0
+                    prior.add(text)
+            return cursor
+
         effective_fresh_tail_count = self._fresh_tail_boundary(boundary_messages).count
         empty_prefix_cursor: int | None = None
         for cursor in range(len(messages), -1, -1):
@@ -530,17 +630,32 @@ class ReconcileMixin:
                 for msg in candidate_identity_messages
             )
             if (matches_visible_sanitized_tail or matches_visible_raw_tail) and not early_candidate_has_unrecoverable_persisted_marker:
-                return cursor
+                return checked_cursor(cursor, candidate_visible_messages, sanitized=not matches_visible_raw_tail)
             candidate_has_persisted_marker = any(
                 str(msg.get("role") or "") == "tool"
                 and _is_hermes_persisted_output_marker(normalize_content_value(msg.get("content")) or "")
                 for msg in candidate_identity_messages
             )
-            matches_durable_persisted_output_full_replay = self._matches_persisted_output_durable_full_replay(
+            matches_durable_raw = self._matches_persisted_output_durable_full_replay(
                 candidate_identity_messages,
                 candidate_prefix,
                 stored_tail,
                 stored_tail_rows,
+            )
+            # When the host actually omitted reasoning, compare the saved
+            # result and timestamps on the same visible rows. Require the
+            # complete session and a row-bound file generation, not a suffix.
+            matches_durable_persisted_output_full_replay = matches_durable_raw or (
+                sanitized_tail_collapsed and candidate_has_persisted_marker
+                and raw_session_count == len(stored_tail) and not candidate_has_scaffold_evidence
+                and len(candidate_prefix) == len(sanitized_rows)
+                and any(msg.get("tool_calls") for msg in candidate_identity_messages)
+                and self._matches_persisted_output_durable_full_replay(
+                    candidate_identity_messages, candidate_prefix, sanitized_replay_tail, sanitized_rows,
+                )
+                and all(self._saved_tool_replay_key(msg, row) is not None
+                        for msg, row in zip(candidate_identity_messages, sanitized_rows)
+                        if msg.get("role") == "tool" and _is_hermes_persisted_output_marker(msg.get("content")))
             )
             candidate_has_unrecoverable_persisted_marker = any(
                 str(msg.get("role") or "") == "tool"
@@ -738,7 +853,12 @@ class ReconcileMixin:
                 or has_scaffold_suffix_replay
                 or has_raw_cleanup_replay
             ):
-                return cursor
+                # Keep the row alignment that proved the match, even when the
+                # saved result differs from its literal placeholder.
+                return checked_cursor(
+                    cursor, candidate_identity_messages,
+                    sanitized=not (matches_raw_tail or matches_durable_raw),
+                )
         return empty_prefix_cursor if allow_empty_prefix else None
 
     def _record_ingest_reconciliation(
@@ -801,7 +921,438 @@ class ReconcileMixin:
             return False
         return stored_head[: len(incoming_identities)] == incoming_identities
 
-    def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
+    def _same_replay_scope(self, msg: Dict[str, Any]) -> bool:
+        return (msg.get("session_id", self._session_id) == self._session_id
+                and msg.get("conversation_id", self._conversation_id) == self._conversation_id)
+
+    def _ordered_replay_key(
+        self, msg: Dict[str, Any], *, stored: bool, full_replay: bool = False,
+    ) -> _ReplayKey | None:
+        if not self._same_replay_scope(msg):
+            return None
+        role = msg.get("role")
+        content = msg.get("content")
+        if isinstance(content, (list, dict)):
+            # The store serializes content parts as canonical JSON, not a caption.
+            try:
+                content = json.dumps(content, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                return None
+        if not isinstance(role, str) or not role or not (
+            isinstance(content, str) or (role == "assistant" and content is None)
+        ):
+            return None
+        content = content or ""
+        calls = msg.get("tool_calls")
+
+        if calls is not None and (not isinstance(calls, list) or any(not isinstance(call, dict) for call in calls)):
+            return None
+        # Keep argument strings literal; don't compare just call IDs or use the
+        # legacy comparator's cleanup, redaction or payload equivalences here.
+        try:
+            call_key = json.dumps(calls, sort_keys=True, ensure_ascii=True) if calls else ""
+        except (TypeError, ValueError):
+            return None
+        if any(extract_ingest_externalized_refs(value) for value in (content, call_key)):
+            return None
+        if _is_hermes_persisted_output_marker(content) or (not stored and is_externalized_placeholder(content)):
+            return None
+        # A lossy projection can only supply context in a complete replay.
+        if not full_replay and (_has_lossy_sensitive_redaction(call_key) or _has_lossy_sensitive_redaction(content)):
+            return None
+        if stored:
+            observed_at = msg.get("observed_at") if msg.get("observed_at_source") == "host_message_timestamp" else None
+        else:
+            observed_at = _normalize_observed_at(msg.get("timestamp"))
+        return _ReplayKey(role, content, msg.get("tool_call_id"), call_key, msg.get("tool_name"), observed_at)
+
+    @staticmethod
+    def _has_replay_reference(row: Dict[str, Any]) -> bool:
+        content = row.get("content") or ""
+        return bool(is_externalized_placeholder(content) or extract_ingest_externalized_refs(content)
+                    or extract_ingest_externalized_refs(str(row.get("tool_calls") or "")))
+
+    def _full_replay_pair(
+        self, message: Dict[str, Any], row: Dict[str, Any],
+    ) -> tuple[_ReplayKey | None, _ReplayKey | None]:
+        """Compare ingest's protected view with the corresponding verified durable row.
+
+        Never open a reference supplied by the caller. A returned placeholder
+        can stand for the original only when it is exactly the stored marker.
+        """
+        if not self._same_replay_scope(row) or not self._same_replay_scope(message):
+            return None, None
+        role = row.get("role")
+        scope = dict(role=role, session_id=self._session_id, config=self._config, hermes_home=self._hermes_home)
+        content = row.get("content") or ""
+        calls = row.get("tool_calls")
+        if is_externalized_placeholder(content):
+            content = verified_externalized_replay_content(content, call_id=row.get("tool_call_id"), **scope)
+            if content is None:
+                return None, None
+        elif extract_ingest_externalized_refs(content):
+            if role == "assistant":
+                # An omitted reasoning row can be paired with a different
+                # input shape. Restore parts using the stored representation.
+                content = self._identity_content_for_active_cleanup(content)
+            elif isinstance(message.get("content"), (list, dict)):
+                try:
+                    content = json.loads(content)
+                except (TypeError, ValueError, RecursionError):
+                    return None, None
+            content = restore_verified_replay_value(content, parse_json_strings=False, **scope)
+        if calls:
+            calls = restore_verified_replay_value(calls, parse_json_strings=True, **scope)
+        durable = self._ordered_replay_key(dict(row, content=content, tool_calls=calls), stored=True, full_replay=True)
+        if durable is None:
+            return None, None
+        view = dict(message)
+        if content != row.get("content") and normalize_content_value(view.get("content")) == row.get("content"):
+            view["content"] = content
+        if calls != row.get("tool_calls"):
+            # Protection compacts parsed JSON when replacing a leaf. Only
+            # permit this equivalence after validating the saved references.
+            if (view.get("tool_calls") == row.get("tool_calls")
+                    or self._stable_tool_calls_identity(view.get("tool_calls")) == self._stable_tool_calls_identity(calls)):
+                view["tool_calls"] = calls
+        return self._ordered_replay_key(view, stored=False, full_replay=True), durable
+
+    def _saved_tool_replay_key(self, msg: Dict[str, Any], row: Dict[str, Any]) -> _ReplayKey | None:
+        """Bind a compacted host marker to this row, not another result for the same call."""
+        if (row.get("role") != "tool" or not self._same_replay_scope(row) or not self._same_replay_scope(msg)
+                or msg.get("tool_call_id") != row.get("tool_call_id")):
+            return None
+        marker = msg["content"]
+        live = recover_hermes_persisted_output_with_file_stat(marker)
+        if live is None:
+            return None
+        content, stat = live
+        verified = verified_externalized_replay_content(
+            row["content"], role="tool", call_id=row.get("tool_call_id"),
+            session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
+            preview_sha256=_persisted_output_preview_prefix_digest(marker),
+            saved_generation={
+                "source_path": _persisted_output_saved_path(marker), "expected_chars": len(content),
+                "file_size": stat["size"], "file_mtime_ns": stat["mtime_ns"], "file_ctime_ns": stat["ctime_ns"],
+            },
+        )
+        # Ingest may have protected the payload. The exact live file generation
+        # above is mandatory even when two values have the same protected text.
+        if verified is None or (content != verified and not self._recovered_content_matches_durable_identity(content, verified)):
+            return None
+        # Compare the envelope separately; do not interpret tool output as a reference.
+        key = self._ordered_replay_key(dict(msg, content=""), stored=False)
+        return key._replace(content=row["content"]) if key else None
+
+    def _same_replay_payload(self, key: _ReplayKey, durable: _ReplayKey) -> bool:
+        if (key.role != durable.role or key.call_id != durable.call_id
+                or key.calls != durable.calls or key.tool_name != durable.tool_name):
+            return False
+        if key.content == durable.content:
+            return True
+        return is_externalized_placeholder(durable.content) and key.content == verified_externalized_replay_content(
+            durable.content, role=key.role, call_id=key.call_id,
+            session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
+        )
+
+    def _verified_ordered_replay_prefix(
+        self, messages: List[Dict[str, Any]], *, projected_messages: List[Dict[str, Any]],
+        ignored: list[bool], session_count: int,
+    ) -> tuple[int, int] | None:
+        """Walk one alignment, retaining the last independently proven boundary.
+
+        Exact groups survive a trailing store-only orphan. Protected projections
+        may extend them only when the same walk reaches the durable end. Never
+        splice two independent matches or let a shorter literal scan win.
+        """
+        # Never replace a longer exact full-history match with a truncated
+        # one. Leave larger batches to the existing head/tail reconciler.
+        if len(messages) > _ORDERED_REPLAY_LIMIT:
+            return None
+        start = 0
+        while start < len(messages) and self._is_replayed_context_scaffold_message(messages[start]):
+            start += 1
+        # Keep source positions even when a result is filtered: we still need
+        # to check its place in the group, but it contributes no row or stamp.
+        positions = [i for i in range(start, len(messages)) if not ignored[i]]
+        incoming = [messages[i] for i in positions]
+        first_call = next((i for i, msg in enumerate(incoming) if msg.get("tool_calls")), None)
+        if first_call is None:
+            return None
+        keys = [self._ordered_replay_key(msg, stored=False) for msg in incoming]
+
+        rows = (self._store.get_session_tail if start else self._store.get_session_messages)(
+            self._session_id, limit=_ORDERED_REPLAY_LIMIT,
+        )
+        complete_window = bool(start) or len(rows) == session_count
+        if start:
+            # The summary has already replaced these rows. Per-turn IDs
+            # such as terminal:0 may recur in a genuinely new turn.
+            rows = [row for row in rows if row["store_id"] > self._last_compacted_store_id]
+            if not rows:
+                return start, 0
+        if self._compiled_ignore_message_patterns:
+            rows = [row for row in rows if not self._matches_ignore_message_patterns(row, stored_row=True)]
+        stored = [self._ordered_replay_key(row, stored=True) for row in rows]
+
+        def matches(i, j, key, durable) -> bool:
+            return (key is not None and durable is not None
+                    and _same_replay_stamp(incoming[i], rows[j])
+                    and self._same_replay_payload(key, durable))
+
+        offset = 0
+        anchors = []
+        if start:
+            anchors = [i for i, row_key in enumerate(stored) if matches(first_call, i, keys[first_call], row_key)]
+            if not anchors or anchors[0] < first_call:
+                return None
+            offset = anchors[-1] - first_call
+
+        def checkpoints(begin: int, store_begin: int, seen: set[str], *, after_gap: bool = False,
+                        verify_start: bool = False):
+            pending: set[str] = set()
+            group: set[str] = set()
+            prior_users: set[str] = set()
+            calls_seen: dict[str, list[_CallOccurrence]] = {}
+            ordinary_results: dict[str, _CallOccurrence] = {}
+            literal_results: dict[tuple[int, str], str] = {}
+            awaiting_result: dict[str, list[_CallOccurrence]] = {}
+            request_stamp = None
+            occurrence = _CallOccurrence(-1, None, None)
+            separator = -1
+            distinguished = False
+            needs_end = verify_start
+            needs_anchor = False
+            verified_saved = False
+            can_close = complete_window and not after_gap and (not start or len(anchors) == 1 or verify_start)
+
+            def can_credit() -> bool:
+                return not awaiting_result and (distinguished or (not verify_start and (not needs_anchor or verified_saved)))
+
+            def unanswered_end(matched_end: int) -> int:
+                # Omitting the last assistant does not undo a matched user run.
+                # One ambiguous request makes the whole run uncertain.
+                if ambiguous_user or (start and not verified_saved):
+                    return answered
+                return matched_end
+
+            i, j = begin, store_begin
+            answered = begin
+            ambiguous_user = False
+            lossy_user = False
+            while j < len(stored) and (i < len(keys) or (can_close and answered and not pending)):
+                msg = incoming[i] if i < len(keys) else {}
+                key = keys[i] if i < len(keys) else None
+                durable = stored[j]
+                saved_result = False
+                at_end = can_close and j + 1 == len(rows)
+                if (pending and msg.get("role") == "tool"
+                        and _is_hermes_persisted_output_marker(msg.get("content"))):
+                    key = self._saved_tool_replay_key(msg, rows[j])
+                    if key is None:
+                        break
+                    saved_result = True
+                    # A full transcript can contain multiple attempts at the
+                    # same file-backed call. Verify the entire series together.
+                    needs_end |= not start
+                matched = matches(i, j, key, durable)
+                if not matched and not saved_result:
+                    # Only the aligned durable row can supply a reference. The
+                    # original message still owns scope, position and timestamp.
+                    projected = projected_messages[positions[i]] if i < len(keys) else {}
+                    if self._has_replay_reference(rows[j]) or key is None or durable is None or projected != msg:
+                        # Cleanup must see the verified content too, even when
+                        # it does not match until reasoning has been stripped.
+                        key, durable = self._full_replay_pair(projected, rows[j])
+                        matched = matches(i, j, key, durable)
+                        needs_end = True
+                if not matched:
+                    # The host can strip internal reasoning from a stored reply
+                    # or omit it entirely. Only project the durable side, after
+                    # a proven group and on an unambiguous alignment.
+                    if ((start and not can_close) or not seen or pending or not self._same_replay_scope(msg)
+                            or durable is None or durable.role != "assistant" or durable.call_id):
+                        break
+                    cleaned = self._active_cleanup_replay_identity(("assistant", durable.content, "", durable.calls))
+                    if cleaned is None:
+                        if durable.calls or (key and key.content == durable.content and key.role == durable.role):
+                            break  # A conflicting timestamp is not an omitted row.
+                        j += 1
+                        if at_end and answered and can_credit():
+                            yield unanswered_end(i), j
+                        continue
+                    if cleaned[1] == durable.content or not matches(i, j, key, durable._replace(content=cleaned[1])):
+                        break
+                    if verify_start and not durable.calls and cleaned[1] and not _has_lossy_sensitive_redaction(durable.content):
+                        # Cleanup of a *different* intervening group can also
+                        # identify a compacted replay, never a partial prefix.
+                        separator = occurrence.index
+                if key is None or durable is None:
+                    break
+                role, _, call_id, call_key, _, _ = key
+                # A timestamp added by the loader, or stripped on gateway
+                # replay, can be compatible without identifying an occurrence.
+                stamp = key.observed_at if key.observed_at == durable.observed_at else None
+                if (self._config.sensitive_patterns_enabled and (call_key or role == "tool")
+                        and (_has_lossy_sensitive_redaction(key.content) or _has_lossy_sensitive_redaction(call_key))
+                        and (not seen or at_end)):
+                    break  # Never establish a replay or end it on a lossy tool identity.
+                boundary = False
+                if pending:
+                    if role != "tool" or not isinstance(call_id, str) or call_id not in pending or call_key:
+                        break
+                    # A reused call can have a genuinely different result. Only
+                    # its own aligned literal result can prove this, never a
+                    # sibling, a projection, a missing result or a later turn.
+                    literal = (not saved_result and key is keys[i] and durable is stored[j]
+                               and key.content == durable.content and bool(key.content))
+                    if literal:
+                        literal_results[occurrence.index, call_id] = key.content
+                    if call_id in awaiting_result:
+                        unresolved = awaiting_result.pop(call_id)
+                        if not literal or any(literal_results.get((old.index, call_id)) in (None, key.content)
+                                              for old in unresolved):
+                            return
+                        distinguished |= any(old.index == first_call for old in unresolved)
+                    if saved_result:
+                        verified_saved = True
+                        separator = occurrence.index
+                    else:
+                        if call_id in ordinary_results:
+                            if after_gap:
+                                break
+                            # A compacted suffix needs independent evidence for
+                            # a reused ID even when the arguments have changed.
+                            if start and not occurrence.distinct_from(ordinary_results[call_id], separator):
+                                needs_anchor = True
+                            needs_end = True
+                        ordinary_results[call_id] = occurrence
+                    pending.remove(call_id)
+                    if not pending:
+                        seen.update(group)
+                        boundary = True
+                elif role == "assistant" and call_key and not call_id:
+                    ids = [call.get("id") for call in incoming[i]["tool_calls"]]
+                    if any(not isinstance(value, str) or not value.strip() for value in ids):
+                        break
+                    group = set(ids)
+                    if len(group) != len(ids):
+                        break
+                    # Compare individual calls, not just IDs or the surrounding
+                    # batch. A new sibling cannot disambiguate an identical call.
+                    signatures = {call["id"]: json.dumps(call, sort_keys=True) for call in json.loads(call_key)}
+                    occurrence = _CallOccurrence(i, request_stamp, stamp)
+                    if after_gap and group & seen:
+                        break
+                    # A saved result from the repeated call itself (or one of
+                    # its siblings) is not an independent intervening group.
+                    for result_id, signature in signatures.items():
+                        previous = calls_seen.setdefault(signature, [])
+                        if previous:
+                            unresolved = [old for old in previous if not occurrence.distinct_from(old, separator)]
+                            if unresolved:
+                                awaiting_result[result_id] = unresolved
+                            else:
+                                distinguished |= first_call == previous[0].index
+                            needs_end = True
+                        previous.append(occurrence)
+                    pending = group.copy()
+                    # An ignored result can account for its own ID only in the
+                    # contiguous raw result block. Never use it as an anchor.
+                    result = positions[i] + 1
+                    while result < len(messages) and messages[result].get("role") == "tool":
+                        if ignored[result]:
+                            result_id = messages[result].get("tool_call_id")
+                            if (not self._same_replay_scope(messages[result]) or not isinstance(result_id, str)
+                                    or result_id not in pending or messages[result].get("tool_calls")):
+                                return
+                            if result_id in awaiting_result:
+                                return
+                            pending.remove(result_id)
+                            needs_end = True
+                        result += 1
+                elif role == "tool" or call_id or call_key:
+                    break
+                elif seen and role == "assistant":
+                    # Retain proof of an answered exchange even if the next
+                    # request is edited, newly stamped or otherwise ambiguous.
+                    boundary = True
+                if role == "user":
+                    request_stamp = stamp
+                    lossy_user |= _has_lossy_sensitive_redaction(key.content)
+                    ambiguous_user |= lossy_user or key.content in prior_users
+                    prior_users.add(key.content)
+                if boundary:
+                    answered = i + 1
+                    ambiguous_user = False
+                    lossy_user = False
+                elif seen and at_end and (call_key or role == "tool") and not lossy_user:
+                    # The last stored call can still be awaiting a result, or
+                    # have only filtered results. Never consume a future row.
+                    boundary = True
+                elif seen and at_end and not pending and not call_key and (not start or verified_saved):
+                    if can_credit() and (end := unanswered_end(i + 1)):
+                        yield end, j + 1
+                    return
+                if boundary and (not needs_end or at_end) and can_credit():
+                    yield i + 1, j + 1
+                i += 1
+                j += 1
+
+        if len(anchors) > 1:
+            # A recurring first call can also match the last turn. Accept the
+            # earlier alignment only if a distinct occurrence is verified on
+            # the same uninterrupted walk through the end of the fresh tail.
+            for cursor, _ in checkpoints(0, anchors[0] - first_call, set(), verify_start=True):
+                return positions[cursor - 1] + 1, len(rows)
+
+        seen: set[str] = set()
+        ends = list(checkpoints(0, offset, seen))
+        if not ends:
+            return None
+        cursor, durable_end = ends[-1]
+
+        if not start and cursor < len(keys) and durable_end < len(rows):
+            # Older buggy ingests can have appended a second copy of the durable
+            # head. Cross at most one gap, only if it is itself a literal copy
+            # ending on an already verified tool boundary. Never skip incoming
+            # rows on the strength of this store-only copy.
+            overlap = 0
+            for durable, extra in zip(stored[:durable_end], stored[durable_end:]):
+                if durable is None or durable != extra:
+                    break
+                overlap += 1
+            duplicate = max((end for _, end in ends if end <= overlap), default=0)
+            if duplicate:
+                gap_end = durable_end + duplicate
+                # A literal repeated suffix present on both sides covers the
+                # store, but the later occurrence still needs to be retained.
+                # A store-only copy cannot, by itself, prove a replay.
+                if gap_end == len(rows) and keys[cursor:cursor + duplicate] == stored[durable_end:]:
+                    durable_end = gap_end
+                for next_cursor, next_end in checkpoints(cursor, gap_end, seen, after_gap=True):
+                    cursor, durable_end = next_cursor, next_end
+
+        # A cold ingest can be a delta, even when a whole sequence of calls,
+        # results and replies recurs verbatim at the head. A bounded scan is
+        # not the end of the session. Fall back to the durable tail unless
+        # we covered the history or the host identifies the occurrence.
+        if not start and not (complete_window and durable_end == len(rows)):
+            head, first = keys[0], stored[0]
+            if not (head and first and head.role == "user" and head.observed_at is not None
+                    and head.observed_at == first.observed_at):
+                return None
+
+        if start and any(
+            stored[a - first_call:a - first_call + cursor] != stored[offset:offset + cursor]
+            for a in anchors[:-1]
+        ):
+            return None
+        return positions[cursor - 1] + 1, len(rows)
+
+    def _reconcile_ingest_cursor_from_store(
+        self, messages: List[Dict[str, Any]], *, original_messages: List[Dict[str, Any]], ignored: list[bool],
+    ) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         if not self._session_id or not messages:
             return 0
@@ -840,6 +1391,21 @@ class ReconcileMixin:
                     )
                     return cursor
             return 0
+
+        ordered = self._verified_ordered_replay_prefix(
+            original_messages, projected_messages=messages, ignored=ignored, session_count=session_count,
+        )
+        if ordered is not None:
+            ordered_cursor, scanned_rows = ordered
+            self._record_ingest_reconciliation(
+                action="advanced cursor",
+                reason="verified ordered replay prefix",
+                cursor=ordered_cursor,
+                incoming=len(messages),
+                session_count=session_count,
+                stored_tail_count=scanned_rows,
+            )
+            return ordered_cursor
 
         tail_limit = min(max(len(messages) * 4, 64), session_count)
         stored_rows = self._store.get_session_tail(self._session_id, limit=tail_limit)
