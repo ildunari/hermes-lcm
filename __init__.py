@@ -546,7 +546,7 @@ def register(ctx):
                 begin_turn = getattr(active_engine, "begin_turn_request", None)
                 if callable(begin_turn):
                     try:
-                        begin_turn()
+                        begin_turn(payload.get("conversation_history"))
                     except Exception:
                         logger.debug("LCM begin_turn_request failed", exc_info=True)
                 return _pre_llm_context(active_engine, recall_policy, payload)

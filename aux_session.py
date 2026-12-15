@@ -19,6 +19,7 @@ import logging
 import sqlite3
 import threading
 import weakref
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict
 
@@ -79,6 +80,13 @@ def explicit_subagent_lineage(session_id: str) -> Dict[str, str]:
         return dict(record) if record else {}
 
 
+@dataclass(frozen=True)
+class AuxiliaryCheckpoint:
+    waiting: bool = False
+    native: bool = False
+    estimate: int | None = None
+
+
 class AuxiliarySessionMixin:
     def _thread_context_auxiliary_stack(self) -> list[str]:
         stack = getattr(self._thread_context, "auxiliary_session_stack", None)
@@ -104,29 +112,84 @@ class AuxiliarySessionMixin:
             return stack[-1]
         return ""
 
+    def _clear_auxiliary_usage(self, session_id: str) -> None:
+        # Called under _auxiliary_session_lock on retirement and id reuse.
+        self._auxiliary_last_prompt_tokens.pop(session_id, None)
+        self._auxiliary_checkpoints.pop(session_id, None)
+
+    def _owns_auxiliary_usage(self, session_id: str, caller_generation: int, *, claim: bool = False) -> bool:
+        """Validate ownership under the session lock, adopting an unframed handoff once."""
+        if (session_id not in self._auxiliary_session_ids
+                or self._auxiliary_generation_is_retired(session_id, caller_generation)):
+            return False
+        active = self._auxiliary_session_generations.get(session_id)
+        if active is None:
+            if not caller_generation:
+                return True
+            expected = self._auxiliary_handoff_parent_session_ids.get(session_id)
+            if expected and self._in_process_parent_session_id(
+                {}, session_id=session_id, include_explicit=False,
+            ) != expected:
+                return False
+            if claim:
+                # Registration/retirement already cleared any previous owner's
+                # checkpoint. Keep captures made on this handoff before the
+                # first framed callback, but retire unframed token pressure.
+                if session_id in self._auxiliary_last_prompt_tokens:
+                    self._auxiliary_direct_end_guard_session_ids.add(session_id)
+                    self._auxiliary_last_prompt_tokens.pop(session_id)
+                if self._host_fallback_session_id == session_id:
+                    self._end_host_fallback_compressor_for_session(
+                        session_id, [], current_session_bypasses=True,
+                    )
+                self._auxiliary_session_generations[session_id] = caller_generation
+            return True
+        stack = self._thread_context_auxiliary_stack()
+        return caller_generation == active or bool(caller_generation == 0 and stack and stack[-1] == session_id)
+
     def _current_auxiliary_prompt_tokens(self, session_id: str) -> int:
         if not session_id:
             return 0
-        caller_generation = self._in_process_auxiliary_caller_generation(session_id)
+        generation = self._in_process_auxiliary_caller_generation(session_id)
         with self._auxiliary_session_lock:
-            if session_id not in self._auxiliary_session_ids:
+            if generation and session_id not in self._auxiliary_session_generations:
                 return 0
-            active_generation = self._auxiliary_session_generations.get(session_id)
-            stack = self._thread_context_auxiliary_stack()
-            stack_marks_current_session = bool(
-                active_generation is not None
-                and caller_generation == 0
-                and stack
-                and stack[-1] == session_id
-            )
-            generation_matches = (
-                caller_generation == 0
-                if active_generation is None
-                else caller_generation == active_generation or stack_marks_current_session
-            )
-            if not generation_matches:
+            if not self._owns_auxiliary_usage(session_id, generation):
                 return 0
             return self._auxiliary_last_prompt_tokens.get(session_id, 0)
+
+    def _auxiliary_checkpoint(
+        self, session_id: str, *, usage_less_response: bool = False, rewind: bool = False, **changes: Any,
+    ) -> AuxiliaryCheckpoint:
+        """Read a snapshot, optionally swapping in changes under the same lock.
+
+        Return the previous value so a preflight estimate can be taken once.
+        No live mutable object escapes to a caller or a retired generation.
+        """
+        generation = self._in_process_auxiliary_caller_generation(session_id)
+        with self._auxiliary_session_lock:
+            current = self._auxiliary_checkpoints.get(session_id, AuxiliaryCheckpoint())
+            claim = bool(
+                changes.get("waiting") or changes.get("native") or changes.get("estimate") is not None
+                or (usage_less_response and current.waiting) or (rewind and current.native)
+                or (changes and current != AuxiliaryCheckpoint())
+            )
+            if not self._owns_auxiliary_usage(session_id, generation, claim=claim):
+                # A late callback must not write to the next owner's state.
+                return AuxiliaryCheckpoint()
+            if rewind:
+                # The old usage priced a prefix this child no longer has.
+                if current.native:
+                    self._clear_auxiliary_usage(session_id)
+                return current
+            if usage_less_response and current.waiting:
+                # The awaited response did not price the new prefix. An ordinary
+                # usage-less response, by contrast, retains its valid usage anchor.
+                self._auxiliary_last_prompt_tokens[session_id] = 0
+                changes["waiting"] = False
+            if changes:
+                self._auxiliary_checkpoints[session_id] = replace(current, **changes)
+            return current
 
     def _thread_context_has_auxiliary_session(self, session_id: str) -> bool:
         with self._auxiliary_session_lock:
@@ -197,7 +260,7 @@ class AuxiliarySessionMixin:
                         or previous_generation is not None
                     ):
                         self._auxiliary_direct_end_guard_session_ids.add(session_id)
-                    self._auxiliary_last_prompt_tokens.pop(session_id, None)
+                    self._clear_auxiliary_usage(session_id)
                 self._auxiliary_session_generations[session_id] = generation
                 self._auxiliary_handoff_parent_session_ids.pop(session_id, None)
             else:
@@ -205,7 +268,7 @@ class AuxiliarySessionMixin:
                     return True
                 if previous_generation is not None:
                     self._retire_auxiliary_generation(session_id, previous_generation)
-                self._auxiliary_last_prompt_tokens.pop(session_id, None)
+                self._clear_auxiliary_usage(session_id)
                 self._auxiliary_session_generations.pop(session_id, None)
                 self._auxiliary_direct_end_guard_session_ids.discard(session_id)
                 self._auxiliary_handoff_parent_session_ids.pop(session_id, None)
@@ -261,7 +324,7 @@ class AuxiliarySessionMixin:
                 ):
                     return False
             self._auxiliary_session_ids.discard(session_id)
-            self._auxiliary_last_prompt_tokens.pop(session_id, None)
+            self._clear_auxiliary_usage(session_id)
             self._retire_auxiliary_generation(session_id, active_generation or generation)
             self._auxiliary_session_generations.pop(session_id, None)
             self._auxiliary_direct_end_guard_session_ids.discard(session_id)
@@ -312,7 +375,7 @@ class AuxiliarySessionMixin:
             old_session_was_active = old_session_id in self._auxiliary_session_ids
             if old_session_id:
                 if not preserve_old_session:
-                    self._auxiliary_last_prompt_tokens.pop(old_session_id, None)
+                    self._clear_auxiliary_usage(old_session_id)
                     self._retire_auxiliary_generation(
                         old_session_id,
                         self._auxiliary_session_generations.get(old_session_id),
@@ -336,13 +399,19 @@ class AuxiliarySessionMixin:
                 )
                 had_direct_end_guard = new_session_id in self._auxiliary_direct_end_guard_session_ids
                 expected_new_parent = self._auxiliary_handoff_parent_session_ids.get(new_session_id)
+                # A framed child can own a checkpoint before receiving any usage.
+                live_usage = (
+                    new_session_id in self._auxiliary_last_prompt_tokens
+                    or self._auxiliary_checkpoints.get(new_session_id, AuxiliaryCheckpoint()) != AuxiliaryCheckpoint()
+                )
                 stale_generationless_parent_handoff = bool(
                     previous_new_generation is not None
                     and not generation
                     and old_session_id
                     and not old_session_was_active
-                    and self._auxiliary_retired_session_generations.get(old_session_id)
                     and old_session_id != expected_new_parent
+                    and (self._auxiliary_retired_session_generations.get(old_session_id)
+                         or (had_direct_end_guard and expected_new_parent and live_usage))
                 )
                 if stale_generationless_parent_handoff:
                     self._auxiliary_lineage_session_ids.add(new_session_id)
@@ -355,7 +424,7 @@ class AuxiliarySessionMixin:
                             not generation
                             and had_direct_end_guard
                             and (
-                                new_session_id not in self._auxiliary_last_prompt_tokens
+                                not live_usage
                                 or not expected_new_parent
                                 or old_session_id == expected_new_parent
                             )
@@ -365,24 +434,12 @@ class AuxiliarySessionMixin:
                 if had_new_session_state and new_generation_replaces_old:
                     self._retire_auxiliary_generation(new_session_id, previous_new_generation)
                 boundary_from_live_new_generation = bool(generation) and previous_new_generation == generation
-                if (
-                    previous_new_generation is not None
-                    and not generation
-                    and had_direct_end_guard
-                    and new_session_id in self._auxiliary_last_prompt_tokens
-                    and expected_new_parent
-                    and old_session_id
-                    and not old_session_was_active
-                    and old_session_id != expected_new_parent
-                ):
-                    self._auxiliary_lineage_session_ids.add(new_session_id)
-                    return
                 preserve_new_foreground_marker = (
                     new_session_id in self._auxiliary_foreground_reused_session_ids
                     and not boundary_from_live_new_generation
                 )
                 if not preserve_new_foreground_marker:
-                    self._auxiliary_last_prompt_tokens.pop(new_session_id, None)
+                    self._clear_auxiliary_usage(new_session_id)
                     self._auxiliary_direct_end_guard_session_ids.discard(new_session_id)
                     if had_new_session_state and (
                         new_generation_replaces_old
@@ -425,7 +482,7 @@ class AuxiliarySessionMixin:
                     if previous_new_generation != generation:
                         if previous_new_generation is not None:
                             self._retire_auxiliary_generation(new_session_id, previous_new_generation)
-                        self._auxiliary_last_prompt_tokens.pop(new_session_id, None)
+                        self._clear_auxiliary_usage(new_session_id)
                         self._auxiliary_direct_end_guard_session_ids.discard(new_session_id)
                         if self._host_fallback_session_id == new_session_id:
                             self._end_host_fallback_compressor_for_session(
@@ -439,7 +496,7 @@ class AuxiliarySessionMixin:
                 else:
                     if previous_new_generation is not None:
                         self._retire_auxiliary_generation(new_session_id, previous_new_generation)
-                    self._auxiliary_last_prompt_tokens.pop(new_session_id, None)
+                    self._clear_auxiliary_usage(new_session_id)
                     self._auxiliary_direct_end_guard_session_ids.discard(new_session_id)
                     if self._host_fallback_session_id == new_session_id:
                         self._end_host_fallback_compressor_for_session(
@@ -473,7 +530,7 @@ class AuxiliarySessionMixin:
             self._auxiliary_session_ids.discard(session_id)
             if suppress_as_foreground_reuse and session_id in self._auxiliary_lineage_session_ids:
                 self._auxiliary_foreground_reused_session_ids.add(session_id)
-            self._auxiliary_last_prompt_tokens.pop(session_id, None)
+            self._clear_auxiliary_usage(session_id)
             self._retire_auxiliary_generation(
                 session_id,
                 self._auxiliary_session_generations.pop(session_id, None),

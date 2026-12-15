@@ -119,16 +119,21 @@ class CompactionMixin:
 
     def should_compress(self, prompt_tokens: int = None) -> bool:
         if self._bypasses_lcm_context_management():
+            auxiliary_session_id = self._thread_context_session_id()
+            if auxiliary_session_id:
+                self._auxiliary_checkpoint(auxiliary_session_id, estimate=prompt_tokens)
+            elif self._native_checkpoint_active:
+                self._host_tokens_for_preflight = prompt_tokens
+            if prompt_tokens is None and self.awaiting_real_usage_after_compression:
+                return False
             if self._compression_boundary_cooldown_active():
                 return False
             if prompt_tokens is not None:
                 tokens = prompt_tokens
+            elif auxiliary_session_id:
+                tokens = self._current_auxiliary_prompt_tokens(auxiliary_session_id)
             else:
-                auxiliary_session_id = self._thread_context_session_id()
-                if auxiliary_session_id:
-                    tokens = self._current_auxiliary_prompt_tokens(auxiliary_session_id)
-                else:
-                    tokens = self.last_prompt_tokens
+                tokens = self.last_prompt_tokens
             if self._should_force_overflow_recovery(observed_tokens=tokens):
                 return True
             if self.threshold_tokens <= 0:
@@ -136,6 +141,8 @@ class CompactionMixin:
             return tokens >= self.threshold_tokens
         self._oversized_turn_only_request = False
         self._host_tokens_for_preflight = None
+        if prompt_tokens is None and self.awaiting_real_usage_after_compression:
+            return False
         if self._compression_boundary_cooldown_active():
             wants = self._oversized_turn_admission_request(prompt_tokens)
         else:
@@ -154,11 +161,19 @@ class CompactionMixin:
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
+        sid = self._thread_context_session_id()
+        if sid:
+            estimate = self._auxiliary_checkpoint(sid, estimate=None).estimate
+            self._remember_lcm_bypass_message_prefix(sid, messages)
+            if self._below_native_replay_limit(messages, estimate):
+                return False
+            return self._bypass_preflight_pressure(messages)
         self._discard_session_end_handoff()
         self._oversized_turn_only_request = False
         host_tokens = getattr(self, "_host_tokens_for_preflight", None)
         self._host_tokens_for_preflight = None
-        wants_compress = self._should_compress_preflight(messages)
+        native_replay = self._below_native_replay_limit(messages, host_tokens)
+        wants_compress = self._should_compress_preflight(messages, native_replay=native_replay)
         if not wants_compress and self._preflight_sees_oversized_newest_turn(
             messages, host_tokens
         ):
@@ -176,17 +191,27 @@ class CompactionMixin:
         self._arm_session_end_preflight(messages)
         return True
 
-    def _should_compress_preflight(self, messages):
+    def _below_native_replay_limit(self, messages, host_tokens):
+        return (
+            host_tokens is not None and 0 < host_tokens < self.threshold_tokens
+            and self._has_native_replay(messages)
+            and not self._should_force_overflow_recovery(observed_tokens=host_tokens)
+        )
+
+    def _bypass_preflight_pressure(self, messages):
+        if self._compression_boundary_cooldown_active():
+            return False
+        rough = count_messages_tokens(messages)
+        return self._should_force_overflow_recovery(observed_tokens=rough, messages=messages) or (
+            self.threshold_tokens > 0 and rough >= self.threshold_tokens
+        )
+
+    def _should_compress_preflight(self, messages, *, native_replay=False):
         self._preflight_cleanup_only = False
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
             self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
-            rough = count_messages_tokens(messages)
-            if self._compression_boundary_cooldown_active():
-                return False
-            if self._should_force_overflow_recovery(observed_tokens=rough, messages=messages):
-                return True
-            return self.threshold_tokens > 0 and rough >= self.threshold_tokens
+            return not native_replay and self._bypass_preflight_pressure(messages)
         rough = count_messages_tokens(messages)
         pre_ingest_placeholder_ambiguous_noop = False
         pre_ingest_noop_reason = ""
@@ -221,9 +246,26 @@ class CompactionMixin:
                 # job is to keep the prompt under the provider limit; it converges
                 # via deterministic L3 truncation without needing the store write.
                 self._record_ingest_failure("preflight", e)
+                if native_replay:
+                    return False
                 if self._should_force_overflow_recovery(observed_tokens=rough):
                     return True
                 return False
+        if native_replay:
+            # The host priced the checkpointed request below threshold.
+            # Keep indexing the full prefix, but do not summarize it again or
+            # treat its durable size as overflow. Preserve deterministic
+            # cleanup and the split-input guard via the admission-only path.
+            if replay_messages is not None and self._replay_diff_requests_ingest_cleanup(
+                messages, replay_messages
+            ):
+                # A cached post-turn view was previously marked sent. This
+                # preflight is adopting it for a new request, so the cleanup
+                # pass must stay admission-only even for that cache hit.
+                self._active_replay_view_pending_send = True
+                self._oversized_turn_only_request = True
+                return self._mark_preflight_compression_requested()
+            return False
         if replay_messages is not None and replay_messages != messages:
             replay_rough = count_messages_tokens(replay_messages)
             cleanup_requested = self._replay_diff_requests_ingest_cleanup(
@@ -899,8 +941,28 @@ class CompactionMixin:
             while not acquired:
                 self._check_compaction_cancelled()
                 acquired = self._compaction_run_lock.acquire(timeout=0.05)
+            sid = ""
             try:
                 self._check_compaction_cancelled()
+                if messages:
+                    self._maybe_reclassify_late_auxiliary_before_compaction_write()
+                sid = self._thread_context_session_id()
+                if sid:
+                    # A child borrows the engine, not the parent's pending request.
+                    self._auxiliary_checkpoint(sid, estimate=None)
+                    if not messages:
+                        self._last_compression_status = "noop"
+                        self._last_compression_noop_reason = "empty message list"
+                        self._retire_missing_native_checkpoint(messages)
+                        return messages
+                    if current_tokens is None or current_tokens <= 0:
+                        current_tokens = self._current_auxiliary_prompt_tokens(sid) or current_tokens
+                    result = self._compress_lcm_bypassed_session(
+                        messages, current_tokens=current_tokens, focus_topic=focus_topic, force=force,
+                    )
+                    if isinstance(result, list):
+                        self._retire_missing_native_checkpoint(result)
+                    return result
                 self._compress_boundary_marker = None
                 self._compress_entry_monotonic = entry_monotonic
                 self._compress_trigger = self._resolve_compress_trigger(trigger)
@@ -911,6 +973,8 @@ class CompactionMixin:
                     force=force,
                 )
                 self._remember_compress_boundary(messages, result)
+                if isinstance(result, list):
+                    self._retire_missing_native_checkpoint(result)
                 if self._last_compression_status == "compacted" and isinstance(result, list):
                     # What this pass produced: Hermes' idle admission requires
                     # a floor's worth of new content above it before another
@@ -926,10 +990,11 @@ class CompactionMixin:
                 self._last_compression_noop_reason = ""
                 raise
             finally:
-                self._compress_trigger = ""
-                self._active_replay_view_pending_send = False
-                self._close_threshold_sweep_prefetcher()
-                self._finish_threshold_sweep_window()
+                if not sid:
+                    self._compress_trigger = ""
+                    self._active_replay_view_pending_send = False
+                    self._close_threshold_sweep_prefetcher()
+                    self._finish_threshold_sweep_window()
         finally:
             if had_previous_check:
                 context.cancel_check = previous_check
@@ -1211,6 +1276,7 @@ class CompactionMixin:
         # call, including an empty one, so a refusal never outlives the
         # request it was about. ``overflow_recovery_failed`` is only reset
         # here when the guard set it; an assembly attempt owns it otherwise.
+        self._host_tokens_for_preflight = None
         if getattr(self, "_last_oversized_turn", None):
             self._last_overflow_recovery_failed = False
         self._last_oversized_turn = None
@@ -1238,7 +1304,6 @@ class CompactionMixin:
             # response, a refusal, or the next turn's pre_llm_call).
             self._oversized_turn_admission_spent = True
         self._oversized_turn_only_request = False
-        self._host_tokens_for_preflight = None
         self._covered_prefix_leaf_ids_counted = set()
         _compress_started = time.perf_counter()
         entry_clock = getattr(self, "_compress_entry_monotonic", None)
@@ -1249,20 +1314,10 @@ class CompactionMixin:
             else time.monotonic()
         )
 
-        self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
-            bypass_current_tokens = current_tokens
-            if bypass_current_tokens is None or bypass_current_tokens <= 0:
-                auxiliary_session_id = self._thread_context_session_id()
-                if auxiliary_session_id:
-                    auxiliary_prompt_tokens = self._current_auxiliary_prompt_tokens(
-                        auxiliary_session_id
-                    )
-                    if auxiliary_prompt_tokens > 0:
-                        bypass_current_tokens = auxiliary_prompt_tokens
             return self._compress_lcm_bypassed_session(
                 messages,
-                current_tokens=bypass_current_tokens,
+                current_tokens=current_tokens,
                 focus_topic=focus_topic,
                 force=force,
             )
@@ -2364,10 +2419,6 @@ class CompactionMixin:
                     recovery_assembly_cap,
                     count_messages_tokens(compressed),
                 )
-        # Reset cursor to the length of the compressed context so that
-        # only messages appended *after* this point get ingested next time.
-        self._ingest_cursor = len(compressed)
-        self._ingest_cursor_needs_reconcile = False
 
         logger.info(
             "LCM compaction #%d: %d messages → %d (%d leaf pass%s, %d→%d tokens, %d DAG nodes%s)",
@@ -2386,6 +2437,10 @@ class CompactionMixin:
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
         compressed = self._sanitize_active_context_messages(compressed)
+        # Reset cursor to the length of the compressed context so that
+        # only messages appended *after* this point get ingested next time.
+        self._ingest_cursor = len(compressed)
+        self._ingest_cursor_needs_reconcile = False
         self._remember_session_end_compaction(
             save_evidence, compressed, save_published, save_assembly, native_save, save_leaf_inputs,
         )

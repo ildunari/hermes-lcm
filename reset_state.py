@@ -20,6 +20,9 @@ class ResetStateMixin:
         # Idle-growth baseline of the previous session's context; the bound
         # conversation's persisted value is reloaded on bind when it applies.
         self.last_compression_rough_tokens = 0
+        self._native_checkpoint_active = False
+        self._awaiting_real_usage = False
+        self._last_real_prompt_tokens = 0
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0

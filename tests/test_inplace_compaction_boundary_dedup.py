@@ -106,6 +106,31 @@ def test_inplace_compaction_boundaries_store_every_message_exactly_once(engine):
     assert len(keys) == sent
 
 
+@pytest.mark.parametrize("replacement", ["different question", "question 9"])
+def test_rewind_after_extended_compaction_only_stores_current_turn(engine, replacement):
+    messages = []
+    for i in range(10):
+        messages.append({"role": "user", "content": f"question {i}"})
+        messages.append({"role": "assistant", "content": f"answer {i} " + "old data " * 800})
+    engine.ingest(messages)
+    active = engine.compress(messages, current_tokens=50_000)
+    assert 2 < len(active) < len(messages)
+    engine.on_session_end(SID, messages)
+    # The host counted an extra continuity note. A rewind removes that note
+    # and the last exchange, leaving the summary and the earlier turns intact.
+    engine.on_session_start(
+        SID, boundary_reason="compression", old_session_id=SID, platform="cli",
+        in_place=True, active_message_count=len(active) + 1,
+    )
+    assert active[-2]["content"] == "question 9"
+    before = _stored_keys(engine)
+    request = active[:-2] + [{"role": "user", "content": replacement}]
+    engine.begin_turn_request(request)
+    engine.ingest(request)
+    engine.ingest(request)
+    assert _stored_keys(engine) == before + [f"user|||{replacement}"]
+
+
 def test_boundary_marker_never_swallows_messages_compress_never_saw(engine):
     """A session end with a different list than compress() consumed takes the normal flush.
 
