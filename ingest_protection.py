@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .externalize import (
+    build_ingest_placeholder,
     externalize_ingest_payload,
     extract_externalized_ref,
     extract_externalized_refs,
@@ -30,6 +31,7 @@ from .externalize import (
     is_externalized_placeholder,
     load_externalized_payload,
     maybe_externalize_payload,
+    verified_replay_payload,
 )
 from .message_content import normalize_content_value
 
@@ -997,6 +999,48 @@ def _existing_quarantined_assistant_placeholder(
     if existing is None:
         return None
     return _quarantined_assistant_placeholder(existing, reason=reason)
+
+
+def restore_verified_replay_value(
+    value: Any, *, role: str, session_id: str, config, hermes_home: str, parse_json_strings: bool,
+) -> Any:
+    """Mirror ingest at the leaf, before re-encoding structured content or arguments."""
+    def replace(match: re.Match[str]) -> str:
+        payload = verified_replay_payload(
+            match.group(1), role=role, session_id=session_id, config=config, hermes_home=hermes_home,
+        )
+        if not payload:
+            return match.group(0)
+        if payload.get("kind") == "ingest_payload":
+            marker = build_ingest_placeholder(payload)
+        elif role == "assistant" and payload.get("kind") == _QUARANTINED_ASSISTANT_KIND:
+            marker = _quarantined_assistant_placeholder(payload, reason=_QUARANTINED_ASSISTANT_REASON)
+        else:
+            return match.group(0)
+        return payload["content"] if marker == match.group(0) else match.group(0)
+
+    def restore(item: Any) -> Any:
+        if isinstance(item, dict):
+            # Ingest protects media in object keys too. Never coalesce two
+            # fields if recovering a key would collide with another one.
+            result = {}
+            for key, child in item.items():
+                restored = _INGEST_PLACEHOLDER_RE.sub(replace, key) if isinstance(key, str) else key
+                if restored in result:
+                    return item
+                result[restored] = restore(child)
+            return result
+        if isinstance(item, list):
+            return [restore(child) for child in item]
+        if not isinstance(item, str) or _EXTERNALIZED_PLACEHOLDER_PREFIX not in item:
+            return item
+        if parse_json_strings:
+            parsed = _maybe_parse_json_string(item)
+            if parsed is not None and json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) == item:
+                return json.dumps(restore(parsed), ensure_ascii=False, separators=(",", ":"))
+        return _INGEST_PLACEHOLDER_RE.sub(replace, item)
+
+    return restore(value)
 
 
 def restore_ingest_payload_placeholders(

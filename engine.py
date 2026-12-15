@@ -5951,8 +5951,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            self._ingest_cursor = (
+                self._reconcile_ingest_cursor_from_store(
+                    reconcile_messages, original_messages=messages, ignored=ignored_original_messages,
+                )
+                if restored_prefix is None else len(restored_prefix.text)
+            )
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
