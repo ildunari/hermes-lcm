@@ -125,6 +125,7 @@ from .schemas import (
 )
 from .sanitize import (
     _clean_active_assistant_message,
+    _has_native_checkpoint_item,
     _should_drop_active_assistant_message,
 )
 from .session_patterns import (
@@ -139,7 +140,7 @@ from .message_analysis import (
 )
 from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
-from .aux_session import AuxiliarySessionMixin
+from .aux_session import AuxiliaryCheckpoint, AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
@@ -791,6 +792,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             else "manual_or_default"
         )
         self._context_threshold_autoraised: dict[str, float] | None = None
+        self._native_checkpoint_active = False
+        self._awaiting_real_usage = False
+        self._last_real_prompt_tokens = 0
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
@@ -939,6 +943,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
         self._auxiliary_last_prompt_tokens: dict[str, int] = {}
+        self._auxiliary_checkpoints: dict[str, AuxiliaryCheckpoint] = {}
         self._auxiliary_session_generations: dict[str, int] = {}
         self._auxiliary_generation_tokens: dict[int, tuple[Any, int]] = {}
         self._auxiliary_next_generation_token = 0
@@ -1176,6 +1181,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._auxiliary_session_ids.clear()
             self._auxiliary_lineage_session_ids.clear()
             self._auxiliary_last_prompt_tokens.clear()
+            self._auxiliary_checkpoints.clear()
             self._auxiliary_session_generations.clear()
             self._auxiliary_generation_tokens.clear()
             self._auxiliary_next_generation_token = 0
@@ -1315,6 +1321,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.debug("LCM ignored invalid %s context_length: %r", source, context_length)
             return False
         if parsed_context_length <= 0:
+            self._reset_checkpoint_usage()
             logger.debug(
                 "LCM cleared non-positive %s context_length: %r",
                 source,
@@ -1337,6 +1344,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             model=model,
             provider=provider,
         )
+        # The host can echo the effective OAuth cap instead of the original
+        # model window. Only a change in the usable budget invalidates usage.
+        if effective_context_length != self.context_length:
+            self._reset_checkpoint_usage()
         self.context_length = effective_context_length
         self.effective_context_length_cap = cap
         self.effective_context_length_reason = reason
@@ -1481,7 +1492,65 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     # -- ContextEngine required methods ------------------------------------
 
-    def _note_request_sent(self) -> None:
+    @property
+    def last_real_prompt_tokens(self) -> int:
+        sid = self._thread_context_session_id()
+        return self._current_auxiliary_prompt_tokens(sid) if sid else self._last_real_prompt_tokens
+
+    @property
+    def awaiting_real_usage_after_compression(self) -> bool:
+        # Hermes checks this directly in the post-tool and idle gates, even
+        # for a stateless child borrowing the parent's engine.
+        sid = self._thread_context_session_id()
+        return self._auxiliary_checkpoint(sid).waiting if sid else self._awaiting_real_usage
+
+    @awaiting_real_usage_after_compression.setter
+    def awaiting_real_usage_after_compression(self, value: bool) -> None:
+        sid = self._thread_context_session_id()
+        if sid:
+            self._auxiliary_checkpoint(sid, waiting=bool(value))
+        else:
+            self._awaiting_real_usage = bool(value)
+
+    def _reset_checkpoint_usage(self) -> None:
+        if self._native_checkpoint_active or self.last_prompt_tokens == -1:
+            self.last_prompt_tokens = 0
+        self._native_checkpoint_active = False
+        self._awaiting_real_usage = False
+        self._last_real_prompt_tokens = 0
+
+    def note_native_compaction_checkpoint(self) -> None:
+        """Hermes validated a live or restored checkpoint for the current route.
+
+        Its response priced the old prefix. Discard that pressure, not the
+        search index. Hermes clears its own usage anchor when this hook exists.
+        """
+        sid = self._thread_context_session_id()
+        if sid:
+            self._auxiliary_checkpoint(sid, native=True, waiting=True, estimate=None)
+            return
+        self._native_checkpoint_active = True
+        self._awaiting_real_usage = True
+        # Keep the completed turn's usage for the host finalizer. Checkpoint
+        # capture must not touch SQLite, even on a bypassed binding.
+        self.last_compression_rough_tokens = 0
+        self._host_tokens_for_preflight = None
+
+    def should_defer_preflight_to_real_usage(self, rough_tokens: int) -> bool:
+        """Defer only the first unanchored estimate after a native checkpoint.
+
+        A bounded local idle pass can leave the transcript over budget. Its
+        host wait flag alone must never suppress the next threshold pass.
+        """
+        if not 0 < self.threshold_tokens <= rough_tokens:
+            return False
+        sid = self._thread_context_session_id()
+        if sid:
+            child = self._auxiliary_checkpoint(sid)
+            return child.native and child.waiting
+        return self._native_checkpoint_active and self._awaiting_real_usage
+
+    def _note_request_sent(self, *, usage_received: bool = False) -> None:
         """A provider answered the request: per-request guard state is spent.
 
         The ingested replay view, the host figure kept for the oversized-turn
@@ -1489,6 +1558,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         refusal recorded for an earlier attempt no longer describes the
         session either, so its status is cleared.
         """
+        if self._awaiting_real_usage and not usage_received:
+            # A usage-less response must not restore the old host pressure floor.
+            self._last_real_prompt_tokens = 0
+            self.last_prompt_tokens = 0
+        self._awaiting_real_usage = False
         self._active_replay_view_pending_send = False
         self._host_tokens_for_preflight = None
         self._oversized_turn_admission_spent = False
@@ -1499,7 +1573,31 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._last_compression_status = "idle"
                 self._last_compression_noop_reason = ""
 
-    def begin_turn_request(self) -> None:
+    def _has_native_replay(self, messages: List[Dict[str, Any]]) -> bool:
+        # Only Hermes can arm this state. History alone is not proof of
+        # eligibility. A rewind or a local rewrite may remove the carrier.
+        sid = self._thread_context_session_id()
+        active = self._auxiliary_checkpoint(sid).native if sid else self._native_checkpoint_active
+        if not active:
+            return False
+        return any(_has_native_checkpoint_item(msg) for msg in reversed(messages))
+
+    def _retire_missing_native_checkpoint(self, messages: List[Dict[str, Any]], *, rewind: bool = False) -> None:
+        sid = self._thread_context_session_id()
+        active = self._auxiliary_checkpoint(sid).native if sid else self._native_checkpoint_active
+        if not active or any(_has_native_checkpoint_item(msg) for msg in reversed(messages)):
+            return
+        if sid:
+            if rewind:
+                self._auxiliary_checkpoint(sid, rewind=True)
+            else:
+                self._auxiliary_checkpoint(sid, native=False)
+        elif rewind:
+            self._reset_checkpoint_usage()
+        else:
+            self._native_checkpoint_active = False
+
+    def begin_turn_request(self, messages: Optional[List[Dict[str, Any]]] = None) -> None:
         """A new user turn starts (``pre_llm_call``): per-request state resets.
 
         Anything kept for the previous request (an ingested view the host
@@ -1507,16 +1605,41 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         decide the new request's checks. A recorded refusal stays visible in
         ``lcm_status`` until the next compress() call or provider response.
         """
-        if self._thread_context_stateless():
+        if isinstance(messages, list):
+            self._retire_missing_native_checkpoint(messages, rewind=True)
+        if sid := self._thread_context_session_id():
+            self._auxiliary_checkpoint(sid, estimate=None)
             return
         self._active_replay_view_pending_send = False
         self._host_tokens_for_preflight = None
         self._oversized_turn_admission_spent = False
         self._oversized_turn_only_request = False
+        if isinstance(messages, list) and len(messages) < self._ingest_cursor:
+            # A rewind removes the prefix priced by the previous response.
+            # Preserve any live native wait, but do not floor the new request
+            # at the old size or skip the replacement user turn on ingest.
+            self._last_real_prompt_tokens = 0
+            self.last_prompt_tokens = 0
+            # Hermes invokes pre_llm_call immediately after appending this
+            # turn's user row. The rest is retained history, even when the
+            # host added a continuity note or the replay cache was discarded.
+            # A replacement can repeat the removed question verbatim.
+            self._ingest_cursor = len(messages)
+            if messages and messages[-1].get("role") == "user":
+                self._ingest_cursor -= 1
+        if (
+            self.awaiting_real_usage_after_compression
+            and isinstance(messages, list)
+            and self._oversized_newest_turn(messages, None) is not None
+        ):
+            # The new input alone cannot fit. Let normal admission check its
+            # replay-safe form and save the original before raising.
+            self.awaiting_real_usage_after_compression = False
 
     def note_usage_less_response(self) -> None:
         """Hermes calls this for a provider response that carried no usage."""
-        if self._thread_context_stateless():
+        if sid := self._thread_context_session_id():
+            self._auxiliary_checkpoint(sid, usage_less_response=True, estimate=None)
             return
         self._note_request_sent()
 
@@ -1529,61 +1652,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     auxiliary_session_id
                 )
                 with self._auxiliary_session_lock:
-                    if auxiliary_session_id not in self._auxiliary_session_ids:
-                        return
-                    if self._auxiliary_generation_is_retired(
-                        auxiliary_session_id,
-                        caller_generation,
-                    ):
-                        return
-                    active_generation = self._auxiliary_session_generations.get(
-                        auxiliary_session_id
-                    )
-                    if active_generation is None and caller_generation:
-                        expected_parent = self._auxiliary_handoff_parent_session_ids.get(
-                            auxiliary_session_id
-                        )
-                        if expected_parent and self._in_process_parent_session_id(
-                            {},
-                            session_id=auxiliary_session_id,
-                            include_explicit=False,
-                        ) != expected_parent:
-                            return
-                        if auxiliary_session_id in self._auxiliary_last_prompt_tokens:
-                            self._auxiliary_direct_end_guard_session_ids.add(
-                                auxiliary_session_id
-                            )
-                        self._auxiliary_last_prompt_tokens.pop(auxiliary_session_id, None)
-                        if self._host_fallback_session_id == auxiliary_session_id:
-                            self._end_host_fallback_compressor_for_session(
-                                auxiliary_session_id,
-                                [],
-                                current_session_bypasses=True,
-                            )
-                        self._auxiliary_session_generations[
-                            auxiliary_session_id
-                        ] = caller_generation
-                        active_generation = caller_generation
-                    stack = self._thread_context_auxiliary_stack()
-                    stack_marks_current_session = bool(
-                        active_generation is not None
-                        and caller_generation == 0
-                        and stack
-                        and stack[-1] == auxiliary_session_id
-                    )
-                    generation_matches = (
-                        caller_generation == 0
-                        if active_generation is None
-                        else caller_generation == active_generation or stack_marks_current_session
-                    )
-                    if generation_matches:
+                    if self._owns_auxiliary_usage(auxiliary_session_id, caller_generation, claim=True):
                         self._auxiliary_last_prompt_tokens[auxiliary_session_id] = prompt_tokens
+                        if child := self._auxiliary_checkpoints.get(auxiliary_session_id):
+                            self._auxiliary_checkpoints[auxiliary_session_id] = replace(
+                                child, waiting=False, estimate=None,
+                            )
             return
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        if self.last_prompt_tokens > 0:
+            self._last_real_prompt_tokens = self.last_prompt_tokens
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         # A provider response means the ingested request was sent: its replay
         # view and the host figure kept for the oversized-turn probes are spent.
-        self._note_request_sent()
+        self._note_request_sent(usage_received=self.last_prompt_tokens > 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
@@ -2379,7 +2461,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._last_compacted_store_id = state.current_frontier_store_id
-        self.last_compression_rough_tokens = self._load_last_compression_rough_tokens()
+        self.last_compression_rough_tokens = (
+            0 if self._native_checkpoint_active else self._load_last_compression_rough_tokens()
+        )
         self._register_active_engine_binding()
         if not self._session_ignored and not self._session_stateless:
             self._remember_foreground_rebind_candidate(session_id)
@@ -2900,6 +2984,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             self._update_model_pending_session_start = False
             return
+        # Refreshing credentials does not change the checkpoint's route.
+        if not self._session_metadata_matches_active_runtime(
+            {key: kwargs[key] for key in ("model", "provider", "base_url", "api_mode") if key in kwargs}
+        ):
+            self._reset_checkpoint_usage()
         if "model" in kwargs:
             self.model = str(kwargs.get("model") or "")
         route_affects_context = "model" in kwargs or "provider" in kwargs
@@ -4906,6 +4995,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parent_session_id,
             )
             return
+        if not self._session_metadata_matches_active_runtime(
+            {"model": model, "provider": provider, "base_url": base_url, "api_mode": api_mode}
+        ):
+            self._reset_checkpoint_usage()
         self.model = str(model or "")
         self.base_url = str(base_url or "")
         self.api_key = str(api_key or "")
@@ -5105,6 +5198,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _copy_active_replay_messages_preserving_generated_ids(
         self,
         active_replay_messages: List[Dict[str, Any]],
+        *,
+        current_view: Optional[List[Dict[str, Any]]] = None,
     ) -> list[Dict[str, Any]]:
         copied_replay_messages: list[Dict[str, Any]] = []
         generated_message_ids = getattr(
@@ -5112,8 +5207,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "_generated_ignored_active_replay_placeholder_message_ids",
             set(),
         )
-        for message in active_replay_messages:
+        for index, message in enumerate(active_replay_messages):
             copied_message = dict(message)
+            # Durable identities intentionally omit provider envelopes. A cache
+            # hit must not resurrect or replace a rotated native checkpoint.
+            if current_view is not None and index < len(current_view):
+                current = current_view[index]
+                if _has_native_checkpoint_item(message) or _has_native_checkpoint_item(current):
+                    copied_message.pop("codex_reasoning_items", None)
+                    if "codex_reasoning_items" in current:
+                        copied_message["codex_reasoning_items"] = current["codex_reasoning_items"]
             if id(message) in generated_message_ids:
                 self._generated_ignored_active_replay_placeholder_message_ids.add(id(copied_message))
             copied_replay_messages.append(copied_message)
@@ -5152,12 +5255,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _cached_active_replay_messages(
         self,
         original_messages: List[Dict[str, Any]],
+        *,
+        current_view: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[List[Dict[str, Any]]]:
         identities = [self._message_replay_identity(message) for message in original_messages]
         if identities == getattr(self, "_last_active_replay_source_identities", None):
             cached = getattr(self, "_last_active_replay_messages", None)
-            if cached is not None:
-                return self._copy_active_replay_messages_preserving_generated_ids(cached)
+            if cached is not None and len(cached) == len(identities):
+                return self._copy_active_replay_messages_preserving_generated_ids(cached, current_view=current_view)
         return None
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
@@ -5865,7 +5970,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if current_prefix_identities == cached_source_identities[:cursor]:
                     replay_messages = (
                         self._copy_active_replay_messages_preserving_generated_ids(
-                            cached_active_replay_messages[:cursor]
+                            cached_active_replay_messages[:cursor], current_view=replay_messages,
                         )
                         + replay_messages[cursor:]
                     )
@@ -5880,7 +5985,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if not new_messages:
             if _on_close_accounted is not None and n:
                 _on_close_accounted(self._store, self._session_id, self._conversation_id, n, False, restored_prefix)
-            cached_replay = self._cached_active_replay_messages(messages)
+            cached_replay = self._cached_active_replay_messages(messages, current_view=replay_messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}

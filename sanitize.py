@@ -153,6 +153,17 @@ def _sanitize_active_assistant_content(content: Any) -> Any | None:
     return content if str(content).strip() else None
 
 
+def _has_native_checkpoint_item(msg: Dict[str, Any]) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return False
+    items = msg.get("codex_reasoning_items")
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("type") == "compaction"
+        and isinstance(item.get("encrypted_content"), str) and item["encrypted_content"].strip()
+        for item in items
+    )
+
+
 def _clean_active_assistant_message(msg: Dict[str, Any]) -> Dict[str, Any] | None:
     if msg.get("role") != "assistant":
         return msg
@@ -160,7 +171,7 @@ def _clean_active_assistant_message(msg: Dict[str, Any]) -> Dict[str, Any] | Non
         return msg
     cleaned_content = _sanitize_active_assistant_content(msg.get("content"))
     if cleaned_content is None:
-        if not msg.get("tool_calls"):
+        if not msg.get("tool_calls") and not _has_native_checkpoint_item(msg):
             return None
         cleaned_content = ""
     if cleaned_content == msg.get("content"):
