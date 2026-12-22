@@ -197,6 +197,32 @@ def test_unanswered_trailing_request_replayed_again_is_kept(tmp_path, monkeypatc
     assert first.count(("user", "", "", "Are you there?")) == 1
 
 
+def test_unanswered_request_with_its_host_stamp_is_one_occurrence(tmp_path, monkeypatch):
+    """Quickfire shape: the chat is evicted while the last request is still unanswered.
+
+    The resumed replay carries the request with the same host message
+    timestamp it was stored with, which identifies the occurrence.
+    """
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    pending = {"role": "user", "content": "Is that the same thing?", "timestamp": BASE + 3000}
+    first = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
+    second = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
+    assert second == first
+    reply = {"role": "assistant", "content": "Yes, same model."}
+    third = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending, reply])
+    assert third == first + [("assistant", "", "", "Yes, same model.")]
+
+
+def test_resent_request_with_a_new_host_stamp_is_kept(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    pending = {"role": "user", "content": "Is that the same thing?", "timestamp": BASE + 3000}
+    first = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
+    again = dict(pending, timestamp=BASE + 3200)
+    second = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending, again])
+    assert second == first + [("user", "", "", "Is that the same thing?")]
+
 def test_repeated_resumes_with_scale_to_zero_never_duplicate(tmp_path, monkeypatch):
     cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
     window = _with_earlier_bursts(cfg, tmp_path, tail)
@@ -331,3 +357,105 @@ def test_pruned_stub_outside_this_home_is_not_evidence(tmp_path, monkeypatch):
     after = _resume(cfg, tmp_path, [scaffold, *replay, new_turn])
     assert after[:len(before)] == before
     assert after[len(before):].count(("user", "", "", "foreign archive")) == 1
+
+
+def test_host_durable_parts_text_mirrors_the_host_projection():
+    from hermes_lcm.reconcile import _host_durable_parts_text
+
+    parts = [{"type": "text", "text": "Image loaded.\n\nQuestion: Read all scores."},
+             {"type": "image_url", "image_url": {"url": "data:image/webp;base64,AAAA"}}]
+    assert _host_durable_parts_text(json.dumps(parts)) == "Image loaded.\n\nQuestion: Read all scores.\n[screenshot]"
+    low = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "x", "detail": "low"}}]
+    assert _host_durable_parts_text(json.dumps(low)) == "look\n[screenshot detail=low]"
+    assert _host_durable_parts_text(json.dumps([{"type": "text", "text": "only text"}])) is None
+    assert _host_durable_parts_text(json.dumps([{"type": "file", "file": {}}, {"type": "image"}])) is None
+    assert _host_durable_parts_text("[not json") is None
+    assert _host_durable_parts_text("plain text") is None
+
+
+def _image_turn(k: int, question: str) -> list[dict]:
+    parts = [{"type": "text", "text": f"Image loaded into your context.\n\nQuestion: {question}"},
+             {"type": "image_url", "image_url": {"url": "data:image/webp;base64," + "QUFB" * 50}}]
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": f"call_img{k:04d}", "type": "function",
+            "function": {"name": "vision_analyze", "arguments": json.dumps({"question": question})},
+        }]},
+        {"role": "tool", "tool_call_id": f"call_img{k:04d}", "content": json.dumps(parts)},
+        {"role": "assistant", "content": f"Scores for image {k}."},
+    ]
+
+
+def _host_text_view(messages: list[dict]) -> list[dict]:
+    """Host replay: multimodal tool results come back as the saved text projection."""
+    view = _host_view(messages)
+    for msg in view:
+        content = msg.get("content")
+        if msg.get("role") == "tool" and isinstance(content, str) and content.startswith("[{"):
+            parts = json.loads(content)
+            msg["content"] = "\n".join(p["text"] if p["type"] == "text" else "[screenshot]" for p in parts)
+    return view
+
+
+@pytest.mark.parametrize("answer", ["same", "different"])
+def test_resume_with_image_tool_result_saved_as_text(tmp_path, monkeypatch, answer):
+    """Quickfire shape: the live image result was stored as a parts list, the replay is its text."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    image = _image_turn(1, "Read all scores.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, image)  # live turn, stored with its image part
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    replay = _host_text_view(window + image)
+    if answer == "different":
+        replay[-2]["content"] = replay[-2]["content"].replace("Read all scores.", "Read the totals.")
+    new_turn = {"role": "user", "content": "And the next one?", "timestamp": BASE + 8000}
+    after = _resume(cfg, tmp_path, [scaffold, *replay, new_turn])
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    if answer == "same":
+        assert added == [("user", "", "", "And the next one?")]
+    else:
+        assert added[-1] == ("user", "", "", "And the next one?")
+        assert len(added) > 1  # a different result is never credited
+
+
+@pytest.mark.parametrize("copy_stamp", ["unstamped", "new-stamp"])
+def test_mid_window_store_only_copy_is_stepped_over(tmp_path, monkeypatch, copy_stamp):
+    """Quickfire shape: an older build re-appended the last turns in the middle of the window.
+
+    The host history holds those rows once. An unstamped store-only copy is
+    stepped over; a row with a different host stamp is a new occurrence and is
+    never treated as a copy, so the replay is not credited past it.
+    """
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    asked = {"role": "user", "content": "Is it that far behind?", "timestamp": BASE + 2500}
+    answer = _tool_turn(23)
+    answer[-1]["timestamp"] = BASE + 2510
+    later = {"role": "user", "content": "What about cost?", "timestamp": BASE + 2600}
+    later_answer = _tool_turn(24)
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, [asked, *answer])               # live turn
+        copy = _host_view(answer)                           # older build re-appends it, unstamped
+        if copy_stamp == "new-stamp":
+            copy[-1]["timestamp"] = BASE + 2550
+        _store_copy(engine, copy)
+        _store_copy(engine, [later, *later_answer])         # next live turn
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    new_turn = {"role": "user", "content": "Thanks, next.", "timestamp": BASE + 2700}
+    replay = [scaffold, *_host_view(window + [asked, *answer, later, *later_answer]), new_turn]
+    after = _resume(cfg, tmp_path, replay)
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    assert added[-1] == ("user", "", "", "Thanks, next.")
+    if copy_stamp == "unstamped":
+        assert added == [("user", "", "", "Thanks, next.")]
+    else:
+        assert len(added) > 1  # not credited past a distinct occurrence: kept, never dropped
