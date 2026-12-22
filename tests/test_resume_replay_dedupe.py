@@ -189,11 +189,11 @@ def test_unanswered_trailing_request_replayed_again_is_kept(tmp_path, monkeypatc
     """A request without a reply cannot be told apart from the user sending it again (fork PR #19)."""
     cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
     window = _with_earlier_bursts(cfg, tmp_path, tail)
-    pending = {"role": "user", "content": "Are you there?", "timestamp": BASE + 3000}
+    pending = {"role": "user", "content": "Are you there?"}  # no host stamp to identify it
     first = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
     second = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
     assert second[:len(first)] == first
-    assert second[len(first):] in ([], [("user", "", "", "Are you there?")])
+    assert second[len(first):] == [("user", "", "", "Are you there?")]
     assert first.count(("user", "", "", "Are you there?")) == 1
 
 
@@ -258,10 +258,14 @@ def test_repeated_genuine_user_turn_after_resume_is_kept(tmp_path, monkeypatch, 
     ]
 
 
-def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypatch):
-    """An earlier occurrence that differs inside its own span keeps the old fail-safe."""
+@pytest.mark.parametrize("stamped", [False, True], ids=["unstamped", "host-stamped"])
+def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypatch, stamped):
+    """An earlier occurrence that differs inside its own span keeps the old fail-safe,
+    unless the chosen window is identified by a request carrying its own host stamp."""
     cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
-    n1 = [{"role": "user", "content": "First question after the restart.", "timestamp": BASE + 1000}]
+    n1 = [{"role": "user", "content": "First question after the restart."}]
+    if stamped:
+        n1[0]["timestamp"] = BASE + 1000
     edited = deepcopy(tail)
     tool_rows = [i for i, m in enumerate(edited) if m["role"] == "tool"]
     edited[tool_rows[0]]["content"] = "a genuinely different result for the same call"
@@ -279,6 +283,10 @@ def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypa
     # Ambiguous alignment: storing a copy again is acceptable, losing the turn is not.
     assert added.count(("user", "", "", "Is it fixed?")) == 1
     assert added[-1] == ("user", "", "", "Is it fixed?")
+    if stamped:
+        assert added == [("user", "", "", "Is it fixed?")]  # identified: the replay is provably stored
+    else:
+        assert len(added) > 1  # the earlier, different occurrence vetoes crediting the replay
 
 
 def test_earlier_copy_with_a_conflicting_host_stamp_is_not_credited(tmp_path, monkeypatch):
@@ -301,6 +309,9 @@ def test_earlier_copy_with_a_conflicting_host_stamp_is_not_credited(tmp_path, mo
     after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new_turn])
     assert after[:len(before)] == before
     assert after[len(before):].count(("user", "", "", "Still there?")) == 1
+    # The chosen window still holds the request with its own host stamp, so the replay is
+    # identified; the restamped earlier copy is a different occurrence and is never credited.
+    assert after[len(before):] == [("user", "", "", "Still there?")]
 
 
 def _pruned_stub(home, name: str, original: str, command: str) -> str:
@@ -340,6 +351,8 @@ def test_telegram_replay_with_host_pruned_tool_result(tmp_path, monkeypatch, arc
     assert added[-1] == ("user", "", "", "telegram follow-up")
     if archive == "intact":
         assert added == [("user", "", "", "telegram follow-up")]
+    else:
+        assert len(added) > 1  # an unverifiable stub is never credited
 
 
 def test_pruned_stub_outside_this_home_is_not_evidence(tmp_path, monkeypatch):
@@ -357,6 +370,7 @@ def test_pruned_stub_outside_this_home_is_not_evidence(tmp_path, monkeypatch):
     after = _resume(cfg, tmp_path, [scaffold, *replay, new_turn])
     assert after[:len(before)] == before
     assert after[len(before):].count(("user", "", "", "foreign archive")) == 1
+    assert len(after) - len(before) > 1  # a foreign archive proves nothing
 
 
 def test_host_durable_parts_text_mirrors_the_host_projection():
@@ -459,3 +473,105 @@ def test_mid_window_store_only_copy_is_stepped_over(tmp_path, monkeypatch, copy_
         assert added == [("user", "", "", "Thanks, next.")]
     else:
         assert len(added) > 1  # not credited past a distinct occurrence: kept, never dropped
+
+def test_reused_per_turn_call_id_with_a_different_earlier_result_is_stored(tmp_path, monkeypatch):
+    """Neon review: per-turn call IDs (terminal:0) recur. A genuinely new turn that matches the
+    latest stored turn must still be stored when an earlier occurrence had a different result."""
+    cfg = _config(tmp_path)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *a, **k: "CONDENSED stub")
+    engine = _engine(cfg, tmp_path)
+    history = [{"role": "user", "content": "Start of the chat.", "timestamp": BASE}]
+    for k in range(1, 9):
+        history += _tool_turn(k)
+        engine.ingest(history)
+    active = engine.compress(list(history), current_tokens=50_000)
+    scaffold = active[0]
+    engine.on_session_end(SID, history)
+    engine.shutdown()
+
+    def turn(result, reply):
+        return [
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "terminal:0", "type": "function",
+                "function": {"name": "terminal", "arguments": json.dumps({"command": "status"})}}]},
+            {"role": "tool", "tool_call_id": "terminal:0", "content": result},
+            {"role": "assistant", "content": reply},
+        ]
+    t1, t2 = turn("FAIL " + "x" * 40, "Failed."), turn("OK " + "y" * 40, "Passed.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, t1)
+        _store_copy(engine, t2)
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    t3 = turn("OK " + "y" * 40, "Passed.")  # a new turn identical to t2
+    after = _resume(cfg, tmp_path, [scaffold, *t3])
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected(t3)
+
+
+def test_repeated_same_second_request_after_stored_copy_is_kept(tmp_path, monkeypatch):
+    """Neon review: the store ends with a pre-fix copy of an unanswered request; the user then
+    sends the same text again in the same second (1 s host resolution). It must be stored."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    ping = {"role": "user", "content": "ping ping ping ping ping", "timestamp": BASE + 3000}
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, [ping, ping])
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    again = dict(ping, message_uid="uid-2", _db_persisted=True)
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), dict(ping), again])
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    # Ambiguous: an extra copy is acceptable, dropping the second send is not.
+    assert added and set(added) == {("user", "", "", "ping ping ping ping ping")}
+
+
+def test_repeated_request_text_inside_the_run_is_kept(tmp_path, monkeypatch):
+    """A trailing stamped request whose text repeats an earlier request is never credited."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    asked = {"role": "user", "content": "check again please", "timestamp": BASE + 2500}
+    reply = {"role": "assistant", "content": "Checked, all good.", "timestamp": BASE + 2510}
+    later = {"role": "user", "content": "check again please", "timestamp": BASE + 2600}
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, [asked, reply, later])
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window + [asked, reply]), dict(later)])
+    assert after[:len(before)] == before
+    assert after[len(before):] == [("user", "", "", "check again please")]
+
+
+def test_store_only_copy_rules_for_user_rows():
+    """A stamped user row is never matched by an unstamped one, and only an equal stamp is a copy."""
+    from hermes_lcm.reconcile import ReconcileMixin, _ReplayKey
+
+    class Probe(ReconcileMixin):
+        _session_id = SID
+        _hermes_home = None
+        _config = types.SimpleNamespace()
+
+    probe = Probe()
+
+    def key(role, content, stamp=None):
+        return _ReplayKey(role, content, None, "", None, stamp)
+
+    asked = key("user", "same words here", 100.0)
+    reply = key("assistant", "an answer")
+    nxt = key("user", "next", 300.0)
+    # unstamped user copy of a stamped request: a distinct occurrence
+    assert probe._store_only_replay_copy([asked, reply, key("user", "same words here"), reply, nxt], 0, 2) == 0
+    # same-stamp user copy plus unstamped assistant copy: an older build's literal copy
+    assert probe._store_only_replay_copy([asked, reply, asked, reply, nxt], 0, 2) == 2
+    # a different stamp is a new occurrence
+    assert probe._store_only_replay_copy([asked, reply, key("user", "same words here", 200.0), reply, nxt], 0, 2) == 0
+    # a stamped assistant row is never part of a copy
+    assert probe._store_only_replay_copy([asked, reply, asked, key("assistant", "an answer", 150.0), nxt], 0, 2) == 0
