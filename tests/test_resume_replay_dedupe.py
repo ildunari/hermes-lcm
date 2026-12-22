@@ -139,6 +139,14 @@ def _resume(cfg, tmp_path, replay: list[dict], platform="desktop") -> list[tuple
         engine.shutdown()
 
 
+def _stored(cfg, tmp_path) -> list[tuple]:
+    engine = _engine(cfg, tmp_path)
+    try:
+        return _keys(engine)
+    finally:
+        engine.shutdown()
+
+
 def _with_earlier_bursts(cfg, tmp_path, tail, *, burst_live_stamps=True):
     """Store two earlier replay bursts the way pre-fix builds did, plus the live turns between them.
 
@@ -690,3 +698,87 @@ def test_earlier_copy_with_a_conflicting_host_stamp_rejects_an_unidentified_repl
     added = after[len(before):]
     assert added[-1] == ("user", "", "", "Still there?")
     assert len(added) > 1
+
+
+def _long_window(cfg, tmp_path, tail, rows: int) -> list[dict]:
+    """Store one earlier burst of a long window and return the ``rows`` messages the host replays.
+
+    The store ends up as: tail, live turns, the whole window again (an older
+    build's copy), one more live turn.
+    """
+    window = list(tail)
+    window.append({"role": "user", "content": "Start the long job.", "timestamp": BASE + 1000})
+    last = [{"role": "user", "content": "And the last check?", "timestamp": BASE + 9000}, *_tool_turn(9000)]
+    k = 100
+    while len(window) + len(last) + 3 <= rows:
+        window += _tool_turn(k, reply=f"Long job step {k} is done.")
+        k += 1
+    for extra in range(rows - len(window) - len(last)):
+        window.append({"role": "user", "content": f"Side note {extra}.", "timestamp": BASE + 5000 + extra})
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, _host_view(window[len(tail):]))
+        _store_copy(engine, _host_view(window))
+        _store_copy(engine, last)
+    finally:
+        engine.shutdown()
+    window += last
+    assert len(window) == rows
+    return window
+
+
+@pytest.mark.parametrize("rows", [510, 511, 512, 700, 1500])
+def test_long_replay_after_an_earlier_burst_appends_only_the_new_turn(tmp_path, monkeypatch, rows):
+    """Quickfire, Dec 22: 512 stored rows plus one new request were all appended again.
+
+    The replay walk refused any batch over 512 messages, so a long chat fell
+    back to being stored in full on every resume. With the scaffold and the new
+    request, 510 stored rows is the last size that used to work.
+    """
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _long_window(cfg, tmp_path, tail, rows)
+    before = _stored(cfg, tmp_path)
+    new = {"role": "user", "content": "Change the custom one too", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
+
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected([new])
+
+
+def test_long_replay_keeps_an_edited_turn_and_everything_after_it(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _long_window(cfg, tmp_path, tail, 700)
+    before = _stored(cfg, tmp_path)
+    replay = _host_view(window)
+    replay[-2] = {**replay[-2], "content": "A genuinely different result."}
+
+    after = _resume(cfg, tmp_path, [scaffold, *replay])
+
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    assert added[-2:] == _expected(replay[-2:])
+
+
+def test_long_replay_keeps_a_repeated_genuine_request(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _long_window(cfg, tmp_path, tail, 700)
+    before = _stored(cfg, tmp_path)
+    again = {"role": "user", "content": "And the last check?", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), again])
+
+    assert after[len(before):] == _expected([again])
+
+
+def test_replay_longer_than_the_walk_maximum_is_never_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MAX_ROWS", 600)
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _long_window(cfg, tmp_path, tail, 700)
+    before = _stored(cfg, tmp_path)
+    new = {"role": "user", "content": "Still here?", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
+
+    assert after[:len(before)] == before
+    assert after[-1:] == _expected([new])

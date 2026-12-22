@@ -58,7 +58,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
-_ORDERED_REPLAY_LIMIT = 512
+# Stored rows the ordered replay walk reads: at least the minimum, twice the
+# replay length for a longer one (the store can hold rows the host omits), and
+# never more than the maximum. A replay longer than the maximum is not walked.
+_ORDERED_REPLAY_MIN_ROWS = 512
+_ORDERED_REPLAY_MAX_ROWS = 8192
 # Host context pruning (hermes-agent tools/results.py ARCHIVE_POINTER_SEP) ends a
 # stub with " — full result: <display path>/cache/pruned/<name>".
 _PRUNE_POINTER_RE = re.compile(r" \u2014 full result: (\S*/cache/pruned/([A-Za-z0-9_.-]+))")
@@ -1193,7 +1197,7 @@ class ReconcileMixin:
             return not durable.calls and not (key.content == durable.content and key.role == durable.role)
         return cleaned[1] != durable.content and matches(i, j, key, durable._replace(content=cleaned[1]))
 
-    def _store_only_replay_copy(self, stored: list, begin: int, j: int, *, limit: int = _ORDERED_REPLAY_LIMIT) -> int:
+    def _store_only_replay_copy(self, stored: list, begin: int, j: int) -> int:
         """Length of an unstamped stored copy at ``j`` of the rows just before it, or 0.
 
         Older builds re-appended replayed rows. Such a copy repeats the ``n``
@@ -1210,7 +1214,7 @@ class ReconcileMixin:
         end = j
         while end < len(stored) and stored[end] is not None:
             end += 1
-        for n in range(1, min(limit, j - begin, end - j - 1) + 1):
+        for n in range(1, min(j - begin, end - j - 1) + 1):
             first = stored[j - n]
             if (first is None or (first.role, first.call_id, first.calls, first.tool_name)
                     != (head.role, head.call_id, head.calls, head.tool_name)):
@@ -1285,8 +1289,9 @@ class ReconcileMixin:
         """
         # Never replace a longer exact full-history match with a truncated
         # one. Leave larger batches to the existing head/tail reconciler.
-        if len(messages) > _ORDERED_REPLAY_LIMIT:
+        if len(messages) > _ORDERED_REPLAY_MAX_ROWS:
             return None
+        window_rows = min(max(2 * len(messages), _ORDERED_REPLAY_MIN_ROWS), _ORDERED_REPLAY_MAX_ROWS)
         start = 0
         while start < len(messages) and self._is_replayed_context_scaffold_message(messages[start]):
             start += 1
@@ -1300,7 +1305,7 @@ class ReconcileMixin:
         keys = [self._ordered_replay_key(msg, stored=False) for msg in incoming]
 
         rows = (self._store.get_session_tail if start else self._store.get_session_messages)(
-            self._session_id, limit=_ORDERED_REPLAY_LIMIT,
+            self._session_id, limit=window_rows,
         )
         complete_window = bool(start) or len(rows) == session_count
         if start:
