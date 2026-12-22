@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
@@ -1258,9 +1259,11 @@ class ReconcileMixin:
             root = (Path(self._hermes_home).expanduser() / "cache" / "pruned").resolve(strict=True)
             candidate = Path(pointer).expanduser()
             if (candidate.is_absolute() and candidate.name == match.group(2)
-                    and candidate.parent.resolve(strict=True) == root and not candidate.is_symlink()):
-                with open(candidate, "rb") as handle:
-                    if os.fstat(handle.fileno()).st_size <= _PRUNE_ARCHIVE_MAX_BYTES:
+                    and candidate.parent.resolve(strict=True) == root):
+                fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if stat.S_ISREG(info.st_mode) and info.st_size <= _PRUNE_ARCHIVE_MAX_BYTES:
                         data = handle.read(_PRUNE_ARCHIVE_MAX_BYTES + 1)
                         if len(data) <= _PRUNE_ARCHIVE_MAX_BYTES:
                             result = data.decode("utf-8")
@@ -1646,7 +1649,8 @@ class ReconcileMixin:
         occurs in it. Hosts with sub-second timestamps make a collision with a
         genuinely new message implausible, so one such request suffices. A
         whole-second timestamp (Telegram) can collide with a quick resend of
-        the same text, so at least two distinct requests must match.
+        the same text, so requests from at least two different seconds must
+        match.
         """
         stamped = {
             (key.content, key.observed_at) for key in keys
@@ -1657,7 +1661,7 @@ class ReconcileMixin:
             (row.content, row.observed_at) for row in window
             if row is not None and row.role == "user" and (row.content, row.observed_at) in stamped
         }
-        return any(stamp != int(stamp) for _, stamp in found) or len(found) >= 2
+        return any(stamp != int(stamp) for _, stamp in found) or len({stamp for _, stamp in found}) >= 2
 
     def _earlier_occurrence_matches_replay(self, rows, stored, keys, incoming, begin: int, span: int) -> bool:
         """True when stored rows ``begin:begin+span`` are a literal copy of incoming ``0:span``."""

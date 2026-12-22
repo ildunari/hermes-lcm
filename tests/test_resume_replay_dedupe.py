@@ -289,7 +289,9 @@ def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypa
         assert len(added) > 1  # the earlier, different occurrence vetoes crediting the replay
 
 
-def test_earlier_copy_with_a_conflicting_host_stamp_is_not_credited(tmp_path, monkeypatch):
+def test_earlier_restamped_copy_is_kept_while_the_identified_window_is_credited(tmp_path, monkeypatch):
+    """Two whole-second requests in different seconds identify the window; the restamped earlier
+    copy is a distinct occurrence and is left as stored, never used as evidence."""
     cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
     window = _with_earlier_bursts(cfg, tmp_path, tail)
     engine = _engine(cfg, tmp_path)
@@ -668,3 +670,23 @@ def test_trailing_whole_second_request_does_not_bypass_the_earlier_anchor_check(
     after = _resume(cfg, tmp_path, [scaffold, *t3, again], platform="telegram")
     assert after[:len(before)] == before
     assert len(after) - len(before) == len(t3) + 1  # ambiguous: everything is stored again
+
+
+def test_earlier_copy_with_a_conflicting_host_stamp_rejects_an_unidentified_replay(tmp_path, monkeypatch):
+    """One whole-second request cannot identify the window, so an earlier copy whose request
+    carries a different host stamp vetoes crediting the replay (Neon review round 3)."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    n1 = [{"role": "user", "content": "First question after the restart.", "timestamp": BASE + 1000}]
+    engine = _engine(cfg, tmp_path, platform="telegram")
+    try:
+        _store_copy(engine, _host_view(tail + [dict(n1[0], timestamp=BASE + 900)]))  # restamped earlier copy
+        _store_copy(engine, _host_view(tail + n1))
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    new_turn = {"role": "user", "content": "Still there?", "timestamp": BASE + 4000}
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(tail + n1), new_turn], platform="telegram")
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    assert added[-1] == ("user", "", "", "Still there?")
+    assert len(added) > 1
