@@ -265,7 +265,7 @@ def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypa
     cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
     n1 = [{"role": "user", "content": "First question after the restart."}]
     if stamped:
-        n1[0]["timestamp"] = BASE + 1000
+        n1[0]["timestamp"] = BASE + 1000.123  # desktop hosts stamp with sub-second precision
     edited = deepcopy(tail)
     tool_rows = [i for i, m in enumerate(edited) if m["role"] == "tool"]
     edited[tool_rows[0]]["content"] = "a genuinely different result for the same call"
@@ -575,3 +575,96 @@ def test_store_only_copy_rules_for_user_rows():
     assert probe._store_only_replay_copy([asked, reply, key("user", "same words here", 200.0), reply, nxt], 0, 2) == 0
     # a stamped assistant row is never part of a copy
     assert probe._store_only_replay_copy([asked, reply, asked, key("assistant", "an answer", 150.0), nxt], 0, 2) == 0
+
+
+def test_whole_second_stamp_collision_does_not_identify_the_window(tmp_path, monkeypatch):
+    """Neon review round 2: Telegram stamps whole seconds, so a genuinely new turn can carry the
+    same (text, second) as a stored one. One such request must not override an earlier
+    occurrence of the reused call id with a different result."""
+    cfg = _config(tmp_path)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *a, **k: "CONDENSED stub")
+    engine = _engine(cfg, tmp_path)
+    history = [{"role": "user", "content": "Start of the chat.", "timestamp": BASE}]
+    for k in range(1, 9):
+        history += _tool_turn(k)
+        engine.ingest(history)
+    scaffold = engine.compress(list(history), current_tokens=50_000)[0]
+    engine.on_session_end(SID, history)
+    engine.shutdown()
+
+    def turn(stamp, result, reply):
+        return [
+            {"role": "user", "content": "check", "timestamp": stamp},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "terminal:0", "type": "function",
+                "function": {"name": "terminal", "arguments": json.dumps({"command": "status"})}}]},
+            {"role": "tool", "tool_call_id": "terminal:0", "content": result},
+            {"role": "assistant", "content": reply},
+        ]
+    t1 = turn(BASE + 1000, "FAIL " + "x" * 40, "Failed.")
+    t2 = turn(BASE + 1001, "OK " + "y" * 40, "Passed.")
+    engine = _engine(cfg, tmp_path, platform="telegram")
+    try:
+        _store_copy(engine, t1)
+        _store_copy(engine, t2)
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    t3 = turn(BASE + 1001, "OK " + "y" * 40, "Passed.")  # same second, genuinely new
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(t3)], platform="telegram")
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected(t3)
+
+
+def test_store_only_copy_with_an_unkeyable_original_row_is_not_a_copy():
+    """Neon review round 2: an unkeyable (None) row in the original span must fail closed, not crash."""
+    from hermes_lcm.reconcile import ReconcileMixin, _ReplayKey
+
+    class Probe(ReconcileMixin):
+        _session_id = SID
+        _hermes_home = None
+        _config = types.SimpleNamespace()
+
+    probe = Probe()
+    a = _ReplayKey("assistant", "Done.", None, "", None, None)
+    u = _ReplayKey("user", "next", None, "", None, 300.0)
+    assert probe._store_only_replay_copy([a, None, a, u, u], 0, 2) == 0
+    assert probe._compatible_replay_window([a, None], [a, None]) is False
+
+
+def test_trailing_whole_second_request_does_not_bypass_the_earlier_anchor_check(tmp_path, monkeypatch):
+    """Neon review round 2: a credited trailing request with a whole-second stamp must not
+    turn an ambiguous window (reused call id, different earlier result) into an identified one."""
+    cfg = _config(tmp_path)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *a, **k: "CONDENSED stub")
+    engine = _engine(cfg, tmp_path)
+    history = [{"role": "user", "content": "Start of the chat.", "timestamp": BASE}]
+    for k in range(1, 9):
+        history += _tool_turn(k)
+        engine.ingest(history)
+    scaffold = engine.compress(list(history), current_tokens=50_000)[0]
+    engine.on_session_end(SID, history)
+    engine.shutdown()
+
+    def turn(result, reply):
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "terminal:0", "type": "function",
+                "function": {"name": "terminal", "arguments": json.dumps({"command": "status"})}}]},
+            {"role": "tool", "tool_call_id": "terminal:0", "content": result},
+            {"role": "assistant", "content": reply},
+        ]
+    still = {"role": "user", "content": "still there?", "timestamp": BASE + 3000}
+    engine = _engine(cfg, tmp_path, platform="telegram")
+    try:
+        _store_copy(engine, turn("FAIL " + "x" * 40, "Failed."))
+        _store_copy(engine, turn("OK " + "y" * 40, "Passed."))
+        _store_copy(engine, [still])
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    t3 = turn("OK " + "y" * 40, "Passed.")
+    again = dict(still, message_uid="uid-2", _db_persisted=True)
+    after = _resume(cfg, tmp_path, [scaffold, *t3, again], platform="telegram")
+    assert after[:len(before)] == before
+    assert len(after) - len(before) == len(t3) + 1  # ambiguous: everything is stored again

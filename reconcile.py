@@ -188,9 +188,7 @@ class ReconcileMixin:
             return False
         for old, new in zip(earlier, chosen):
             if old is None or new is None:
-                if old is not new:
-                    return False
-                continue
+                return False  # an unkeyable row proves nothing; fail closed
             if (old.role, old.call_id, old.calls, old.tool_name) != (new.role, new.call_id, new.calls, new.tool_name):
                 return False
             if not _same_occurrence_stamp(old.observed_at, new.observed_at):
@@ -1157,6 +1155,8 @@ class ReconcileMixin:
             return False
         if key.content == durable.content:
             return True
+        if is_externalized_placeholder(key.content):
+            return False  # an unopened placeholder never equals an opened original
         original = durable.content
         if is_externalized_placeholder(original):
             original = verified_externalized_replay_content(
@@ -1181,6 +1181,16 @@ class ReconcileMixin:
             if projected is not None and projected == key.content:
                 return True
         return False
+
+    def _cleanup_replay_matches(self, i, j, key, durable, matches) -> bool:
+        """True when the host's reasoning cleanup of ``durable`` explains the mismatch."""
+        if durable is None or durable.role != "assistant" or durable.call_id:
+            return False
+        cleaned = self._active_cleanup_replay_identity(("assistant", durable.content, "", durable.calls))
+        if cleaned is None:
+            # The host can omit a stored row entirely; the walk handles that.
+            return not durable.calls and not (key.content == durable.content and key.role == durable.role)
+        return cleaned[1] != durable.content and matches(i, j, key, durable._replace(content=cleaned[1]))
 
     def _store_only_replay_copy(self, stored: list, begin: int, j: int, *, limit: int = _ORDERED_REPLAY_LIMIT) -> int:
         """Length of an unstamped stored copy at ``j`` of the rows just before it, or 0.
@@ -1212,7 +1222,7 @@ class ReconcileMixin:
             # stamp; a user row carries exactly the original's stamp. Anything
             # else (a stamp of its own, an unstamped user row) is a distinct
             # occurrence and never a copy.
-            if any((new.observed_at != old.observed_at) if new.role == "user" else (new.observed_at is not None)
+            if any(old is None or ((new.observed_at != old.observed_at) if new.role == "user" else (new.observed_at is not None))
                    for old, new in zip(original, copy)):
                 continue
             if self._compatible_replay_window(original, copy):
@@ -1363,21 +1373,6 @@ class ReconcileMixin:
                     # same file-backed call. Verify the entire series together.
                     needs_end |= not start
                 matched = matches(i, j, key, durable)
-                if not matched and not saved_result and seen and not pending and key is not None:
-                    # An older build re-appended part of a turn this walk just
-                    # verified: an unstamped copy of the preceding stored rows.
-                    # The host history holds those rows once, so step over the
-                    # store-only copy. Every incoming row must still match its
-                    # own stored row; no incoming row is ever skipped.
-                    copy = self._store_only_replay_copy(stored, store_begin, j)
-                    if copy and j + copy < len(stored) and matches(i, j + copy, key, stored[j + copy]):
-                        j += copy
-                        durable = stored[j]
-                        at_end = can_close and j + 1 == len(rows)
-                        matched = True
-                        # Credit nothing after a skipped copy unless this same
-                        # walk then reaches the end of the stored tail.
-                        copy_skipped = True
                 if not matched and not saved_result:
                     # Only the aligned durable row can supply a reference. The
                     # original message still owns scope, position and timestamp.
@@ -1388,6 +1383,23 @@ class ReconcileMixin:
                         key, durable = self._full_replay_pair(projected, rows[j])
                         matched = matches(i, j, key, durable)
                         needs_end = True
+                if (not matched and not saved_result and seen and not pending and key is not None
+                        and not self._cleanup_replay_matches(i, j, key, durable, matches)):
+                    # An older build re-appended part of a turn this walk just
+                    # verified: a copy of the preceding stored rows. The host
+                    # history holds those rows once, so step over the
+                    # store-only copy. Tried only after the full-payload and
+                    # reasoning-cleanup projections fail. Every incoming row
+                    # must still match its own stored row; none is skipped.
+                    copy = self._store_only_replay_copy(stored, store_begin, j)
+                    if copy and j + copy < len(stored) and matches(i, j + copy, key, stored[j + copy]):
+                        j += copy
+                        durable = stored[j]
+                        at_end = can_close and j + 1 == len(rows)
+                        matched = True
+                        # Credit nothing after a skipped copy unless this same
+                        # walk then reaches the end of the stored tail.
+                        copy_skipped = True
                 if not matched:
                     # The host can strip internal reasoning from a stored reply
                     # or omit it entirely. Only project the durable side, after
@@ -1608,13 +1620,17 @@ class ReconcileMixin:
         # unidentified replay indistinguishable from a genuinely new turn, so
         # nothing is credited and the rows are stored.
         #
-        # A window is identified when the walk verified it through the
-        # durable end and it contains a request whose host message timestamp
-        # is the same on both sides: a new message never carries an old host
-        # timestamp, and the rows after that request are, in order, the rows
-        # the store already holds after it.
+        # A window is identified when the replay covers the stored tail through
+        # the durable end and contains host-stamped requests with the same
+        # timestamp on both sides (see _replay_window_identified for how many).
+        # The host replays its history in order, so a request carrying a
+        # stored request's own host timestamp is that stored row, and the
+        # rows the replay puts before it are the rows the store holds before
+        # it. A whole-second stamp alone can collide with a quick resend, so
+        # it never identifies a window by itself.
         if start and len(anchors) > 1 and not (
-            durable_end == len(rows) and self._replay_window_identified(keys[:cursor], stored[offset:durable_end])
+            durable_end == len(rows)
+            and self._replay_window_identified(keys[:cursor], stored[offset:durable_end])
         ) and any(
             not self._earlier_occurrence_matches_replay(rows, stored, keys, incoming, a - first_call, span)
             for a, span in _earlier_anchor_spans(anchors, cursor)
@@ -1624,16 +1640,24 @@ class ReconcileMixin:
 
     @staticmethod
     def _replay_window_identified(keys: list, window: list) -> bool:
-        """True when a host-stamped request in ``keys`` occurs, with the same stamp, in ``window``."""
+        """True when host-stamped requests in ``keys`` identify ``window``.
+
+        A request identifies the window when the same (text, host timestamp)
+        occurs in it. Hosts with sub-second timestamps make a collision with a
+        genuinely new message implausible, so one such request suffices. A
+        whole-second timestamp (Telegram) can collide with a quick resend of
+        the same text, so at least two distinct requests must match.
+        """
         stamped = {
             (key.content, key.observed_at) for key in keys
-            if key is not None and key.role == "user" and key.observed_at is not None
+            if key is not None and key.role == "user" and key.observed_at is not None and key.content
             and not _has_lossy_sensitive_redaction(key.content)
         }
-        return any(
-            row is not None and row.role == "user" and (row.content, row.observed_at) in stamped
-            for row in window
-        )
+        found = {
+            (row.content, row.observed_at) for row in window
+            if row is not None and row.role == "user" and (row.content, row.observed_at) in stamped
+        }
+        return any(stamp != int(stamp) for _, stamp in found) or len(found) >= 2
 
     def _earlier_occurrence_matches_replay(self, rows, stored, keys, incoming, begin: int, span: int) -> bool:
         """True when stored rows ``begin:begin+span`` are a literal copy of incoming ``0:span``."""
@@ -1642,9 +1666,7 @@ class ReconcileMixin:
         for k in range(span):
             key, durable = keys[k], stored[begin + k]
             if key is None or durable is None:
-                if key is not durable:
-                    return False
-                continue
+                return False  # an unkeyable row proves nothing; fail closed
             if not (_same_replay_stamp(incoming[k], rows[begin + k]) and self._same_replay_payload(key, durable)):
                 return False
             if key.role == "user" and key.observed_at != durable.observed_at:
