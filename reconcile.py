@@ -19,7 +19,9 @@ avoid an import cycle (staticmethod resolution is identical).
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
@@ -57,6 +59,11 @@ logger = logging.getLogger(__name__)
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
 _ORDERED_REPLAY_LIMIT = 512
+# Host context pruning (hermes-agent tools/results.py ARCHIVE_POINTER_SEP) ends a
+# stub with " — full result: <display path>/cache/pruned/<name>".
+_PRUNE_POINTER_RE = re.compile(r" \u2014 full result: (\S*/cache/pruned/([A-Za-z0-9_.-]+))")
+_PRUNE_STUB_MAX_CHARS = 2_000
+_PRUNE_ARCHIVE_MAX_BYTES = 4 * 1024 * 1024
 
 
 class _ReplayKey(NamedTuple):
@@ -81,6 +88,75 @@ class _CallOccurrence(NamedTuple):
                     and self.request_stamp != other.request_stamp))
 
 
+def _earlier_anchor_spans(anchors: list[int], cursor: int) -> list[tuple[int, int]]:
+    """Return (anchor, rows to compare) for every anchor before the chosen one.
+
+    The ordered walk aligns the replay on the *last* stored occurrence of its
+    first tool call. An earlier occurrence must agree with that window, or the
+    alignment is ambiguous. Agreement is checked only as far as the earlier
+    copy reaches before the next occurrence begins: a copy an older build
+    appended on an earlier resume is a literal prefix of today's window that
+    stops where the next copy starts. Comparing a full ``cursor`` rows from it
+    would run into the following copy and reject every later resume, which is
+    what kept the duplicate rate at ~50% after fork PR #19. A genuinely
+    different earlier turn still differs inside its own span and still rejects.
+    """
+    spans = []
+    for index, anchor in enumerate(anchors[:-1]):
+        spans.append((anchor, min(cursor, anchors[index + 1] - anchor)))
+    return spans
+
+
+def _same_occurrence_stamp(old: float | None, new: float | None) -> bool:
+    """A host stamp on only one side is compatible; two different stamps are not."""
+    return old is None or new is None or old == new
+
+
+_HOST_IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
+_HOST_AUDIO_PART_TYPES = frozenset({"audio", "input_audio"})
+
+
+def _host_durable_parts_text(content: Any) -> str | None:
+    """Render a stored content-parts list the way the host saves it, or None.
+
+    Mirrors hermes-agent ``session_rules.turns._durable_content``: text parts
+    keep their text, an image becomes ``[screenshot]`` (with a caller-chosen
+    detail), audio an omission marker, joined by newlines. Only a JSON list
+    made entirely of those part types is rendered; anything else is None.
+    """
+    if not isinstance(content, str) or not content.startswith("["):
+        return None
+    try:
+        parts = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parts, list) or not parts:
+        return None
+    rendered = []
+    saw_media = False
+    for part in parts:
+        if not isinstance(part, dict):
+            return None
+        kind = str(part.get("type"))
+        if kind == "text":
+            text = part.get("text", "")
+            if not isinstance(text, str):
+                return None
+            rendered.append(text)
+        elif kind in _HOST_IMAGE_PART_TYPES:
+            url = part.get("image_url")
+            detail = part.get("detail") or (url.get("detail") if isinstance(url, dict) else None)
+            rendered.append(f"[screenshot detail={detail}]" if detail in ("low", "high", "auto") else "[screenshot]")
+            saw_media = True
+        elif kind in _HOST_AUDIO_PART_TYPES:
+            rendered.append("[audio omitted: not kept in saved history]")
+            saw_media = True
+        else:
+            return None
+    # A text-only list is not a host projection difference worth crediting.
+    return "\n".join(rendered) if saw_media else None
+
+
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
     stored = row.get("observed_at") if row.get("observed_at_source") == "host_message_timestamp" else None
     # Gateway replay strips the timestamp key from assistant and tool rows.
@@ -98,6 +174,36 @@ def _same_replay_stamp(msg: dict, row: dict) -> bool:
 
 
 class ReconcileMixin:
+    def _compatible_replay_window(self, earlier: list, chosen: list) -> bool:
+        """True when an earlier stored copy agrees with the chosen window row for row.
+
+        Role, call ids, tool calls and tool names must be identical, and so must
+        the payload, either literally or after opening a verified externalized
+        placeholder on either side (a live row can be externalized while its
+        later replayed copy stored the same text inline). A host timestamp on
+        one side only is compatible: the live row carries the host stamp and a
+        later replayed copy of the same row does not. Two different host
+        timestamps are distinct occurrences and never agree.
+        """
+        if len(earlier) != len(chosen):
+            return False
+        for old, new in zip(earlier, chosen):
+            if old is None or new is None:
+                return False  # an unkeyable row proves nothing; fail closed
+            if (old.role, old.call_id, old.calls, old.tool_name) != (new.role, new.call_id, new.calls, new.tool_name):
+                return False
+            if not _same_occurrence_stamp(old.observed_at, new.observed_at):
+                return False
+            if old.role == "user" and old.observed_at != new.observed_at:
+                # Hosts keep a user row's timestamp on replay, so a user row
+                # stamped on one side only is a different occurrence.
+                return False
+            if old.content == new.content:
+                continue
+            if not (self._same_replay_payload(old, new) or self._same_replay_payload(new, old)):
+                return False
+        return True
+
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
         if isinstance(value, dict):
@@ -1050,10 +1156,122 @@ class ReconcileMixin:
             return False
         if key.content == durable.content:
             return True
-        return is_externalized_placeholder(durable.content) and key.content == verified_externalized_replay_content(
-            durable.content, role=key.role, call_id=key.call_id,
-            session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
-        )
+        if is_externalized_placeholder(key.content):
+            return False  # an unopened placeholder never equals an opened original
+        original = durable.content
+        if is_externalized_placeholder(original):
+            original = verified_externalized_replay_content(
+                original, role=key.role, call_id=key.call_id,
+                session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
+            )
+            if original is None:
+                return False
+            if key.content == original:
+                return True
+        if key.role == "tool" and key.call_id and original:
+            # Host context pruning replaces an old tool result with a one-line
+            # stub naming a byte-exact archive under <home>/cache/pruned/. The
+            # archived bytes, not the stub text, are the occurrence evidence.
+            archived = self._host_pruned_archive_content(key.content)
+            if archived is not None and archived == original:
+                return True
+            # The host saves a multimodal tool result as text only: text parts
+            # verbatim, each image as a "[screenshot]" line. The live row kept
+            # the parts list, so render it the same way and compare exactly.
+            projected = _host_durable_parts_text(original)
+            if projected is not None and projected == key.content:
+                return True
+        return False
+
+    def _cleanup_replay_matches(self, i, j, key, durable, matches) -> bool:
+        """True when the host's reasoning cleanup of ``durable`` explains the mismatch."""
+        if durable is None or durable.role != "assistant" or durable.call_id:
+            return False
+        cleaned = self._active_cleanup_replay_identity(("assistant", durable.content, "", durable.calls))
+        if cleaned is None:
+            # The host can omit a stored row entirely; the walk handles that.
+            return not durable.calls and not (key.content == durable.content and key.role == durable.role)
+        return cleaned[1] != durable.content and matches(i, j, key, durable._replace(content=cleaned[1]))
+
+    def _store_only_replay_copy(self, stored: list, begin: int, j: int, *, limit: int = _ORDERED_REPLAY_LIMIT) -> int:
+        """Length of an unstamped stored copy at ``j`` of the rows just before it, or 0.
+
+        Older builds re-appended replayed rows. Such a copy repeats the ``n``
+        stored rows immediately before ``j`` (those the walk has already
+        verified). Its assistant and tool rows carry no host stamp, and a user
+        row keeps the original's host stamp, so a row with a *different* host
+        stamp is a new occurrence and never part of a copy. The shortest such
+        ``n`` is returned.
+        """
+        head = stored[j] if j < len(stored) else None
+        if head is None:
+            return 0
+        # A copy must fit before the row the caller then matches after it.
+        end = j
+        while end < len(stored) and stored[end] is not None:
+            end += 1
+        for n in range(1, min(limit, j - begin, end - j - 1) + 1):
+            first = stored[j - n]
+            if (first is None or (first.role, first.call_id, first.calls, first.tool_name)
+                    != (head.role, head.call_id, head.calls, head.tool_name)):
+                continue
+            if first.content != head.content and not (
+                    self._same_replay_payload(first, head) or self._same_replay_payload(head, first)):
+                continue
+            original, copy = stored[j - n:j], stored[j:j + n]
+            # Assistant and tool rows in an older build's copy carry no host
+            # stamp; a user row carries exactly the original's stamp. Anything
+            # else (a stamp of its own, an unstamped user row) is a distinct
+            # occurrence and never a copy.
+            if any(old is None or ((new.observed_at != old.observed_at) if new.role == "user" else (new.observed_at is not None))
+                   for old, new in zip(original, copy)):
+                continue
+            if self._compatible_replay_window(original, copy):
+                return n
+        return 0
+
+    def _host_pruned_archive_content(self, content: str) -> str | None:
+        """Read the original of a host prune stub, or None when it cannot be verified.
+
+        Only a short stub whose pointer names a regular file directly inside
+        this Hermes home's ``cache/pruned`` directory is accepted, and only up
+        to a bounded size. Anything else (another home, a symlink escape, a
+        missing or swept file, an oversize archive) proves nothing, so the row
+        stays unmatched and is stored.
+        """
+        if not isinstance(content, str) or len(content) > _PRUNE_STUB_MAX_CHARS:
+            return None
+        # The pointer ends the stub (hermes-agent tools/results.py _with_pointer),
+        # optionally followed only by the attached Skill Safety Rule.
+        matches = list(_PRUNE_POINTER_RE.finditer(content))
+        if len(matches) != 1 or not self._hermes_home:
+            return None
+        match = matches[0]
+        rest = content[match.end():]
+        if rest and not rest.startswith("\n\n"):
+            return None
+        cache = getattr(self, "_pruned_archive_cache", None)
+        pointer = match.group(1)
+        if cache is not None and pointer in cache:
+            return cache[pointer]
+        result = None
+        try:
+            root = (Path(self._hermes_home).expanduser() / "cache" / "pruned").resolve(strict=True)
+            candidate = Path(pointer).expanduser()
+            if (candidate.is_absolute() and candidate.name == match.group(2)
+                    and candidate.parent.resolve(strict=True) == root):
+                fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if stat.S_ISREG(info.st_mode) and info.st_size <= _PRUNE_ARCHIVE_MAX_BYTES:
+                        data = handle.read(_PRUNE_ARCHIVE_MAX_BYTES + 1)
+                        if len(data) <= _PRUNE_ARCHIVE_MAX_BYTES:
+                            result = data.decode("utf-8")
+        except (OSError, ValueError, UnicodeDecodeError):
+            result = None
+        if cache is not None and len(cache) < 4096:
+            cache[pointer] = result
+        return result
 
     def _verified_ordered_replay_prefix(
         self, messages: List[Dict[str, Any]], *, projected_messages: List[Dict[str, Any]],
@@ -1140,6 +1358,8 @@ class ReconcileMixin:
             answered = begin
             ambiguous_user = False
             lossy_user = False
+            unstamped_user = False
+            copy_skipped = False
             while j < len(stored) and (i < len(keys) or (can_close and answered and not pending)):
                 msg = incoming[i] if i < len(keys) else {}
                 key = keys[i] if i < len(keys) else None
@@ -1166,6 +1386,23 @@ class ReconcileMixin:
                         key, durable = self._full_replay_pair(projected, rows[j])
                         matched = matches(i, j, key, durable)
                         needs_end = True
+                if (not matched and not saved_result and seen and not pending and key is not None
+                        and not self._cleanup_replay_matches(i, j, key, durable, matches)):
+                    # An older build re-appended part of a turn this walk just
+                    # verified: a copy of the preceding stored rows. The host
+                    # history holds those rows once, so step over the
+                    # store-only copy. Tried only after the full-payload and
+                    # reasoning-cleanup projections fail. Every incoming row
+                    # must still match its own stored row; none is skipped.
+                    copy = self._store_only_replay_copy(stored, store_begin, j)
+                    if copy and j + copy < len(stored) and matches(i, j + copy, key, stored[j + copy]):
+                        j += copy
+                        durable = stored[j]
+                        at_end = can_close and j + 1 == len(rows)
+                        matched = True
+                        # Credit nothing after a skipped copy unless this same
+                        # walk then reaches the end of the stored tail.
+                        copy_skipped = True
                 if not matched:
                     # The host can strip internal reasoning from a stored reply
                     # or omit it entirely. Only project the durable side, after
@@ -1281,20 +1518,31 @@ class ReconcileMixin:
                     request_stamp = stamp
                     lossy_user |= _has_lossy_sensitive_redaction(key.content)
                     ambiguous_user |= lossy_user or key.content in prior_users
+                    unstamped_user |= stamp is None
                     prior_users.add(key.content)
                 if boundary:
                     answered = i + 1
                     ambiguous_user = False
                     lossy_user = False
+                    unstamped_user = False
                 elif seen and at_end and (call_key or role == "tool") and not lossy_user:
                     # The last stored call can still be awaiting a result, or
                     # have only filtered results. Never consume a future row.
                     boundary = True
-                elif seen and at_end and not pending and not call_key and (not start or verified_saved):
-                    if can_credit() and (end := unanswered_end(i + 1)):
+                elif seen and at_end and not pending and not call_key and (not start or verified_saved or (
+                        role == "user" and not unstamped_user and not lossy_user and not ambiguous_user)):
+                    # After a compacted scaffold, an unanswered trailing request
+                    # is normally indistinguishable from the user sending it
+                    # again. When every unanswered request since the last
+                    # answer carries the same host message timestamp on both
+                    # sides, and none repeats earlier text, the timestamps
+                    # identify the occurrences, so they close too.
+                    identified = role == "user" and not unstamped_user and not lossy_user and not ambiguous_user
+                    if can_credit() and (end := (i + 1 if identified else unanswered_end(i + 1))):
                         yield end, j + 1
                     return
-                if boundary and (not needs_end or at_end) and can_credit():
+                if (boundary and (not needs_end or at_end) and can_credit()
+                        and (not copy_skipped or j + 1 == len(rows))):
                     yield i + 1, j + 1
                 i += 1
                 j += 1
@@ -1312,6 +1560,29 @@ class ReconcileMixin:
             return None
         cursor, durable_end = ends[-1]
 
+        if start and cursor < len(keys) and durable_end < len(rows):
+            # The walk proved an answered boundary and stopped where the store
+            # holds only unanswered requests (the chat was evicted before the
+            # reply). Credit those trailing stored requests only when the
+            # replay repeats each one, in order, with the same host message
+            # timestamp and no tool envelope, and none of their texts repeats
+            # another request in this replay. Anything else stays unmatched.
+            # The earlier-anchor check below still applies.
+            extra = len(rows) - durable_end
+            tail_keys, tail_rows = keys[cursor:cursor + extra], stored[durable_end:]
+            earlier_texts = {k.content for k in keys[:cursor] if k is not None and k.role == "user"}
+            tail_texts = [k.content for k in tail_keys if k is not None]
+            if (len(tail_keys) == extra and len(set(tail_texts)) == extra
+                    and not earlier_texts.intersection(tail_texts) and all(
+                        key is not None and durable is not None and key.role == durable.role == "user"
+                        and not (key.call_id or key.calls or key.tool_name)
+                        and not (durable.call_id or durable.calls or durable.tool_name)
+                        and key.observed_at is not None and key.observed_at == durable.observed_at
+                        and _same_replay_stamp(incoming[cursor + k], rows[durable_end + k])
+                        and key.content == durable.content and not _has_lossy_sensitive_redaction(key.content)
+                        and self._same_replay_scope(incoming[cursor + k])
+                        for k, (key, durable) in enumerate(zip(tail_keys, tail_rows)))):
+                cursor, durable_end = cursor + extra, len(rows)
         if not start and cursor < len(keys) and durable_end < len(rows):
             # Older buggy ingests can have appended a second copy of the durable
             # head. Cross at most one gap, only if it is itself a literal copy
@@ -1343,12 +1614,68 @@ class ReconcileMixin:
                     and head.observed_at == first.observed_at):
                 return None
 
-        if start and any(
-            stored[a - first_call:a - first_call + cursor] != stored[offset:offset + cursor]
-            for a in anchors[:-1]
+        # A recurring first call means the store holds more than one candidate
+        # alignment. Unless the chosen window is identified, every earlier
+        # occurrence must itself agree with this replay, row for row, as far
+        # as it reaches before the next one begins (older builds appended
+        # exactly such literal copies). An earlier occurrence that differs
+        # (another result for a reused per-turn ID, an edited turn) makes an
+        # unidentified replay indistinguishable from a genuinely new turn, so
+        # nothing is credited and the rows are stored.
+        #
+        # A window is identified when the replay covers the stored tail through
+        # the durable end and contains host-stamped requests with the same
+        # timestamp on both sides (see _replay_window_identified for how many).
+        # The host replays its history in order, so a request carrying a
+        # stored request's own host timestamp is that stored row, and the
+        # rows the replay puts before it are the rows the store holds before
+        # it. A whole-second stamp alone can collide with a quick resend, so
+        # it never identifies a window by itself.
+        if start and len(anchors) > 1 and not (
+            durable_end == len(rows)
+            and self._replay_window_identified(keys[:cursor], stored[offset:durable_end])
+        ) and any(
+            not self._earlier_occurrence_matches_replay(rows, stored, keys, incoming, a - first_call, span)
+            for a, span in _earlier_anchor_spans(anchors, cursor)
         ):
             return None
         return positions[cursor - 1] + 1, len(rows)
+
+    @staticmethod
+    def _replay_window_identified(keys: list, window: list) -> bool:
+        """True when host-stamped requests in ``keys`` identify ``window``.
+
+        A request identifies the window when the same (text, host timestamp)
+        occurs in it. Hosts with sub-second timestamps make a collision with a
+        genuinely new message implausible, so one such request suffices. A
+        whole-second timestamp (Telegram) can collide with a quick resend of
+        the same text, so requests from at least two different seconds must
+        match.
+        """
+        stamped = {
+            (key.content, key.observed_at) for key in keys
+            if key is not None and key.role == "user" and key.observed_at is not None and key.content
+            and not _has_lossy_sensitive_redaction(key.content)
+        }
+        found = {
+            (row.content, row.observed_at) for row in window
+            if row is not None and row.role == "user" and (row.content, row.observed_at) in stamped
+        }
+        return any(stamp != int(stamp) for _, stamp in found) or len({stamp for _, stamp in found}) >= 2
+
+    def _earlier_occurrence_matches_replay(self, rows, stored, keys, incoming, begin: int, span: int) -> bool:
+        """True when stored rows ``begin:begin+span`` are a literal copy of incoming ``0:span``."""
+        if begin < 0 or begin + span > len(stored) or span > len(keys):
+            return False
+        for k in range(span):
+            key, durable = keys[k], stored[begin + k]
+            if key is None or durable is None:
+                return False  # an unkeyable row proves nothing; fail closed
+            if not (_same_replay_stamp(incoming[k], rows[begin + k]) and self._same_replay_payload(key, durable)):
+                return False
+            if key.role == "user" and key.observed_at != durable.observed_at:
+                return False
+        return True
 
     def _reconcile_ingest_cursor_from_store(
         self, messages: List[Dict[str, Any]], *, original_messages: List[Dict[str, Any]], ignored: list[bool],
@@ -1392,9 +1719,15 @@ class ReconcileMixin:
                     return cursor
             return 0
 
-        ordered = self._verified_ordered_replay_prefix(
-            original_messages, projected_messages=messages, ignored=ignored, session_count=session_count,
-        )
+        # Prune archives are read at most once per reconciliation; never reuse
+        # bytes across resumes (the host sweeps and rewrites that directory).
+        self._pruned_archive_cache = {}
+        try:
+            ordered = self._verified_ordered_replay_prefix(
+                original_messages, projected_messages=messages, ignored=ignored, session_count=session_count,
+            )
+        finally:
+            self._pruned_archive_cache = None
         if ordered is not None:
             ordered_cursor, scanned_rows = ordered
             self._record_ingest_reconciliation(
