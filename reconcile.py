@@ -63,6 +63,11 @@ _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from co
 # never more than the maximum. A replay longer than the maximum is not walked.
 _ORDERED_REPLAY_MIN_ROWS = 512
 _ORDERED_REPLAY_MAX_ROWS = 8192
+# Row comparisons one reconciliation may spend looking for store-only copies.
+# Once spent, no further copy is stepped over and the rows are stored again.
+_REPLAY_COPY_SCAN_BUDGET = 500_000
+# Characters of opened externalized payloads one reconciliation may keep.
+_REPLAY_PAYLOAD_CACHE_CHARS = 64 * 1024 * 1024
 # Host context pruning (hermes-agent tools/results.py ARCHIVE_POINTER_SEP) ends a
 # stub with " — full result: <display path>/cache/pruned/<name>".
 _PRUNE_POINTER_RE = re.compile(r" \u2014 full result: (\S*/cache/pruned/([A-Za-z0-9_.-]+))")
@@ -178,6 +183,27 @@ def _same_replay_stamp(msg: dict, row: dict) -> bool:
 
 
 class ReconcileMixin:
+    _replay_scan_budget = _REPLAY_COPY_SCAN_BUDGET
+    _replay_payload_cache: dict | None = None
+    _replay_payload_cache_chars = 0
+
+    def _open_replay_payload(self, marker: str, *, role: str, call_id: str | None) -> str | None:
+        """Verified original of an externalized row, opened once per reconciliation."""
+        cache = self._replay_payload_cache
+        cache_key = (marker, role, call_id)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+        content = verified_externalized_replay_content(
+            marker, role=role, call_id=call_id,
+            session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
+        )
+        if cache is not None:
+            size = len(content or "")
+            if self._replay_payload_cache_chars + size <= _REPLAY_PAYLOAD_CACHE_CHARS:
+                self._replay_payload_cache_chars += size
+                cache[cache_key] = content
+        return content
+
     def _compatible_replay_window(self, earlier: list, chosen: list) -> bool:
         """True when an earlier stored copy agrees with the chosen window row for row.
 
@@ -1097,7 +1123,7 @@ class ReconcileMixin:
         content = row.get("content") or ""
         calls = row.get("tool_calls")
         if is_externalized_placeholder(content):
-            content = verified_externalized_replay_content(content, call_id=row.get("tool_call_id"), **scope)
+            content = self._open_replay_payload(content, role=role, call_id=row.get("tool_call_id"))
             if content is None:
                 return None, None
         elif extract_ingest_externalized_refs(content):
@@ -1164,10 +1190,7 @@ class ReconcileMixin:
             return False  # an unopened placeholder never equals an opened original
         original = durable.content
         if is_externalized_placeholder(original):
-            original = verified_externalized_replay_content(
-                original, role=key.role, call_id=key.call_id,
-                session_id=self._session_id, config=self._config, hermes_home=self._hermes_home,
-            )
+            original = self._open_replay_payload(original, role=key.role, call_id=key.call_id)
             if original is None:
                 return False
             if key.content == original:
@@ -1208,17 +1231,23 @@ class ReconcileMixin:
         ``n`` is returned.
         """
         head = stored[j] if j < len(stored) else None
-        if head is None:
-            return 0
-        # A copy must fit before the row the caller then matches after it.
+        if head is None or (head.role != "user" and head.observed_at is not None):
+            return 0  # a stamped assistant or tool row is never part of a copy
+        # A copy must fit before the row the caller then matches after it, and
+        # cannot be longer than the rows before it.
         end = j
-        while end < len(stored) and stored[end] is not None:
+        while end < len(stored) and stored[end] is not None and end - j <= j - begin:
             end += 1
         for n in range(1, min(j - begin, end - j - 1) + 1):
             first = stored[j - n]
             if (first is None or (first.role, first.call_id, first.calls, first.tool_name)
-                    != (head.role, head.call_id, head.calls, head.tool_name)):
+                    != (head.role, head.call_id, head.calls, head.tool_name)
+                    or (head.role == "user" and first.observed_at != head.observed_at)):
                 continue
+            if self._replay_scan_budget < n:
+                self._replay_scan_budget = 0
+                return 0
+            self._replay_scan_budget -= n
             if first.content != head.content and not (
                     self._same_replay_payload(first, head) or self._same_replay_payload(head, first)):
                 continue
@@ -1305,9 +1334,14 @@ class ReconcileMixin:
         keys = [self._ordered_replay_key(msg, stored=False) for msg in incoming]
 
         rows = (self._store.get_session_tail if start else self._store.get_session_messages)(
-            self._session_id, limit=window_rows,
+            self._session_id, limit=window_rows + (1 if start else 0),
         )
         complete_window = bool(start) or len(rows) == session_count
+        # Uncompacted rows older than the window can hold another occurrence of
+        # the first call, so the anchors found here are not all of them.
+        tail_truncated = bool(start) and len(rows) > window_rows and rows[0]["store_id"] > self._last_compacted_store_id
+        if start:
+            rows = rows[-window_rows:]
         if start:
             # The summary has already replaced these rows. Per-turn IDs
             # such as terminal:0 may recur in a genuinely new turn.
@@ -1547,7 +1581,7 @@ class ReconcileMixin:
                         yield end, j + 1
                     return
                 if (boundary and (not needs_end or at_end) and can_credit()
-                        and (not copy_skipped or j + 1 == len(rows))):
+                        and (not copy_skipped or (complete_window and j + 1 == len(rows)))):
                     yield i + 1, j + 1
                 i += 1
                 j += 1
@@ -1636,14 +1670,22 @@ class ReconcileMixin:
         # rows the replay puts before it are the rows the store holds before
         # it. A whole-second stamp alone can collide with a quick resend, so
         # it never identifies a window by itself.
-        if start and len(anchors) > 1 and not (
-            durable_end == len(rows)
-            and self._replay_window_identified(keys[:cursor], stored[offset:durable_end])
-        ) and any(
-            not self._earlier_occurrence_matches_replay(rows, stored, keys, incoming, a - first_call, span)
-            for a, span in _earlier_anchor_spans(anchors, cursor)
-        ):
-            return None
+        #
+        # Rows cut off before the window can hold an occurrence nobody compared,
+        # and a match far behind the durable end that stops short of it can be
+        # an old turn the new one happens to repeat. Both need identification.
+        if start:
+            identified = self._replay_window_identified(keys[:cursor], stored[offset:durable_end])
+            at_durable_end = durable_end == len(rows)
+            if not identified and durable_end < len(rows) - _ORDERED_REPLAY_MIN_ROWS:
+                return None
+            if tail_truncated and not identified:
+                return None
+            if not (identified and at_durable_end) and any(
+                not self._earlier_occurrence_matches_replay(rows, stored, keys, incoming, a - first_call, span)
+                for a, span in _earlier_anchor_spans(anchors, cursor)
+            ):
+                return None
         return positions[cursor - 1] + 1, len(rows)
 
     @staticmethod
@@ -1727,12 +1769,16 @@ class ReconcileMixin:
         # Prune archives are read at most once per reconciliation; never reuse
         # bytes across resumes (the host sweeps and rewrites that directory).
         self._pruned_archive_cache = {}
+        self._replay_payload_cache = {}
+        self._replay_payload_cache_chars = 0
+        self._replay_scan_budget = _REPLAY_COPY_SCAN_BUDGET
         try:
             ordered = self._verified_ordered_replay_prefix(
                 original_messages, projected_messages=messages, ignored=ignored, session_count=session_count,
             )
         finally:
             self._pruned_archive_cache = None
+            self._replay_payload_cache = None
         if ordered is not None:
             ordered_cursor, scanned_rows = ordered
             self._record_ingest_reconciliation(

@@ -707,7 +707,7 @@ def _long_window(cfg, tmp_path, tail, rows: int) -> list[dict]:
     build's copy), one more live turn.
     """
     window = list(tail)
-    window.append({"role": "user", "content": "Start the long job.", "timestamp": BASE + 1000})
+    window.append({"role": "user", "content": "Start the long job.", "timestamp": BASE + 1000.5})
     last = [{"role": "user", "content": "And the last check?", "timestamp": BASE + 9000}, *_tool_turn(9000)]
     k = 100
     while len(window) + len(last) + 3 <= rows:
@@ -757,7 +757,9 @@ def test_long_replay_keeps_an_edited_turn_and_everything_after_it(tmp_path, monk
 
     assert after[:len(before)] == before
     added = after[len(before):]
-    assert added[-2:] == _expected(replay[-2:])
+    # Everything up to the edited turn is credited; the edited group is kept whole.
+    assert added == _expected(replay[-len(added):])
+    assert len(added) == 6  # two unanswered notes, the last request, its call, result and reply
 
 
 def test_long_replay_keeps_a_repeated_genuine_request(tmp_path, monkeypatch):
@@ -781,4 +783,168 @@ def test_replay_longer_than_the_walk_maximum_is_never_dropped(tmp_path, monkeypa
     after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
 
     assert after[:len(before)] == before
-    assert after[-1:] == _expected([new])
+    assert after[len(before):] == _expected([*_host_view(window), new])  # declined, so stored in full
+
+
+def _status_turn(result: str, reply: str, *, stamp=None, asked="check") -> list[dict]:
+    user = {"role": "user", "content": asked}
+    if stamp is not None:
+        user["timestamp"] = stamp
+    return [
+        user,
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "terminal:0", "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": "status"})}}]},
+        {"role": "tool", "tool_call_id": "terminal:0", "content": result},
+        {"role": "assistant", "content": reply},
+    ]
+
+
+def _store_after_compaction(cfg, tmp_path, *batches) -> list[tuple]:
+    """Compact everything stored so far away, then store ``batches`` as the uncompacted rows."""
+    engine = _engine(cfg, tmp_path)
+    try:
+        for batch in batches:
+            _store_copy(engine, batch)
+        return _keys(engine)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("stamp", [None, BASE + 2000], ids=["unstamped", "same-second"])
+def test_conflicting_turn_outside_the_window_still_keeps_a_new_turn(tmp_path, monkeypatch, stamp):
+    """Neon review of PR #21: the walk sees one candidate only because the read was cut off."""
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MIN_ROWS", 40)
+    cfg, scaffold, _ = _compacted_chat(tmp_path, monkeypatch)
+    filler = [m for k in range(200, 220) for m in _tool_turn(k)]
+    before = _store_after_compaction(
+        cfg, tmp_path,
+        _status_turn("FAIL " + "x" * 40, "Failed.", stamp=stamp and BASE + 1000), filler,
+        _status_turn("OK " + "y" * 40, "Passed.", stamp=stamp),
+    )
+    new = _status_turn("OK " + "y" * 40, "Passed.", stamp=stamp)
+
+    after = _resume(cfg, tmp_path, [scaffold, *new], platform="telegram")
+
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected(new)
+
+
+def test_old_turn_deep_in_a_long_window_does_not_swallow_a_new_turn(tmp_path, monkeypatch):
+    """A wider read must not let an unidentified new turn match one far behind the durable end."""
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MIN_ROWS", 40)
+    cfg, scaffold, _ = _compacted_chat(tmp_path, monkeypatch)
+    before = _store_after_compaction(
+        cfg, tmp_path, _status_turn("OK " + "y" * 40, "Passed."),
+        [m for k in range(200, 230) for m in _tool_turn(k)],
+    )
+    new = _status_turn("OK " + "y" * 40, "Passed.") + [m for k in range(300, 330) for m in _tool_turn(k)]
+
+    after = _resume(cfg, tmp_path, [scaffold, *new])
+
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected(new)
+
+
+def test_identified_long_replay_is_credited_when_earlier_bursts_fall_off_the_window(tmp_path, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MAX_ROWS", 750)
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _long_window(cfg, tmp_path, tail, 700)
+    engine = _engine(cfg, tmp_path)
+    _store_copy(engine, _host_view(window))  # one more complete burst: ~2100 uncompacted rows
+    before = _keys(engine)
+    engine.shutdown()
+    new = {"role": "user", "content": "Next one", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
+
+    assert after[len(before):] == _expected([new])
+
+
+def test_store_only_copy_longer_than_512_rows_is_stepped_over(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    asked = {"role": "user", "content": "Start the long job.", "timestamp": BASE + 1000}
+    job = [m for k in range(100, 300) for m in _tool_turn(k)]
+    last = _tool_turn(400, user="And now?", stamp=BASE + 9000)
+    before = _store_after_compaction(cfg, tmp_path, [asked, *job], _host_view(job), last)
+    new = {"role": "user", "content": "Next one", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view([*tail, asked, *job, *last]), new])
+
+    assert len(job) == 600
+    assert after[len(before):] == _expected([new])
+
+
+def _uncompacted(tmp_path, *batches):
+    cfg = _config(tmp_path, context_threshold=0.9)
+    return cfg, _store_after_compaction(cfg, tmp_path, *batches)
+
+
+def test_uncompacted_long_replay_appends_only_the_new_turn(tmp_path):
+    history = [{"role": "user", "content": "Start.", "timestamp": BASE + 0.5}]
+    history += [m for k in range(1, 251) for m in _tool_turn(k)]
+    cfg, before = _uncompacted(tmp_path, history)
+    new = {"role": "user", "content": "Next one", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [*_host_view(history), new])
+
+    assert after[len(before):] == _expected([new])
+
+
+def test_skipped_copy_is_not_credited_at_the_cut_off_end_of_a_head_read(tmp_path, monkeypatch):
+    """The last row read is not the end of the session, so it cannot confirm a skipped copy."""
+    start = [{"role": "user", "content": "Start.", "timestamp": BASE + 0.5}, *_tool_turn(1)]
+    repeated = _tool_turn(2)
+    shared = _tool_turn(3)
+    stored_only = [m for k in range(10, 15) for m in _tool_turn(k)]
+    cfg, before = _uncompacted(tmp_path, start, repeated, _host_view(repeated), shared, stored_only)
+    limit = len(start) + 2 * len(repeated) + len(shared)
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MIN_ROWS", limit)
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MAX_ROWS", limit)
+    new = _tool_turn(3) + [{"role": "user", "content": "Other branch.", "timestamp": BASE + 10_000}]
+
+    after = _resume(cfg, tmp_path, [*_host_view(start + repeated), *new])
+
+    assert after[:len(before)] == before
+    assert after[-len(new):] == _expected(new)
+
+
+def test_store_only_copy_scan_is_bounded_and_fails_closed():
+    from hermes_lcm import reconcile
+
+    class Probe(reconcile.ReconcileMixin):
+        _session_id = SID
+        _hermes_home = None
+        _config = types.SimpleNamespace()
+
+    def key(content):
+        return reconcile._ReplayKey("assistant", content, None, "", None, None)
+
+    # A period-1 run with one odd row before it: every length is a candidate and every one fails late.
+    stored = [key("poll")] * 4000 + [key("odd")] + [key("poll")] * 4000 + [key("next")]
+    probe = Probe()
+    probe._replay_scan_budget = 100_000
+    assert probe._store_only_replay_copy(stored, 0, 4001) == 0
+    assert probe._replay_scan_budget <= 0
+    # Once spent, even a real copy is not credited: its rows are stored again instead.
+    assert probe._store_only_replay_copy([key("a"), key("b"), key("a"), key("b"), key("c")], 0, 2) == 0
+
+
+def test_each_externalized_payload_is_opened_once_per_resume(tmp_path, monkeypatch):
+    from hermes_lcm import reconcile
+
+    class Probe(reconcile.ReconcileMixin):
+        _session_id = SID
+        _hermes_home = str(tmp_path)
+        _config = types.SimpleNamespace()
+
+    opened = []
+    monkeypatch.setattr(reconcile, "is_externalized_placeholder", lambda value: str(value).startswith("[ref"))
+    monkeypatch.setattr(reconcile, "verified_externalized_replay_content",
+                        lambda marker, **_: opened.append(marker) or "original")
+    head = reconcile._ReplayKey("user", "[ref 1]", None, "", None, None)
+    stored = [reconcile._ReplayKey("user", f"text {i}", None, "", None, None) for i in range(500)]
+    probe = Probe()
+    probe._replay_payload_cache = {}
+    assert probe._store_only_replay_copy([*stored, head, *stored], 0, 500) == 0
+    assert opened == ["[ref 1]"]
