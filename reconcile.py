@@ -1244,13 +1244,22 @@ class ReconcileMixin:
                     != (head.role, head.call_id, head.calls, head.tool_name)
                     or (head.role == "user" and first.observed_at != head.observed_at)):
                 continue
+            # The rows just before and at the end of the copy must pair up too:
+            # a cheap check before any payload is opened.
+            last, last_copy = stored[j - 1], stored[j + n - 1]
+            if (last is None or (last.role, last.call_id, last.calls, last.tool_name)
+                    != (last_copy.role, last_copy.call_id, last_copy.calls, last_copy.tool_name)):
+                continue
+            if self._replay_scan_budget < 1:
+                return 0
+            self._replay_scan_budget -= 1
+            if first.content != head.content and not (
+                    self._same_replay_payload(first, head) or self._same_replay_payload(head, first)):
+                continue
             if self._replay_scan_budget < n:
                 self._replay_scan_budget = 0
                 return 0
             self._replay_scan_budget -= n
-            if first.content != head.content and not (
-                    self._same_replay_payload(first, head) or self._same_replay_payload(head, first)):
-                continue
             original, copy = stored[j - n:j], stored[j:j + n]
             # Assistant and tool rows in an older build's copy carry no host
             # stamp; a user row carries exactly the original's stamp. Anything
@@ -1662,9 +1671,10 @@ class ReconcileMixin:
         # unidentified replay indistinguishable from a genuinely new turn, so
         # nothing is credited and the rows are stored.
         #
-        # A window is identified when the replay covers the stored tail through
-        # the durable end and contains host-stamped requests with the same
-        # timestamp on both sides (see _replay_window_identified for how many).
+        # A window is identified when it contains host-stamped requests with the
+        # same timestamp on both sides (see _replay_window_identified for how
+        # many). An identified window that also reaches the durable end needs no
+        # agreement from earlier occurrences.
         # The host replays its history in order, so a request carrying a
         # stored request's own host timestamp is that stored row, and the
         # rows the replay puts before it are the rows the store holds before
@@ -1779,6 +1789,8 @@ class ReconcileMixin:
         finally:
             self._pruned_archive_cache = None
             self._replay_payload_cache = None
+            self._replay_payload_cache_chars = 0
+            self._replay_scan_budget = _REPLAY_COPY_SCAN_BUDGET
         if ordered is not None:
             ordered_cursor, scanned_rows = ordered
             self._record_ingest_reconciliation(

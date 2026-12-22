@@ -801,7 +801,7 @@ def _status_turn(result: str, reply: str, *, stamp=None, asked="check") -> list[
 
 
 def _store_after_compaction(cfg, tmp_path, *batches) -> list[tuple]:
-    """Compact everything stored so far away, then store ``batches`` as the uncompacted rows."""
+    """Append ``batches`` as uncompacted rows and return everything stored."""
     engine = _engine(cfg, tmp_path)
     try:
         for batch in batches:
@@ -858,6 +858,22 @@ def test_identified_long_replay_is_credited_when_earlier_bursts_fall_off_the_win
 
     after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
 
+    assert after[len(before):] == _expected([new])
+
+
+def test_identified_cut_off_window_before_a_partial_copy_is_credited(tmp_path, monkeypatch):
+    """Quickfire shape: an older build's partial copy follows the matched rows, and the read is cut off."""
+    monkeypatch.setattr("hermes_lcm.reconcile._ORDERED_REPLAY_MIN_ROWS", 60)
+    cfg, scaffold, _ = _compacted_chat(tmp_path, monkeypatch)
+    old = [m for k in range(200, 230) for m in _tool_turn(k)]
+    window = [m for k in range(300, 306) for m in _tool_turn(k, user=f"Request {k}", stamp=BASE + k + 0.5)]
+    partial = _host_view(window[5:7])  # a later call and its result, without the reply
+    before = _store_after_compaction(cfg, tmp_path, old, window, partial)
+    new = {"role": "user", "content": "Next one", "timestamp": BASE + 10_000}
+
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new])
+
+    assert after[:len(before)] == before
     assert after[len(before):] == _expected([new])
 
 
