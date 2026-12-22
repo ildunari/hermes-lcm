@@ -1,0 +1,333 @@
+"""Cold resume of a compacted chat whose store already holds earlier replay copies.
+
+Shape taken from Buffy's Bot Chat and Telegram stores (Dec 8 to Dec 22): after a
+gateway restart, a nightly update or idle agent eviction (scale-to-zero after two
+minutes) a fresh engine receives ``[summary scaffold, fresh tail..., new turn]``.
+Builds before this fix re-appended the whole tail on every resume. Those copies
+stay in the store, so the replay's first tool call then occurs several times in
+the stored tail. The ordered replay walk still aligned the replay with the last
+copy through the durable end, but a final guard compared each earlier copy over
+the full replay length, ran into the following copy, and rejected the match. Each
+rejected resume appended another copy, so the duplicate rate never fell.
+
+Every test here checks both directions: an exact replay adds only the genuinely
+new rows, and nothing a user actually sent is dropped.
+"""
+
+import json
+import types
+from copy import deepcopy
+
+import pytest
+
+from hermes_lcm import escalation
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
+
+SID = "resume-replay-session"
+CHAT = "agent:main:local:dm:resume-replay-session"
+BASE = 1_797_000_000.0
+
+
+def _stub_leaf(self, chunk, focus_topic=None, deadline=None):
+    tokens = sum(len(str(m.get("content") or "")) for m in chunk) // 4
+    return list(chunk), tokens, "LEAF stub summary", 1, 1
+
+
+def _config(tmp_path, **overrides):
+    options = dict(
+        database_path=str(tmp_path / "lcm.db"),
+        large_output_externalization_path=str(tmp_path / "home" / "externalized"),
+        context_threshold=0.05,
+        fresh_tail_count=6,
+        leaf_chunk_tokens=1500,
+        dynamic_leaf_chunk_enabled=False,
+    )
+    options.update(overrides)
+    return LCMConfig(**options)
+
+
+def _engine(config, tmp_path, platform="desktop"):
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    engine._summarize_leaf_chunk_with_rescue = types.MethodType(_stub_leaf, engine)
+    engine.update_model(
+        model="claude-opus-4-1", context_length=200_000, provider="anthropic",
+        base_url="", api_key="", api_mode="anthropic_messages",
+    )
+    engine.on_session_start(SID, conversation_id=CHAT, platform=platform)
+    return engine
+
+
+def _tool_turn(k: int, *, user: str | None = None, stamp: float | None = None, reply: str | None = None) -> list[dict]:
+    body = "\n".join(f"TURN {k:02d} LINE {j:02d} " + "abcdefghij" * 9 for j in range(1, 41))
+    turn = []
+    if user is not None:
+        turn.append({"role": "user", "content": user, "timestamp": stamp})
+    turn += [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": f"toolu_{k:04d}", "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": f"step {k}"})},
+        }]},
+        {"role": "tool", "tool_call_id": f"toolu_{k:04d}", "content": body},
+        {"role": "assistant", "content": reply or f"Done with step {k}."},
+    ]
+    return turn
+
+
+def _keys(engine) -> list[tuple]:
+    def calls(value):
+        if not value:
+            return ""
+        if isinstance(value, str):
+            value = json.loads(value)
+        return json.dumps(value, sort_keys=True)
+
+    return [
+        (row["role"], row.get("tool_call_id") or "", calls(row.get("tool_calls")), row.get("content") or "")
+        for row in engine._store.get_session_messages(SID, limit=100_000)
+    ]
+
+
+def _expected(messages: list[dict]) -> list[tuple]:
+    return [
+        (m["role"], m.get("tool_call_id") or "",
+         json.dumps(m["tool_calls"], sort_keys=True) if m.get("tool_calls") else "", m.get("content") or "")
+        for m in messages
+    ]
+
+
+def _host_view(messages: list[dict]) -> list[dict]:
+    """What the gateway replays: user rows keep their stamp, others lose it."""
+    view = []
+    for msg in deepcopy(messages):
+        if msg.get("role") != "user":
+            msg.pop("timestamp", None)
+        elif msg.get("timestamp") is None:
+            msg.pop("timestamp", None)
+        view.append(msg)
+    return view
+
+
+def _store_copy(engine, messages: list[dict]) -> None:
+    """Append rows the way an older build re-appended a replay (or a live turn)."""
+    engine._store.append_batch(SID, deepcopy(messages), conversation_id=CHAT, source="desktop")
+
+
+def _compacted_chat(tmp_path, monkeypatch, **config):
+    """A compacted chat. Returns (config, scaffold, tail) where tail is the durable fresh tail."""
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *a, **k: "CONDENSED stub")
+    cfg = _config(tmp_path, **config)
+    engine = _engine(cfg, tmp_path)
+    messages = [{"role": "user", "content": "Start of the chat.", "timestamp": BASE}]
+    for k in range(1, 9):
+        messages += _tool_turn(k)
+        engine.ingest(messages)
+    before = list(messages)
+    active = engine.compress(messages, current_tokens=50_000)
+    assert engine._is_replayed_context_scaffold_message(active[0])
+    engine.on_session_end(SID, before)
+    engine.shutdown()
+    return cfg, active[0], active[1:]
+
+
+def _resume(cfg, tmp_path, replay: list[dict], platform="desktop") -> list[tuple]:
+    engine = _engine(cfg, tmp_path, platform=platform)
+    try:
+        engine.ingest(deepcopy(replay))
+        return _keys(engine)
+    finally:
+        engine.shutdown()
+
+
+def _with_earlier_bursts(cfg, tmp_path, tail, *, burst_live_stamps=True):
+    """Store two earlier replay bursts the way pre-fix builds did, plus the live turns between them.
+
+    Returns the full window the host replays next (without the scaffold).
+    """
+    n1 = [{"role": "user", "content": "First question after the restart.", "timestamp": BASE + 1000}]
+    l1 = _tool_turn(21)
+    n2 = [{"role": "user", "content": "Second question after another restart.", "timestamp": BASE + 2000}]
+    l2 = _tool_turn(22)
+    if burst_live_stamps:
+        # Live replies carry a host stamp; the gateway strips it from later replays.
+        l1[-1]["timestamp"] = BASE + 1010
+        l2[-1]["timestamp"] = BASE + 2010
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, _host_view(tail + n1))              # burst 1: tail again + new question
+        _store_copy(engine, l1)                                 # live turn
+        _store_copy(engine, _host_view(tail + n1 + l1 + n2))    # burst 2: grown window again
+        _store_copy(engine, l2)                                 # live turn
+    finally:
+        engine.shutdown()
+    return tail + n1 + l1 + n2 + l2
+
+
+@pytest.mark.parametrize("gap_seconds", [150, 420, 49 * 3600], ids=["2.5-min", "7-min", "49-h"])
+def test_resume_after_earlier_duplicate_bursts_appends_only_the_new_turn(tmp_path, monkeypatch, gap_seconds):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path)
+    before = _keys(engine)
+    engine.shutdown()
+
+    # Hermes ingests after the turn completes, so a resume batch carries the
+    # new request together with its reply.
+    new_turn = _tool_turn(30, user="And one more thing.", stamp=BASE + 2010 + gap_seconds)
+    monkeypatch.setattr("hermes_lcm.store.time.time", lambda: BASE + 2010 + gap_seconds)
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), *new_turn])
+    assert after[:len(before)] == before
+    assert after[len(before):] == _expected(new_turn)
+
+    # The next resume (another eviction a few minutes later) adds only its own turn.
+    next_turn = _tool_turn(31, user="Next question.", stamp=BASE + 2400 + gap_seconds)
+    again = _resume(cfg, tmp_path, [scaffold, *_host_view(window + new_turn), *next_turn])
+    assert again == after + _expected(next_turn)
+
+
+def test_unanswered_trailing_request_replayed_again_is_kept(tmp_path, monkeypatch):
+    """A request without a reply cannot be told apart from the user sending it again (fork PR #19)."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    pending = {"role": "user", "content": "Are you there?", "timestamp": BASE + 3000}
+    first = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
+    second = _resume(cfg, tmp_path, [scaffold, *_host_view(window), pending])
+    assert second[:len(first)] == first
+    assert second[len(first):] in ([], [("user", "", "", "Are you there?")])
+    assert first.count(("user", "", "", "Are you there?")) == 1
+
+
+def test_repeated_resumes_with_scale_to_zero_never_duplicate(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path)
+    expected = _keys(engine)
+    engine.shutdown()
+    for k in range(3):  # three evictions, each followed by a new turn
+        turn = _tool_turn(40 + k, user=f"Follow-up {k}", stamp=BASE + 5000 + 300 * k)
+        window = window + turn
+        after = _resume(cfg, tmp_path, [scaffold, *_host_view(window)])
+        expected = expected + _expected(turn)
+        assert after == expected
+
+
+@pytest.mark.parametrize("stamped", [True, False], ids=["host-stamped", "unstamped"])
+def test_repeated_genuine_user_turn_after_resume_is_kept(tmp_path, monkeypatch, stamped):
+    """The risk that sank the #695 multiset carry: a new turn that repeats earlier text."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path)
+    before = _keys(engine)
+    engine.shutdown()
+
+    repeat = {"role": "user", "content": "Second question after another restart."}
+    if stamped:
+        repeat["timestamp"] = BASE + 9000
+    reply = {"role": "assistant", "content": "Done with step 22."}  # same text as a stored reply
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), repeat, reply])
+    assert after[:len(before)] == before
+    assert after[len(before):] == [
+        ("user", "", "", "Second question after another restart."),
+        ("assistant", "", "", "Done with step 22."),
+    ]
+
+
+def test_earlier_copy_with_a_different_result_is_not_credited(tmp_path, monkeypatch):
+    """An earlier occurrence that differs inside its own span keeps the old fail-safe."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    n1 = [{"role": "user", "content": "First question after the restart.", "timestamp": BASE + 1000}]
+    edited = deepcopy(tail)
+    tool_rows = [i for i, m in enumerate(edited) if m["role"] == "tool"]
+    edited[tool_rows[0]]["content"] = "a genuinely different result for the same call"
+    engine = _engine(cfg, tmp_path)
+    try:
+        _store_copy(engine, _host_view(edited + n1))
+        _store_copy(engine, _host_view(tail + n1))
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    new_turn = {"role": "user", "content": "Is it fixed?", "timestamp": BASE + 3000}
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(tail + n1), new_turn])
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    # Ambiguous alignment: storing a copy again is acceptable, losing the turn is not.
+    assert added.count(("user", "", "", "Is it fixed?")) == 1
+    assert added[-1] == ("user", "", "", "Is it fixed?")
+
+
+def test_earlier_copy_with_a_conflicting_host_stamp_is_not_credited(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path)
+    try:
+        # Restamp the user row of the first burst: a different occurrence of the same text.
+        conn = engine._store._conn
+        row = conn.execute(
+            "SELECT store_id FROM messages WHERE session_id=? AND content=? ORDER BY store_id LIMIT 1",
+            (SID, "First question after the restart."),
+        ).fetchone()
+        conn.execute("UPDATE messages SET observed_at=? WHERE store_id=?", (BASE + 1500, row[0]))
+        conn.commit()
+        before = _keys(engine)
+    finally:
+        engine.shutdown()
+    new_turn = {"role": "user", "content": "Still there?", "timestamp": BASE + 4000}
+    after = _resume(cfg, tmp_path, [scaffold, *_host_view(window), new_turn])
+    assert after[:len(before)] == before
+    assert after[len(before):].count(("user", "", "", "Still there?")) == 1
+
+
+def _pruned_stub(home, name: str, original: str, command: str) -> str:
+    archive = home / "cache" / "pruned" / name
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text(original, encoding="utf-8")
+    return (f"[terminal] ran `{command}` -> exit 0, 40 lines output"
+            f" \u2014 full result: {archive}")
+
+
+@pytest.mark.parametrize("archive", ["intact", "missing", "changed"])
+def test_telegram_replay_with_host_pruned_tool_result(tmp_path, monkeypatch, archive):
+    """Telegram resume: every row carries message_uid/_db_persisted, users keep their stamp,
+    and host context pruning has replaced an old tool result with a stub naming its archive."""
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path, platform="telegram")
+    before = _keys(engine)
+    engine.shutdown()
+
+    replay = _host_view(window)
+    for i, msg in enumerate(replay):
+        msg.update(_db_persisted=True, message_uid=f"uid-{i:04d}")
+    first_tool = next(i for i, m in enumerate(replay) if m["role"] == "tool")
+    original = replay[first_tool]["content"]
+    stub = _pruned_stub(tmp_path / "home", "session_x_terminal_0001.json",
+                        original if archive != "changed" else original + "\nextra line", "step 1")
+    if archive == "missing":
+        (tmp_path / "home" / "cache" / "pruned" / "session_x_terminal_0001.json").unlink()
+    replay[first_tool]["content"] = stub
+    new_turn = {"role": "user", "content": "telegram follow-up", "timestamp": BASE + 7000,
+                "_db_persisted": True, "message_uid": "uid-new"}
+    after = _resume(cfg, tmp_path, [scaffold, *replay, new_turn], platform="telegram")
+    assert after[:len(before)] == before
+    added = after[len(before):]
+    assert added.count(("user", "", "", "telegram follow-up")) == 1
+    assert added[-1] == ("user", "", "", "telegram follow-up")
+    if archive == "intact":
+        assert added == [("user", "", "", "telegram follow-up")]
+
+
+def test_pruned_stub_outside_this_home_is_not_evidence(tmp_path, monkeypatch):
+    cfg, scaffold, tail = _compacted_chat(tmp_path, monkeypatch)
+    window = _with_earlier_bursts(cfg, tmp_path, tail)
+    engine = _engine(cfg, tmp_path)
+    before = _keys(engine)
+    engine.shutdown()
+    replay = _host_view(window)
+    first_tool = next(i for i, m in enumerate(replay) if m["role"] == "tool")
+    # Same bytes, but archived under another home: proves nothing here.
+    replay[first_tool]["content"] = _pruned_stub(
+        tmp_path / "elsewhere", "session_x_terminal_0002.json", replay[first_tool]["content"], "step 1")
+    new_turn = {"role": "user", "content": "foreign archive", "timestamp": BASE + 7000}
+    after = _resume(cfg, tmp_path, [scaffold, *replay, new_turn])
+    assert after[:len(before)] == before
+    assert after[len(before):].count(("user", "", "", "foreign archive")) == 1
