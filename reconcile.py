@@ -18,11 +18,11 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
-from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
@@ -30,6 +30,7 @@ from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
+    get_large_output_storage_dir,
     is_externalized_placeholder,
     load_externalized_payload,
     verified_externalized_replay_content,
@@ -45,6 +46,7 @@ from .ingest_protection import (
     _persisted_output_marker_identity_digest,
     _persisted_output_preview_prefix_digest,
     _persisted_output_saved_path,
+    extract_all_externalized_payload_refs,
     extract_ingest_externalized_refs,
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
@@ -52,7 +54,7 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
-from .store import _normalize_observed_at, host_message_identity
+from .store import _normalize_conversation_id_value, _normalize_observed_at
 
 import logging
 
@@ -165,6 +167,34 @@ def _host_durable_parts_text(content: Any) -> str | None:
             return None
     # A text-only list is not a host projection difference worth crediting.
     return "\n".join(rendered) if saw_media else None
+
+
+def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
+    """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
+
+    Hermes gives each message one random ID and keeps it across restarts and
+    compactions; a repeated message gets a new one. The host can also change a
+    message under the same ID (an edit, a merge, a shortened tool result), so
+    the digest of what was said is part of the identity. A marker for output
+    kept in a file has none: the file can change while the marker does not.
+    """
+    uid = msg.get("message_uid")
+    content = msg.get("content")
+    if (not isinstance(uid, str) or not uid or not uid.isascii()
+            or _is_hermes_persisted_output_marker(normalize_content_value(content) or "")):
+        return None
+    try:
+        if isinstance(content, list):
+            # The host saves a parts list as text and replays that text.
+            content = _host_durable_parts_text(json.dumps(content)) or content
+        body = json.dumps(
+            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
+             msg.get("_absorbed_message_uids") or None],
+            sort_keys=True,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return uid, hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
@@ -1735,6 +1765,55 @@ class ReconcileMixin:
                 return False
         return True
 
+    def _extend_cursor_by_host_ids(self, messages: List[Dict[str, Any]], cursor: int) -> int:
+        """Move a resume's cursor over replayed messages the store ends with, by host message ID.
+
+        The text match can stop early, for example at a request the host saved
+        differently. The cursor moves only when an unbroken run of messages,
+        starting no later than the cursor (or right after LCM's own summary),
+        equals the newest stored rows one for one, by host ID and content, up
+        to the last row. The store then already looks as if the chat had never
+        been closed. Anything else keeps the text match's answer.
+        """
+        try:
+            identities = [host_message_identity(msg) for msg in messages]
+            start = 0
+            while start < len(messages) and self._is_replayed_context_scaffold_message(messages[start]):
+                start += 1
+            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
+            newest = rows[0]["identity"] if rows else None
+            if newest is None or identities.count(newest) != 1:
+                return cursor
+            end = identities.index(newest) + 1
+            if end <= cursor:
+                return cursor
+            conversation = _normalize_conversation_id_value(self._conversation_id)
+            at = end
+            for row in rows:
+                if (at <= start or row["identity"] is None or row["identity"] != identities[at - 1]
+                        or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                        or not self._stored_payloads_exist(row)):
+                    break
+                at -= 1
+            if at > max(cursor, start):
+                return cursor
+        except Exception as exc:
+            logger.warning("LCM host message ID check failed; keeping the text match: %s", exc)
+            return cursor
+        self._record_ingest_reconciliation(
+            action="reconciled", reason="host message ids", cursor=end, incoming=len(messages),
+            session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(rows),
+        )
+        return end
+
+    def _stored_payloads_exist(self, row: Dict[str, Any]) -> bool:
+        """False when a stored row points at a payload file that is gone."""
+        refs = extract_all_externalized_payload_refs(row["content"]) + extract_all_externalized_payload_refs(row["tool_calls"])
+        if not refs:
+            return True
+        folder = get_large_output_storage_dir(self._config, self._hermes_home, create=False)
+        return all((folder / ref).is_file() for ref in refs)
+
     def _reconcile_ingest_cursor_from_store(
         self, messages: List[Dict[str, Any]], *, original_messages: List[Dict[str, Any]], ignored: list[bool],
     ) -> int:
@@ -1915,23 +1994,6 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
-    def _store_ids_by_host_message(self, messages: List[Dict[str, Any]]) -> dict[int, int] | None:
-        """Rows of ``messages`` by host ID, or None unless every one has its own recorded row.
-
-        Rows can be stored out of order after a resume, which matching by text
-        in order cannot follow. Mixing the two would drop the order the text
-        match relies on, so it is all or nothing. LCM's own summary scaffold
-        has no row and is left out, as in the text match.
-        """
-        raw = [msg for msg in messages if not self._is_replayed_context_scaffold_message(msg)]
-        identities = [host_message_identity(msg) for msg in raw]
-        if not raw or None in identities or max(Counter(uid for uid, _digest in identities).values()) > 1:
-            return None
-        rows = self._store.store_ids_by_host_identity(self._session_id, self._conversation_id, identities)
-        if len(rows) != len(raw):
-            return None
-        return {id(msg): rows[identity] for msg, identity in zip(raw, identities)}
-
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
@@ -1942,13 +2004,7 @@ class ReconcileMixin:
         the store has, the surplus earliest active occurrences are treated as
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
-
-        When every message is a recorded host message, the IDs give the whole
-        map and none of this applies.
         """
-        by_host_id = self._store_ids_by_host_message(messages)
-        if by_host_id is not None:
-            return by_host_id
         candidates: list[Dict[str, Any]] = []
         next_candidate_after = self._last_compacted_store_id
         while True:

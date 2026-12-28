@@ -9,7 +9,6 @@ row identity (`store_id`) for DAG/source lookup.
 """
 
 
-import hashlib
 import json
 import logging
 import math
@@ -31,11 +30,7 @@ from .db_bootstrap import (
     run_versioned_migrations,
 )
 from .config import LCMConfig
-from .ingest_protection import (
-    _is_hermes_persisted_output_marker,
-    protect_message_for_ingest,
-    protect_messages_for_ingest,
-)
+from .ingest_protection import protect_message_for_ingest, protect_messages_for_ingest
 from .search_query import (
     build_snippet,
     compute_search_candidate_cap,
@@ -155,31 +150,6 @@ def _normalize_conversation_id_value(conversation_id: str | None) -> str:
 # Which host message each row was stored from. A side table, so older builds
 # keep opening the database.
 MESSAGE_UID_TABLE = "lcm_message_uid"
-
-
-def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
-    """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
-
-    Hermes gives each message one random ID and keeps it across restarts and
-    compactions; a repeated message gets a new one. The host can also change a
-    message under the same ID (an edit, a merge, a shortened tool result), so
-    the digest of what was said is part of the identity. A marker for output
-    kept in a file has none: the file can change while the marker does not.
-    """
-    uid = msg.get("message_uid")
-    content = msg.get("content")
-    if (not isinstance(uid, str) or not uid or not uid.isascii()
-            or _is_hermes_persisted_output_marker(_normalize_content_value(content) or "")):
-        return None
-    try:
-        body = json.dumps(
-            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
-             msg.get("_absorbed_message_uids") or None],
-            sort_keys=True,
-        )
-    except (TypeError, ValueError, RecursionError):
-        return None
-    return uid, hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _normalize_observed_at(value: Any) -> float | None:
@@ -631,26 +601,20 @@ class MessageStore:
                 self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
 
-    def store_ids_by_host_identity(
-        self, session_id: str, conversation_id: str, identities: List[tuple[str, str]],
-    ) -> dict[tuple[str, str], int]:
-        """Newest surviving row of this conversation for each stored ``host_message_identity``."""
-        wanted = set(identities)
-        uids = list(dict.fromkeys(uid for uid, _digest in identities))
-        found: dict[tuple[str, str], int] = {}
+    def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
+        """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
         with self._write_lock:
-            for at in range(0, len(uids), 500):
-                chunk = uids[at:at + 500]
-                for uid, digest, store_id in self._conn.execute(
-                    f"SELECT u.uid, u.digest, u.store_id FROM {MESSAGE_UID_TABLE} u "
-                    f"JOIN messages m ON m.store_id = u.store_id "
-                    f"WHERE m.session_id = ? AND m.conversation_id = ? AND u.uid IN ({','.join('?' * len(chunk))}) "
-                    f"ORDER BY u.store_id",
-                    (session_id, _normalize_conversation_id_value(conversation_id), *chunk),
-                ):
-                    if (uid, digest) in wanted:
-                        found[uid, digest] = int(store_id)
-        return found
+            rows = self._conn.execute(
+                f"SELECT m.store_id, m.conversation_id, m.content, m.tool_calls, u.uid, u.digest "
+                f"FROM messages m LEFT JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
+                f"WHERE m.session_id = ? ORDER BY m.store_id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [
+            {"store_id": int(row[0]), "conversation_id": row[1] or "", "content": row[2] or "",
+             "tool_calls": row[3] or "", "identity": (row[4], row[5]) if row[4] else None}
+            for row in rows
+        ]
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

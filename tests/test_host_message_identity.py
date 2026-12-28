@@ -7,17 +7,18 @@ without the note. In both, matching by text stopped early and every resume
 stored the rest of the window again.
 
 Hermes gives each message a random ``message_uid`` and keeps it across restarts
-and compactions. LCM records it with a digest of the content, and skips a row
-only when that same message with that same content is already in the session.
+and compactions. LCM records it with a digest of the content. On a resume it
+moves the cursor only over an unbroken run of messages that equals the newest
+stored rows one for one. An affected chat repeats its window once, then never.
 """
 
 from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import escalation
 from hermes_lcm.db_bootstrap import classify_version_mismatch
-from hermes_lcm.store import MESSAGE_UID_TABLE, host_message_identity
+from hermes_lcm.reconcile import host_message_identity
+from hermes_lcm.store import MESSAGE_UID_TABLE
 
 from .test_resume_replay_dedupe import BASE, CHAT, SID, _config, _engine, _expected, _host_view, _resume, _stored, _tool_turn
 
@@ -50,17 +51,23 @@ def _summary(**extra):
             "_compressed_summary": True, **extra}
 
 
-def test_several_resumes_after_a_host_compaction_add_only_new_turns(tmp_path):
-    cfg, messages = _chat(tmp_path)
-    window, expected = messages[-12:], _stored(cfg, tmp_path) + _expected([_summary()])
+def _settles(cfg, tmp_path, window):
+    """One resume may repeat rows; every later one adds exactly the new turn."""
+    before = _stored(cfg, tmp_path)
+    stored = _resume(cfg, tmp_path, window)
+    assert stored[:len(before)] == before
     for k in range(20, 25):
-        window = window + _turn(k)
-        expected = expected + _expected(_turn(k))
-        after = _resume(cfg, tmp_path, [_summary(), *_host_view(window)])
-        assert sorted(after) == sorted(expected)
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
 
 
-def test_a_message_the_host_saved_differently_is_stored_once_more_and_no_further(tmp_path):
+def test_resumes_after_a_host_compaction(tmp_path):
+    cfg, messages = _chat(tmp_path)
+    _settles(cfg, tmp_path, [_summary(), *_host_view(messages[-12:])])
+
+
+def test_resumes_after_messages_the_host_saved_differently(tmp_path):
     """An image or a note leaves the live row and the replayed row with different content."""
     cfg = _config(tmp_path)
     live = [m for k in range(1, 7) for m in _turn(k)]
@@ -68,15 +75,51 @@ def test_a_message_the_host_saved_differently_is_stored_once_more_and_no_further
     live[4]["content"] += "\n\n[Check these results against your last answer.]"
     live[8]["content"] = [{"type": "text", "text": "Request 3"},
                           {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
-    replay[8]["content"] = "Request 3\n[screenshot]"
-    before = _resume(cfg, tmp_path, live)
-    first = _resume(cfg, tmp_path, _host_view(replay))
-    assert first[:len(before)] == before
-    assert sorted(first[len(before):]) == sorted(_expected([replay[4], replay[8]]))
-    for k in range(20, 23):
-        replay = replay + _turn(k)
-        first = first + _expected(_turn(k))
-        assert _resume(cfg, tmp_path, _host_view(replay)) == first
+    replay[8]["content"] = "Request 3\n[screenshot]\n<context>added by the host</context>"
+    _resume(cfg, tmp_path, live)
+    _settles(cfg, tmp_path, _host_view(replay))
+
+
+def test_a_screenshot_result_is_recognised_in_its_saved_form():
+    parts = [{"type": "text", "text": "Shot"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+    live = {"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": parts}
+    assert host_message_identity(live) == host_message_identity(dict(live, content="Shot\n[screenshot]"))
+
+
+def test_undo_then_the_same_request_again_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Ready"},
+                 {"role": "user", "content": "Continue", "timestamp": LIVE + 10}])
+    _resume(cfg, tmp_path, chat)
+    before = _resume(cfg, tmp_path, _host_view(chat[:2]))
+    again = dict(chat[2], message_uid="again", timestamp=LIVE + 90)
+    assert _resume(cfg, tmp_path, [*_host_view(chat[:2]), again]) == before + _expected([again])
+
+
+def test_rows_whose_payload_file_is_gone_are_stored_again(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=3)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert engine._extend_cursor_by_host_ids(messages, 0) == len(messages)
+        engine._store._conn.execute(
+            "UPDATE messages SET content = '[Externalized payload: kind=raw_payload; role=user; chars=9; bytes=9; ref=gone.json]' "
+            "WHERE store_id = (SELECT MAX(store_id) FROM messages)")
+        assert engine._extend_cursor_by_host_ids(messages, 0) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_the_cursor_never_jumps_a_gap(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=3)
+    engine = _engine(cfg, tmp_path)
+    try:
+        extend = engine._extend_cursor_by_host_ids
+        gap = [*messages[:5], {"role": "user", "content": "new", "message_uid": "n"}, *messages[5:]]
+        assert extend(gap, 2) == 2
+        assert extend(gap, 6) == len(gap)
+        assert extend(messages[:-1], 1) == 1  # the store ends with a row the replay lacks
+    finally:
+        engine.shutdown()
 
 
 def test_chat_stored_before_ids_were_recorded_repeats_at_most_once(tmp_path):
@@ -158,27 +201,16 @@ def test_a_file_backed_result_has_no_identity():
     assert host_message_identity({"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": marker}) is None
 
 
-def test_mapping_falls_back_to_text_order_unless_every_row_is_known(tmp_path):
-    cfg = _config(tmp_path)
-    done, again, late = ({"role": "assistant", "content": "Done", "message_uid": "a"},
-                         {"role": "user", "content": "Again", "message_uid": "b", "timestamp": LIVE},
-                         {"role": "assistant", "content": "Done", "message_uid": "c"})
-    engine = _engine(cfg, tmp_path)
-    try:
-        ids = [host_message_identity(m) for m in (done, again)] + [None]
-        rows = engine._store._append_protected_batch(SID, [done, again, late], conversation_id=CHAT, host_ids=ids)
-        assert engine._get_store_ids_for_messages([again, late]) == rows[1:]
-    finally:
-        engine.shutdown()
-
-
 def test_another_session_or_chat_does_not_count(tmp_path):
     cfg, messages = _chat(tmp_path, turns=2)
     engine = _engine(cfg, tmp_path)
     try:
-        known, find = [host_message_identity(m) for m in messages], engine._store.store_ids_by_host_identity
-        assert len(find(SID, CHAT, known)) == len(known)
-        assert find("other", CHAT, known) == {} == find(SID, "other chat", known)
+        for attribute in ("_session_id", "_conversation_id"):
+            kept = getattr(engine, attribute)
+            setattr(engine, attribute, "other")
+            assert engine._extend_cursor_by_host_ids(messages, 0) == 0
+            setattr(engine, attribute, kept)
+        assert engine._extend_cursor_by_host_ids(messages, 0) == len(messages)
     finally:
         engine.shutdown()
 
@@ -191,32 +223,6 @@ def test_a_deleted_row_is_stored_again(tmp_path):
     engine.shutdown()
     after = _resume(cfg, tmp_path, [_summary(), *_host_view(messages)])
     assert _expected(messages[4:5])[0] in after
-
-
-# -- compaction still knows which rows it summarized ---------------------------
-
-def test_compaction_after_an_out_of_order_row_keeps_full_lineage(tmp_path, monkeypatch):
-    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *a, **k: "CONDENSED stub")
-    cfg = _config(tmp_path)
-    messages = [m for k in range(1, 13) for m in _turn(k)]
-    live = deepcopy(messages)
-    live[8]["content"] += "\n\n[a note for the model]"
-    _resume(cfg, tmp_path, live)
-    replay = _host_view(messages)
-    _resume(cfg, tmp_path, replay)  # appends the clean copy of request 3 at the end
-    engine = _engine(cfg, tmp_path)
-    try:
-        mapped = engine._get_store_id_map_for_messages(replay)
-        assert len(mapped) == len(replay) and len(set(mapped.values())) == len(replay)
-        active = engine.compress(replay, current_tokens=50_000)
-        kept = {m.get("message_uid") for m in active}
-        summarized = {mapped[id(m)] for m in replay if m["message_uid"] not in kept}
-        covered = {i for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages" for i in node.source_ids}
-        assert summarized and summarized <= covered
-    finally:
-        engine.shutdown()
-    before = _stored(cfg, tmp_path)
-    assert _resume(cfg, tmp_path, [*active, *_turn(30)]) == before + _expected(_turn(30))
 
 
 # -- storage -------------------------------------------------------------------

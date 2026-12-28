@@ -142,7 +142,7 @@ from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliaryCheckpoint, AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
-from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, host_message_identity
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
@@ -156,7 +156,7 @@ from .sqlite_util import (
     _is_sqlite_locked_error,
     _temporary_sqlite_busy_timeout,
 )
-from .store import MessageStore, _normalize_observed_at, host_message_identity
+from .store import MessageStore, _normalize_observed_at
 from .oversized_turn import host_messages_tokens
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
@@ -5955,6 +5955,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 if restored_prefix is None else len(restored_prefix.text)
             )
+            if restored_prefix is None:
+                self._ingest_cursor = self._extend_cursor_by_host_ids(messages, self._ingest_cursor)
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -6270,33 +6272,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
-        # The cursor is inferred from text and can stop early on a resume. A
-        # row past it is skipped only when this conversation already stored that
-        # very host message with the same content. Repeats carry their own ID.
-        # Redaction can make two different texts equal, so those never qualify.
+        # Redaction can make two different texts equal, so those rows get no ID.
         redacting = self._config.sensitive_patterns_enabled
         host_ids = [
             None if redacting and any(msg.get(k) != messages[idx].get(k) for k in ("content", "tool_calls"))
             else host_message_identity(messages[idx])
             for idx, msg in messages_to_store_with_index
         ]
-        already = self._store.store_ids_by_host_identity(
-            self._session_id, self._conversation_id, [identity for identity in host_ids if identity is not None]
-        )
-        if already:
-            new = [k for k, identity in enumerate(host_ids) if identity is None or identity not in already]
-            messages_to_store_with_index = [messages_to_store_with_index[k] for k in new]
-            protected_messages = [protected_messages[k] for k in new]
-            host_ids = [host_ids[k] for k in new]
-            if not new:
-                self._ingest_cursor = n
-                self._compression_boundary_ingest_pending = False
-                self._compression_boundary_active_placeholder_digest_budget = {}
-                self._compression_boundary_active_placeholder_digest_ordinals = {}
-                self._compression_boundary_stored_placeholder_digest_counts = {}
-                self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
-                return self._remember_active_replay_messages(messages, active_replay_messages)
-
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;
