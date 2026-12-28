@@ -6275,8 +6275,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
-        comparable = not self._config.sensitive_patterns_enabled
-        host_ids = [host_message_identity(messages[idx], comparable=comparable) for idx, _msg in messages_to_store_with_index]
+        redacting = self._config.sensitive_patterns_enabled
+        host_ids = [
+            host_message_identity(messages[idx], redacted=msg if redacting else None)
+            for idx, msg in messages_to_store_with_index
+        ]
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;

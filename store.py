@@ -586,10 +586,7 @@ class MessageStore:
                         _normalize_content_value(msg.get("content")),
                         msg.get("tool_call_id"),
                         tc_json,
-                        # Some tool errors carry only the wire ``name``; the host saves it as this.
-                        msg.get("tool_name") or (
-                            msg.get("name") if msg.get("role") == "tool" and isinstance(msg.get("name"), str)
-                            and msg["name"].isascii() else None),
+                        msg.get("tool_name"),
                         ts,
                         est,
                         0,
@@ -601,7 +598,9 @@ class MessageStore:
                 ids.append(cur.lastrowid)
             known = [(i, *identity) for i, identity in zip(ids, host_ids or ()) if identity is not None]
             if known:
-                self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
+                # REPLACE: a row ID can be reused after another user of this
+                # connection rolled back; a leftover ID must not block the row.
+                self._conn.executemany(f"INSERT OR REPLACE INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
 
     def recorded_host_uids(self, session_id: str, uids: List[str]) -> Dict[str, set[str]]:

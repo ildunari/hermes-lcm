@@ -438,19 +438,39 @@ def test_a_deep_rewind_keeps_a_verified_turn(tmp_path):
         engine.shutdown()
 
 
-def test_a_tool_error_with_only_a_wire_name_is_stored_named(tmp_path):
-    cfg = _config(tmp_path)
-    turn = _turn(1)
-    turn[2].pop("tool_name", None)
-    turn[2]["name"] = "terminal"
-    odd = {"role": "tool", "tool_call_id": "z", "content": "bad", "name": {"not": "text"}, "message_uid": "odd"}
-    broken = dict(odd, name="\ud800", message_uid="broken")
-    _resume(cfg, tmp_path, [*turn, odd, broken])
+def test_deleting_a_session_removes_its_ids(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
     engine = _engine(cfg, tmp_path)
     try:
-        assert engine._store.get_session_messages(SID)[2]["tool_name"] == "terminal"
         engine._store.delete_session_messages(SID)
         assert engine._store._conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_leftover_id_does_not_block_the_next_rows(tmp_path):
+    """A rollback on the shared connection can leave an ID whose row number is used again."""
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._store._conn.execute(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (5, 'ghost', 'x')")
+        engine._store._conn.commit()
+        engine.ingest([*messages, *_turn(2)])
+        assert engine._store.get_session_count(SID) == 8
+        assert "ghost" not in engine._store.recorded_host_uids(SID, ["ghost"])
+    finally:
+        engine.shutdown()
+
+
+def test_an_edit_of_a_request_stored_with_redaction_is_not_passed(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    turn = _turn(1)
+    ask = {"role": "user", "content": "First wording", "message_uid": "ask"}
+    _resume(cfg, tmp_path, [*turn, ask])
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*turn, ask], 5) == 5
+        assert _check(engine, [*turn, dict(ask, content="Second wording")], 5) == 4
     finally:
         engine.shutdown()
 

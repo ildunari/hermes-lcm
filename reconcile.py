@@ -169,7 +169,9 @@ def _host_durable_parts_text(content: Any) -> str | None:
     return "\n".join(rendered) if saw_media else None
 
 
-def host_message_identity(msg: Dict[str, Any], *, comparable: bool = True) -> tuple[str, str] | None:
+def host_message_identity(
+    msg: Dict[str, Any], *, comparable: bool = True, redacted: Dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
     """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
 
     Hermes gives each message one random ID and keeps it across restarts and
@@ -180,7 +182,12 @@ def host_message_identity(msg: Dict[str, Any], *, comparable: bool = True) -> tu
     differs, or for a marker of output kept in a file, which can change while
     the marker does not. A request the host merged from several sends is named
     by all of their IDs, so sending one part again makes a new name.
+
+    With ``redacted``, the digest covers that view and starts with ``~``: two
+    secrets can redact to the same text, so it can show an edit, never equality.
     """
+    if not isinstance(msg, dict):
+        return None
     absorbed = msg.get("_absorbed_message_uids") or []
     parts = [msg.get("message_uid"), *(absorbed if isinstance(absorbed, (list, tuple)) else [absorbed])]
     if not all(isinstance(part, str) and part and part.isascii() for part in parts):
@@ -189,15 +196,19 @@ def host_message_identity(msg: Dict[str, Any], *, comparable: bool = True) -> tu
     content = msg.get("content")
     if not comparable or _is_hermes_persisted_output_marker(normalize_content_value(content) or ""):
         return uid, ""
+    if redacted is not None:
+        content = redacted.get("content")
+    calls = (msg if redacted is None else redacted).get("tool_calls")
     try:
         body = json.dumps(
-            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
-             msg.get("tool_name") or msg.get("name") or None],
+            [msg.get("role"), "" if content is None else content, calls or None, msg.get("tool_call_id"),
+             msg.get("tool_name") or None],
             sort_keys=True,
         )
     except (TypeError, ValueError, RecursionError):
         return uid, ""
-    return uid, hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
+    digest = hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
+    return uid, digest if redacted is None else "~" + digest
 
 
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
@@ -1829,19 +1840,19 @@ class ReconcileMixin:
                 # IDs, unless the text match passed it as a scaffold, not a row.
                 if at >= first or self._is_replayed_context_scaffold_message(replay_messages[at]):
                     return at
-            elif messages[at].get("role") == "user" and digest and "" not in digests and digest not in digests:
-                return at  # the request was edited after it was stored
+            elif messages[at].get("role") == "user" and digest and not digests & {"", digest}:
+                shown = host_message_identity(messages[at], redacted=replay_messages[at])
+                if shown is None or shown[1] not in digests:
+                    return at  # the request was edited after it was stored
         return cursor
 
     def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
-        """True for a placeholder LCM made, by the ingest loop's rule; a quoted one is a message."""
+        """True for a placeholder LCM put in place of ``msg``. Quoted placeholder text is a message."""
         text = text_content_for_pattern_matching(view.get("content")) or ""
-        if self._is_ignored_active_replay_placeholder(view, text):
-            return True
-        return self._is_volatile_ignored_quarantine_placeholder(view, text) and (
-            (text_content_for_pattern_matching(msg.get("content")) or "") != text
-            or self._active_replay_placeholder_digest(text) in self._load_generated_ignored_placeholder_hashes()
-        )
+        replaced = (text_content_for_pattern_matching(msg.get("content")) or "") != text
+        if self._is_volatile_ignored_quarantine_placeholder(view, text):
+            return replaced or self._active_replay_placeholder_digest(text) in self._load_generated_ignored_placeholder_hashes()
+        return replaced and self._is_ignored_active_replay_placeholder(view, text)
 
     def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
         """End of the run of messages that equals the newest stored rows, or ``cursor``."""
@@ -1858,7 +1869,7 @@ class ReconcileMixin:
         for row in rows:
             if at <= floor:
                 break
-            if (row["identity"] is None or not row["identity"][1] or row["identity"] != identities[at - 1]
+            if (row["identity"] is None or row["identity"][1][:1] in ("", "~") or row["identity"] != identities[at - 1]
                     or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row)
                     # Compaction finds a message's row by this; without it a leaf would omit the message.
