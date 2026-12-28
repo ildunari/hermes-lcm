@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 import dataclasses
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -1856,6 +1857,12 @@ def _doctor_retention_text(engine) -> str:
 
 
 def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
+    """Delete cleanup candidates while no append can use the shared connection."""
+    with getattr(engine._store, "_write_lock", None) or nullcontext():
+        return _delete_clean_candidates_locked(engine, session_ids)
+
+
+def _delete_clean_candidates_locked(engine, session_ids: set[str]) -> dict[str, int]:
     """Delete cleanup candidates in one SQLite transaction.
 
     All LCM tables live in the same SQLite database, but the store, DAG, and

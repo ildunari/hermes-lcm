@@ -1774,8 +1774,8 @@ class ReconcileMixin:
         """Correct a resume's text-matched cursor with the host's message IDs.
 
         Back: the text match can pass a message that was never stored, such as
-        a resent one. When the newest stored row has a recorded ID, the cursor
-        returns to the first such message. Messages from before the first
+        a resent or edited one. When the newest stored row has a recorded ID, the
+        cursor returns to the first such message. Messages from before the first
         recorded one may only predate the IDs, so they do not count.
 
         Forward: the text match can stop early, for example at a request the host
@@ -1812,20 +1812,36 @@ class ReconcileMixin:
 
     def _first_unrecorded_message(self, messages, start: int, cursor: int, replay_messages, ignored) -> int:
         """Index of the first message before ``cursor`` that was never stored, or ``cursor``."""
-        uids: dict[int, str] = {}
+        named: dict[int, tuple[str, str]] = {}
         for at in range(start, cursor):
-            view = replay_messages[at]
-            text = normalize_content_value(view.get("content")) or ""
             # Ingest drops these on every resume, so a missing row means nothing.
-            if (ignored[at] or self._is_ignored_active_replay_placeholder(view, text)
-                    or self._is_volatile_ignored_quarantine_placeholder(view, text)):
+            if ignored[at] or self._is_generated_replay_placeholder(messages[at], replay_messages[at]):
                 continue
-            identity = host_message_identity(messages[at], comparable=False)
+            identity = host_message_identity(messages[at])
             if identity is not None:
-                uids[at] = identity[0]
-        recorded = self._store.recorded_host_uids(self._session_id, list(uids.values()))
-        first = next((at for at, uid in uids.items() if uid in recorded), start)
-        return next((at for at, uid in uids.items() if at >= first and uid not in recorded), cursor)
+                named[at] = identity
+        recorded = self._store.recorded_host_uids(self._session_id, [uid for uid, _digest in named.values()])
+        first = next((at for at, (uid, _digest) in named.items() if uid in recorded), start)
+        for at, (uid, digest) in named.items():
+            digests = recorded.get(uid)
+            if digests is None:
+                # Before the first recorded message a row may only predate the
+                # IDs, unless the text match passed it as a scaffold, not a row.
+                if at >= first or self._is_replayed_context_scaffold_message(replay_messages[at]):
+                    return at
+            elif messages[at].get("role") == "user" and digest and "" not in digests and digest not in digests:
+                return at  # the request was edited after it was stored
+        return cursor
+
+    def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
+        """True for a placeholder LCM made, by the ingest loop's rule; a quoted one is a message."""
+        text = text_content_for_pattern_matching(view.get("content")) or ""
+        if self._is_ignored_active_replay_placeholder(view, text):
+            return True
+        return self._is_volatile_ignored_quarantine_placeholder(view, text) and (
+            (text_content_for_pattern_matching(msg.get("content")) or "") != text
+            or self._active_replay_placeholder_digest(text) in self._load_generated_ignored_placeholder_hashes()
+        )
 
     def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
         """End of the run of messages that equals the newest stored rows, or ``cursor``."""

@@ -12,6 +12,7 @@ moves the cursor only over an unbroken run of messages that equals the newest
 stored rows one for one. An affected chat repeats its window once, then never.
 """
 
+import threading
 from copy import deepcopy
 
 import pytest
@@ -331,6 +332,67 @@ def test_a_message_once_ignored_is_stored_when_the_rule_is_gone(tmp_path, ignore
     assert _resume(_config(tmp_path), tmp_path, chat) == after
 
 
+def test_an_edited_request_under_a_recorded_id_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    edit = {"role": "user", "content": "First wording", "message_uid": "edit"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, edit])
+        assert _check(engine, [*messages, edit], 5) == 5
+        assert _check(engine, [*messages, dict(edit, content="Second wording")], 5) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_a_lookalike_right_after_rows_without_ids_is_not_passed(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _turn(1)
+    old = [{"role": "user", "content": "Start"}, {"role": "assistant", "content": "Ready"}]
+    _resume(cfg, tmp_path, [*old, *turn])
+    named = _ids(old, prefix="old")
+    quote = {"role": "user", "content": "[Current user objective preserved from compacted history] why?", "message_uid": "q"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*named, *turn], 6) == 6
+        assert _check(engine, [*named, quote, *turn], 7) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_a_reply_quoting_a_quarantine_placeholder_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    text = ("[LCM active replay placeholder: assistant output quarantined; kind=quarantined_assistant_output; reason=loop; "
+            "scope=ignored_message_pattern; field=content; chars=9; bytes=9; sha256=0123456789abcdef]")
+    quote = {"role": "assistant", "content": text, "message_uid": "q"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*messages, quote], 5) == 4
+        original = dict(quote, content="loop loop")
+        assert _check(engine, [*messages, original], 5, [*messages, quote]) == 5
+    finally:
+        engine.shutdown()
+
+
+def test_operator_cleanup_waits_for_a_running_append(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    done = threading.Event()
+
+    def clean():
+        _delete_clean_candidates_atomically(engine, {"unrelated"})
+        done.set()
+
+    worker = threading.Thread(target=clean)
+    try:
+        with engine._store._write_lock:
+            worker.start()
+            assert not done.wait(0.2)
+        assert done.wait(5)
+    finally:
+        worker.join(5)
+        engine.shutdown()
+
+
 def test_a_row_compaction_could_not_find_is_stored_again(tmp_path):
     """For example a reply stored inline whose view is now a quarantine placeholder."""
     cfg, messages = _chat(tmp_path, turns=1)
@@ -382,7 +444,8 @@ def test_a_tool_error_with_only_a_wire_name_is_stored_named(tmp_path):
     turn[2].pop("tool_name", None)
     turn[2]["name"] = "terminal"
     odd = {"role": "tool", "tool_call_id": "z", "content": "bad", "name": {"not": "text"}, "message_uid": "odd"}
-    _resume(cfg, tmp_path, [*turn, odd])
+    broken = dict(odd, name="\ud800", message_uid="broken")
+    _resume(cfg, tmp_path, [*turn, odd, broken])
     engine = _engine(cfg, tmp_path)
     try:
         assert engine._store.get_session_messages(SID)[2]["tool_name"] == "terminal"

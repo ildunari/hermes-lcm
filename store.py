@@ -588,7 +588,8 @@ class MessageStore:
                         tc_json,
                         # Some tool errors carry only the wire ``name``; the host saves it as this.
                         msg.get("tool_name") or (
-                            msg.get("name") if msg.get("role") == "tool" and isinstance(msg.get("name"), str) else None),
+                            msg.get("name") if msg.get("role") == "tool" and isinstance(msg.get("name"), str)
+                            and msg["name"].isascii() else None),
                         ts,
                         est,
                         0,
@@ -603,17 +604,19 @@ class MessageStore:
                 self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
 
-    def recorded_host_uids(self, session_id: str, uids: List[str]) -> set[str]:
-        """Those of ``uids`` that a surviving row of this session was stored from."""
-        found: set[str] = set()
+    def recorded_host_uids(self, session_id: str, uids: List[str]) -> Dict[str, set[str]]:
+        """Digests recorded for those of ``uids`` that a surviving row of this session was stored from."""
+        found: Dict[str, set[str]] = {}
         with self._write_lock:
             for at in range(0, len(uids), 500):
                 chunk = uids[at:at + 500]
-                found.update(row[0] for row in self._conn.execute(
-                    f"SELECT u.uid FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
-                    f"WHERE m.session_id = ? AND u.uid IN ({','.join('?' * len(chunk))})",
-                    (session_id, *chunk),
-                ))
+                # CROSS JOIN keeps SQLite on the uid index instead of walking the session.
+                for uid, digest in self._conn.execute(
+                    f"SELECT u.uid, u.digest FROM {MESSAGE_UID_TABLE} u CROSS JOIN messages m ON m.store_id = u.store_id "
+                    f"WHERE u.uid IN ({','.join('?' * len(chunk))}) AND m.session_id = ?",
+                    (*chunk, session_id),
+                ):
+                    found.setdefault(uid, set()).add(digest)
         return found
 
     def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
