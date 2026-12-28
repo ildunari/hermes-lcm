@@ -6214,22 +6214,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 kept.append((absolute_idx, store_msg))
             messages_to_store_with_index = kept
 
-        # The cursor is inferred from text and can stop early on a resume. A
-        # row is skipped past it only when this session already stored that very
-        # host message with the same content. Repeats carry their own ID.
-        # With redaction on, the digest covers the redacted text that is stored.
-        redacting = self._config.sensitive_patterns_enabled
-        host_ids = {idx: host_message_identity(msg if redacting else messages[idx])
-                    for idx, msg in messages_to_store_with_index}
-        stored_ids = self._store.store_ids_by_host_uid(
-            self._session_id, [identity[0] for identity in host_ids.values() if identity is not None]
-        )
-        if stored_ids:
-            messages_to_store_with_index = [
-                (idx, msg) for idx, msg in messages_to_store_with_index
-                if (identity := host_ids[idx]) is None or identity[1] not in stored_ids.get(identity[0], ())
-            ]
-
         if not messages_to_store_with_index:
             self._ingest_cursor = n
             self._compression_boundary_ingest_pending = False
@@ -6286,6 +6270,33 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
+        # The cursor is inferred from text and can stop early on a resume. A
+        # row past it is skipped only when this conversation already stored that
+        # very host message with the same content. Repeats carry their own ID.
+        # Redaction can make two different texts equal, so those never qualify.
+        redacting = self._config.sensitive_patterns_enabled
+        host_ids = [
+            None if redacting and any(msg.get(k) != messages[idx].get(k) for k in ("content", "tool_calls"))
+            else host_message_identity(messages[idx])
+            for idx, msg in messages_to_store_with_index
+        ]
+        already = self._store.store_ids_by_host_identity(
+            self._session_id, self._conversation_id, [identity for identity in host_ids if identity is not None]
+        )
+        if already:
+            new = [k for k, identity in enumerate(host_ids) if identity is None or identity not in already]
+            messages_to_store_with_index = [messages_to_store_with_index[k] for k in new]
+            protected_messages = [protected_messages[k] for k in new]
+            host_ids = [host_ids[k] for k in new]
+            if not new:
+                self._ingest_cursor = n
+                self._compression_boundary_ingest_pending = False
+                self._compression_boundary_active_placeholder_digest_budget = {}
+                self._compression_boundary_active_placeholder_digest_ordinals = {}
+                self._compression_boundary_stored_placeholder_digest_counts = {}
+                self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
+                return self._remember_active_replay_messages(messages, active_replay_messages)
+
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;
@@ -6299,7 +6310,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             estimates,
             source=self._session_platform,
             conversation_id=conversation_id,
-            host_ids=[host_ids[idx] for idx, _msg in messages_to_store_with_index],
+            host_ids=host_ids,
         )
         # Stored user payloads may be externalized, but an already-sent user
         # prefix must stay byte-stable when a later turn arrives. Only pressure

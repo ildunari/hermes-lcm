@@ -31,7 +31,11 @@ from .db_bootstrap import (
     run_versioned_migrations,
 )
 from .config import LCMConfig
-from .ingest_protection import protect_message_for_ingest, protect_messages_for_ingest
+from .ingest_protection import (
+    _is_hermes_persisted_output_marker,
+    protect_message_for_ingest,
+    protect_messages_for_ingest,
+)
 from .search_query import (
     build_snippet,
     compute_search_candidate_cap,
@@ -149,7 +153,7 @@ def _normalize_conversation_id_value(conversation_id: str | None) -> str:
 
 
 # Which host message each row was stored from. A side table, so older builds
-# keep opening the database; it is created on first use.
+# keep opening the database.
 MESSAGE_UID_TABLE = "lcm_message_uid"
 
 
@@ -159,15 +163,18 @@ def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
     Hermes gives each message one random ID and keeps it across restarts and
     compactions; a repeated message gets a new one. The host can also change a
     message under the same ID (an edit, a merge, a shortened tool result), so
-    the digest of what was said is part of the identity.
+    the digest of what was said is part of the identity. A marker for output
+    kept in a file has none: the file can change while the marker does not.
     """
     uid = msg.get("message_uid")
-    if not isinstance(uid, str) or not uid:
-        return None
     content = msg.get("content")
+    if (not isinstance(uid, str) or not uid or not uid.isascii()
+            or _is_hermes_persisted_output_marker(_normalize_content_value(content) or "")):
+        return None
     try:
         body = json.dumps(
-            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id")],
+            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
+             msg.get("_absorbed_message_uids") or None],
             sort_keys=True,
         )
     except (TypeError, ValueError, RecursionError):
@@ -429,6 +436,7 @@ class MessageStore:
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
+        self._ensure_message_uid_table()
         self._conn.commit()
 
     def _ensure_source_column(self) -> None:
@@ -485,6 +493,17 @@ class MessageStore:
         )
         self._conn.execute(
             "UPDATE messages SET ingested_at = timestamp WHERE ingested_at IS NULL"
+        )
+
+    def _ensure_message_uid_table(self) -> None:
+        # Created at open, never during a turn: a schema change there makes
+        # other connections reload their FTS tables in the middle of a read.
+        self._conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {MESSAGE_UID_TABLE} (
+                store_id INTEGER PRIMARY KEY, uid TEXT NOT NULL, digest TEXT NOT NULL)"""
+        )
+        self._conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{MESSAGE_UID_TABLE}_uid ON {MESSAGE_UID_TABLE}(uid)"
         )
 
     # -- Write operations ---------------------------------------------------
@@ -609,36 +628,28 @@ class MessageStore:
                 ids.append(cur.lastrowid)
             known = [(i, *identity) for i, identity in zip(ids, host_ids or ()) if identity is not None]
             if known:
-                self._conn.execute(
-                    f"""CREATE TABLE IF NOT EXISTS {MESSAGE_UID_TABLE} (
-                        store_id INTEGER PRIMARY KEY, uid TEXT NOT NULL, digest TEXT NOT NULL)"""
-                )
-                self._conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS idx_{MESSAGE_UID_TABLE}_uid ON {MESSAGE_UID_TABLE}(uid)"
-                )
                 self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
 
-    def store_ids_by_host_uid(self, session_id: str, uids: List[str]) -> dict[str, dict[str, int]]:
-        """``{uid: {digest: newest store_id}}`` for this session's surviving rows, oldest row first."""
-        found: dict[str, dict[str, int]] = {}
-        unique = list(dict.fromkeys(uids))
+    def store_ids_by_host_identity(
+        self, session_id: str, conversation_id: str, identities: List[tuple[str, str]],
+    ) -> dict[tuple[str, str], int]:
+        """Newest surviving row of this conversation for each stored ``host_message_identity``."""
+        wanted = set(identities)
+        uids = list(dict.fromkeys(uid for uid, _digest in identities))
+        found: dict[tuple[str, str], int] = {}
         with self._write_lock:
-            if not unique or self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MESSAGE_UID_TABLE,)
-            ).fetchone() is None:
-                return found
-            for at in range(0, len(unique), 500):
-                chunk = unique[at:at + 500]
+            for at in range(0, len(uids), 500):
+                chunk = uids[at:at + 500]
                 for uid, digest, store_id in self._conn.execute(
                     f"SELECT u.uid, u.digest, u.store_id FROM {MESSAGE_UID_TABLE} u "
                     f"JOIN messages m ON m.store_id = u.store_id "
-                    f"WHERE m.session_id = ? AND u.uid IN ({','.join('?' * len(chunk))}) ORDER BY u.store_id",
-                    (session_id, *chunk),
+                    f"WHERE m.session_id = ? AND m.conversation_id = ? AND u.uid IN ({','.join('?' * len(chunk))}) "
+                    f"ORDER BY u.store_id",
+                    (session_id, _normalize_conversation_id_value(conversation_id), *chunk),
                 ):
-                    held = found.setdefault(str(uid), {})
-                    held.pop(str(digest), None)  # keep the newest row last
-                    held[str(digest)] = int(store_id)
+                    if (uid, digest) in wanted:
+                        found[uid, digest] = int(store_id)
         return found
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:

@@ -121,20 +121,64 @@ def test_changed_content_under_the_same_id_is_kept(tmp_path, change):
     assert _expected([changed])[0] in _added(tmp_path, turn, [changed, *turn[1:]])
 
 
-@pytest.mark.parametrize("uid", [None, "", 7, ["m0"]], ids=["none", "empty", "number", "list"])
+@pytest.mark.parametrize("uid", [None, "", 7, ["m0"], "\ud800"], ids=["none", "empty", "number", "list", "surrogate"])
 def test_a_message_without_a_usable_id_is_kept(tmp_path, uid):
     turn = _turn(1)
     unknown = [dict(m, message_uid=uid) for m in turn]
     assert _added(tmp_path, unknown, unknown)[-4:] == _expected(turn)
 
 
-def test_another_session_does_not_count(tmp_path):
+def test_a_second_send_merged_into_the_same_request_is_kept(tmp_path):
+    turn = _turn(1)
+    first = dict(turn[0], content="A\n\nB", _absorbed_message_uids=["b1"])
+    second = dict(first, _absorbed_message_uids=["b2"])
+    assert _expected([second])[0] in _added(tmp_path, [first, *turn[1:]], [second, *turn[1:]])
+
+
+def test_different_secrets_that_redact_to_the_same_text_are_both_kept(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    turn = _turn(1)
+    before = _resume(cfg, tmp_path, [dict(turn[0], content="password=hunter2aaaa"), *turn[1:]])
+    after = _resume(cfg, tmp_path, [_summary(), dict(turn[0], content="password=hunter2bbbb"), *turn[1:]])
+    assert "hunter2" not in str(after)
+    assert len([k for k in after if k[0] == "user" and "password" in k[3].lower()]) == 2, (before, after)
+
+
+def test_an_edit_is_not_dropped_through_its_old_ignored_text(tmp_path):
+    turn = _turn(1)
+    _resume(_config(tmp_path), tmp_path, [dict(turn[0], content="heartbeat ping"), *turn[1:]])
+    cfg = _config(tmp_path, ignore_message_patterns=["^heartbeat"])
+    edited = dict(turn[0], content="A real question")
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [_summary(), edited, *turn[1:]])
+
+
+def test_a_file_backed_result_has_no_identity():
+    marker = ("<persisted-output>\nThis tool result was too large (1,082 characters, 1.0 KB).\n"
+              "Full output saved to: /tmp/x/call.txt\nPreview (first 5 chars):\nabcde\n...\n</persisted-output>")
+    assert host_message_identity({"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": marker}) is None
+
+
+def test_mapping_falls_back_to_text_order_unless_every_row_is_known(tmp_path):
+    cfg = _config(tmp_path)
+    done, again, late = ({"role": "assistant", "content": "Done", "message_uid": "a"},
+                         {"role": "user", "content": "Again", "message_uid": "b", "timestamp": LIVE},
+                         {"role": "assistant", "content": "Done", "message_uid": "c"})
+    engine = _engine(cfg, tmp_path)
+    try:
+        ids = [host_message_identity(m) for m in (done, again)] + [None]
+        rows = engine._store._append_protected_batch(SID, [done, again, late], conversation_id=CHAT, host_ids=ids)
+        assert engine._get_store_ids_for_messages([again, late]) == rows[1:]
+    finally:
+        engine.shutdown()
+
+
+def test_another_session_or_chat_does_not_count(tmp_path):
     cfg, messages = _chat(tmp_path, turns=2)
     engine = _engine(cfg, tmp_path)
     try:
-        uids = [m["message_uid"] for m in messages]
-        assert len(engine._store.store_ids_by_host_uid(SID, uids)) == len(uids)
-        assert engine._store.store_ids_by_host_uid("other", uids) == {}
+        known, find = [host_message_identity(m) for m in messages], engine._store.store_ids_by_host_identity
+        assert len(find(SID, CHAT, known)) == len(known)
+        assert find("other", CHAT, known) == {} == find(SID, "other chat", known)
     finally:
         engine.shutdown()
 

@@ -1915,24 +1915,22 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
-    def _store_ids_by_host_message(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
-        """Store rows of messages by host ID: the row with this content, else the newest one.
+    def _store_ids_by_host_message(self, messages: List[Dict[str, Any]]) -> dict[int, int] | None:
+        """Rows of ``messages`` by host ID, or None unless every one has its own recorded row.
 
-        LCM's own view of a message (a stub, a redaction) can differ from the
-        stored content; the ID still names the row it came from. An ID used by
-        two messages in the list names neither.
+        Rows can be stored out of order after a resume, which matching by text
+        in order cannot follow. Mixing the two would drop the order the text
+        match relies on, so it is all or nothing. LCM's own summary scaffold
+        has no row and is left out, as in the text match.
         """
-        uids = Counter(uid for msg in messages if isinstance(uid := msg.get("message_uid"), str) and uid)
-        stored = self._store.store_ids_by_host_uid(self._session_id, list(uids)) if uids else {}
-        mapped: dict[int, int] = {}
-        for msg in messages if stored else ():
-            uid = msg.get("message_uid")
-            if not isinstance(uid, str) or uids[uid] != 1 or uid not in stored:
-                continue
-            identity = host_message_identity(msg)
-            rows = stored[uid]
-            mapped[id(msg)] = rows.get(identity[1] if identity else "", next(reversed(rows.values())))
-        return mapped
+        raw = [msg for msg in messages if not self._is_replayed_context_scaffold_message(msg)]
+        identities = [host_message_identity(msg) for msg in raw]
+        if not raw or None in identities or max(Counter(uid for uid, _digest in identities).values()) > 1:
+            return None
+        rows = self._store.store_ids_by_host_identity(self._session_id, self._conversation_id, identities)
+        if len(rows) != len(raw):
+            return None
+        return {id(msg): rows[identity] for msg, identity in zip(raw, identities)}
 
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
@@ -1945,13 +1943,12 @@ class ReconcileMixin:
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
 
-        A message whose host ID was stored maps by that ID alone, on either
-        side of the frontier. The rest are matched by text as described above,
-        against the rows no ID claimed.
+        When every message is a recorded host message, the IDs give the whole
+        map and none of this applies.
         """
-        ids_by_message_id = self._store_ids_by_host_message(messages)
-        claimed = set(ids_by_message_id.values())
-        all_messages, messages = messages, [msg for msg in messages if id(msg) not in ids_by_message_id]
+        by_host_id = self._store_ids_by_host_message(messages)
+        if by_host_id is not None:
+            return by_host_id
         candidates: list[Dict[str, Any]] = []
         next_candidate_after = self._last_compacted_store_id
         while True:
@@ -1961,7 +1958,7 @@ class ReconcileMixin:
             )
             if not page:
                 break
-            candidates.extend(row for row in page if row["store_id"] not in claimed)
+            candidates.extend(page)
             next_candidate_after = page[-1]["store_id"]
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
@@ -2031,7 +2028,7 @@ class ReconcileMixin:
                     active_surplus_skips[identity] = surplus_count
 
         placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
-        for msg in all_messages:
+        for msg in messages:
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
@@ -2106,6 +2103,7 @@ class ReconcileMixin:
                 probe_idx = match_idx + 1
             return matched_message_ids
 
+        ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
             msg_content = normalize_content_value(msg.get("content")) or ""
