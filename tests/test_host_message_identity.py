@@ -393,6 +393,59 @@ def test_a_changed_reply_under_its_id_is_not_passed(tmp_path):
         engine.shutdown()
 
 
+def _grows_by_new_turns_only(cfg, tmp_path, window, settle=1):
+    """After ``settle`` resumes, each later one adds exactly its new turn."""
+    for k in range(30, 30 + settle):
+        window = window + _host_view(_turn(k))
+        stored = _resume(cfg, tmp_path, window)
+    for k in range(40, 44):
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
+
+
+def test_a_reply_stripped_of_its_reasoning_is_no_edit(tmp_path):
+    cfg = _config(tmp_path)
+    turns = [m for k in range(1, 4) for m in _turn(k)]
+    shown = deepcopy(turns)
+    turns[-1]["content"] = "<think>Let me see.</think>" + turns[-1]["content"]
+    before = _resume(cfg, tmp_path, turns)
+    assert _resume(cfg, tmp_path, _host_view(shown)) == before
+    _grows_by_new_turns_only(cfg, tmp_path, _host_view(shown))
+
+
+@pytest.mark.parametrize("case", ["row without an ID", "file marker", "redaction"])
+def test_a_plain_chat_settles_after_a_retry(tmp_path, case):
+    """The step back stores the retry; the forward step must then get past every row."""
+    redaction = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]) if case == "redaction" else {}
+    cfg = _config(tmp_path, **redaction)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Hi"},
+                 {"role": "user", "content": "password=hunter2aaaa", "timestamp": LIVE + 10}, {"role": "assistant", "content": "Done"}])
+    if case == "row without an ID":
+        chat[0].pop("message_uid")
+    if case == "file marker":
+        chat[0]["content"] = "<persisted-output>\nOutput too large (9 chars). Full output saved to: /tmp/x\n</persisted-output>"
+    _resume(cfg, tmp_path, chat)
+    window = [*chat[:2], dict(chat[2], message_uid="again"), chat[3]]
+    counts = []
+    for k in range(6):
+        counts.append(len(_resume(cfg, tmp_path, window)))
+        window = [*window, {"role": "user", "content": f"Ask {k}", "message_uid": f"p{k}", "timestamp": LIVE + 100 + k},
+                  {"role": "assistant", "content": f"Answer {k}", "message_uid": f"q{k}"}]
+    assert counts[0] > 4  # the retry is stored
+    assert [b - a for a, b in zip(counts[2:], counts[3:])] == [2, 2, 2]
+
+
+def test_ids_of_another_chat_in_the_session_do_not_block_adoption(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert engine._store.chat_has_host_ids(SID, CHAT)
+        assert not engine._store.chat_has_host_ids(SID, "other")
+    finally:
+        engine.shutdown()
+
+
 def test_a_store_commit_waits_for_a_running_append(tmp_path):
     cfg, _messages = _chat(tmp_path, turns=1)
     engine = _engine(cfg, tmp_path)
@@ -537,13 +590,14 @@ def test_operator_cleanup_removes_the_ids_with_the_rows(tmp_path):
         engine.shutdown()
 
 
-def test_turning_redaction_on_keeps_the_text_match_in_charge(tmp_path):
+def test_the_forward_step_does_not_pass_a_row_stored_before_redaction(tmp_path):
+    """Compaction maps from the redacted view, which that row does not match."""
     turn = _turn(1)
     turn[0]["content"] = "password=hunter2aaaa"
     _resume(_config(tmp_path), tmp_path, turn)
     engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
     try:
-        assert _check(engine, turn, 0) == 0
+        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 0
     finally:
         engine.shutdown()
 

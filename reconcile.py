@@ -200,6 +200,11 @@ def host_message_identity(
         content = redacted.get("content")
     calls = (msg if redacted is None else redacted).get("tool_calls")
     try:
+        if msg.get("role") == "assistant":
+            # LCM strips reasoning from replies it keeps in context; that is no edit.
+            cleaned = _clean_active_assistant_message({"role": "assistant", "content": content, "tool_calls": calls})
+            if cleaned is not None:
+                content, calls = cleaned.get("content"), cleaned.get("tool_calls")
         body = json.dumps(
             [msg.get("role"), "" if content is None else content, calls or None, msg.get("tool_call_id"),
              msg.get("tool_name") or None],
@@ -1793,8 +1798,7 @@ class ReconcileMixin:
         saved differently. The cursor moves only when an unbroken run of
         messages, starting no later than the cursor (or right after LCM's own
         summary), equals the newest stored rows one for one, by host ID and
-        content, up to the last row. Not with redaction on. Anything else keeps
-        the text match's answer.
+        content, up to the last row. Anything else keeps the text match's answer.
         """
         try:
             rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
@@ -1832,7 +1836,7 @@ class ReconcileMixin:
                 named[at] = identity
         # The text match passes a scaffold without finding a row for it.
         scaffolds = {at for at in named if self._is_replayed_context_scaffold_message(replay_messages[at])}
-        if not self._store.session_has_host_ids(self._session_id):
+        if not self._store.chat_has_host_ids(self._session_id, self._conversation_id):
             redacting = self._config.sensitive_patterns_enabled
             adopted = [host_message_identity(messages[at], redacted=replay_messages[at] if redacting else None)
                        for at in named if at not in scaffolds]
@@ -1864,28 +1868,42 @@ class ReconcileMixin:
 
     def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
         """End of the run of messages that equals the newest stored rows, or ``cursor``."""
-        if self._config.sensitive_patterns_enabled:
-            return cursor
         identities = [host_message_identity(msg) for msg in messages]
-        if rows[0]["identity"] is None or identities.count(rows[0]["identity"]) != 1:
+        uids = [identity[0] if identity else None for identity in identities]
+        newest = rows[0]["identity"]
+        if newest is None or uids.count(newest[0]) != 1:
             return cursor
-        end = identities.index(rows[0]["identity"]) + 1
-        conversation = _normalize_conversation_id_value(self._conversation_id)
+        end = uids.index(newest[0]) + 1
         at, floor = end, max(cursor, start)
         if end <= floor:
             return cursor
+        conversation = _normalize_conversation_id_value(self._conversation_id)
+        stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
         for row in rows:
             if at <= floor:
                 break
-            if (row["identity"] is None or row["identity"][1][:1] in ("", "~") or row["identity"] != identities[at - 1]
-                    or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
-                    or not self._stored_payloads_verified(row, messages[at - 1])
-                    # Compaction finds a message's row by this; without it a leaf would omit the message.
-                    or self._message_replay_identity(replay_messages[at - 1])
-                    != self._message_replay_identity(row, stored_row=True)):
+            msg, identity = messages[at - 1], identities[at - 1]
+            if row["identity"] is None:
+                # A row from before the IDs, or a message the host never named.
+                same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
+            else:
+                # Without a comparable digest the text comparison below decides.
+                known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
+                same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
+            if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                    or not self._stored_payloads_verified(row, msg)
+                    or not self._compaction_finds_row(replay_messages[at - 1], row)):
                 return cursor
             at -= 1
         return end if at <= floor else cursor
+
+    def _compaction_finds_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when the compaction mapping matches ``view`` to ``row``; otherwise a leaf would omit the message."""
+        shown, kept = self._message_replay_identity(view), self._message_replay_identity(row, stored_row=True)
+        if shown == kept:
+            return True
+        cleaned = self._active_cleanup_replay_identity(shown)
+        return cleaned is not None and cleaned == self._active_cleanup_replay_identity(kept)
 
     def _stored_payloads_verified(self, row: Dict[str, Any], msg: Dict[str, Any]) -> bool:
         """False when a stored row points at a payload file that is gone or damaged.

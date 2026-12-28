@@ -638,13 +638,15 @@ class MessageStore:
                     found.setdefault(uid, set()).add(digest)
         return found
 
-    def session_has_host_ids(self, session_id: str) -> bool:
-        """True once any row of the session was stored, or adopted, with a host ID."""
+    def chat_has_host_ids(self, session_id: str, conversation_id: str) -> bool:
+        """True once any row of this chat was stored, or adopted, with a host ID."""
+        chat = (session_id, _normalize_conversation_id_value(conversation_id))
         with self._write_lock:
             return bool(self._conn.execute(
-                f"SELECT EXISTS (SELECT 1 FROM {ADOPTED_UID_TABLE} WHERE session_id = ?) OR EXISTS ("
-                f"SELECT 1 FROM messages m JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id WHERE m.session_id = ?)",
-                (session_id, session_id),
+                f"SELECT EXISTS (SELECT 1 FROM {ADOPTED_UID_TABLE} WHERE session_id = ? AND conversation_id = ?) OR EXISTS ("
+                f"SELECT 1 FROM messages m JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
+                "WHERE m.session_id = ? AND COALESCE(m.conversation_id, '') = ?)",
+                (*chat, *chat),
             ).fetchone()[0])
 
     def adopt_host_ids(self, session_id: str, conversation_id: str, identities: List[tuple[str, str]]) -> None:

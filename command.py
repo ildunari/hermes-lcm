@@ -1903,10 +1903,12 @@ def _delete_clean_candidates_locked(engine, session_ids: set[str]) -> dict[str, 
                 "WHERE scope.session_id = messages.session_id)"
             ).fetchall()
         ]
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (MESSAGE_UID_TABLE,)).fetchone():
+        id_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if MESSAGE_UID_TABLE in id_tables:
             conn.executemany(
                 f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id = ?", [(store_id,) for store_id in deleted_store_ids]
             )
+        if ADOPTED_UID_TABLE in id_tables:
             conn.execute(
                 f"DELETE FROM {ADOPTED_UID_TABLE} WHERE session_id IN (SELECT session_id FROM {scope_table})"
             )
