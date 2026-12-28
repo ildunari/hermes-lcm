@@ -151,6 +151,8 @@ def _normalize_conversation_id_value(conversation_id: str | None) -> str:
 # Which host message each row was stored from. A side table, so older builds
 # keep opening the database.
 MESSAGE_UID_TABLE = "lcm_message_uid"
+# Messages matched by text to rows from before the IDs were recorded.
+ADOPTED_UID_TABLE = "lcm_message_uid_adopted"
 
 
 def store_connection_lock(engine):
@@ -484,6 +486,11 @@ class MessageStore:
         self._conn.execute(
             f"CREATE INDEX IF NOT EXISTS idx_{MESSAGE_UID_TABLE}_uid ON {MESSAGE_UID_TABLE}(uid)"
         )
+        self._conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {ADOPTED_UID_TABLE} (
+                session_id TEXT NOT NULL, conversation_id TEXT NOT NULL, uid TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY (session_id, conversation_id, uid))"""
+        )
 
     # -- Write operations ---------------------------------------------------
 
@@ -612,32 +619,42 @@ class MessageStore:
                 self._conn.executemany(f"INSERT OR REPLACE INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
 
-    def recorded_host_uids(self, session_id: str, uids: List[str]) -> Dict[str, set[str]]:
-        """Digests recorded for those of ``uids`` that a surviving row of this session was stored from."""
+    def recorded_host_uids(self, session_id: str, conversation_id: str, uids: List[str]) -> Dict[str, set[str]]:
+        """Digests of those of ``uids`` this chat stored a surviving row for, or adopted."""
         found: Dict[str, set[str]] = {}
+        conversation = _normalize_conversation_id_value(conversation_id)
         with self._write_lock:
             for at in range(0, len(uids), 500):
                 chunk = uids[at:at + 500]
+                marks = ",".join("?" * len(chunk))
                 # CROSS JOIN keeps SQLite on the uid index instead of walking the session.
                 for uid, digest in self._conn.execute(
                     f"SELECT u.uid, u.digest FROM {MESSAGE_UID_TABLE} u CROSS JOIN messages m ON m.store_id = u.store_id "
-                    f"WHERE u.uid IN ({','.join('?' * len(chunk))}) AND m.session_id = ?",
-                    (*chunk, session_id),
+                    f"WHERE u.uid IN ({marks}) AND m.session_id = ? AND COALESCE(m.conversation_id, '') = ? "
+                    f"UNION ALL SELECT uid, digest FROM {ADOPTED_UID_TABLE} "
+                    f"WHERE uid IN ({marks}) AND session_id = ? AND conversation_id = ?",
+                    (*chunk, session_id, conversation, *chunk, session_id, conversation),
                 ):
                     found.setdefault(uid, set()).add(digest)
         return found
 
-    def rows_before_lack_host_ids(self, session_id: str, uid: str, count: int) -> bool:
-        """True when the ``count`` rows stored just before ``uid``'s first row all have no recorded ID."""
+    def session_has_host_ids(self, session_id: str) -> bool:
+        """True once any row of the session was stored, or adopted, with a host ID."""
         with self._write_lock:
-            rows = self._conn.execute(
-                f"SELECT u.uid FROM messages m LEFT JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
-                f"WHERE m.session_id = ? AND m.store_id < (SELECT MIN(f.store_id) FROM {MESSAGE_UID_TABLE} f "
-                "CROSS JOIN messages n ON n.store_id = f.store_id WHERE f.uid = ? AND n.session_id = ?) "
-                "ORDER BY m.store_id DESC LIMIT ?",
-                (session_id, uid, session_id, count),
-            ).fetchall()
-        return len(rows) == count and all(row[0] is None for row in rows)
+            return bool(self._conn.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {ADOPTED_UID_TABLE} WHERE session_id = ?) OR EXISTS ("
+                f"SELECT 1 FROM messages m JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id WHERE m.session_id = ?)",
+                (session_id, session_id),
+            ).fetchone()[0])
+
+    def adopt_host_ids(self, session_id: str, conversation_id: str, identities: List[tuple[str, str]]) -> None:
+        """Record messages whose rows were stored before IDs were."""
+        conversation = _normalize_conversation_id_value(conversation_id)
+        with self._write_lock, self._conn:
+            self._conn.executemany(
+                f"INSERT OR REPLACE INTO {ADOPTED_UID_TABLE} VALUES (?, ?, ?, ?)",
+                [(session_id, conversation, *identity) for identity in identities],
+            )
 
     def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
         """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
@@ -656,12 +673,15 @@ class MessageStore:
         """Move all persisted messages from one session_id to another."""
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
-        with self._write_lock:
+        with self._write_lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE messages SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
             )
-            self._conn.commit()
+            self._conn.execute(
+                f"UPDATE OR REPLACE {ADOPTED_UID_TABLE} SET session_id = ? WHERE session_id = ?",
+                (new_session_id, old_session_id),
+            )
             return cur.rowcount if cur.rowcount is not None else 0
 
     def delete_session_messages(self, session_id: str) -> int:
@@ -671,6 +691,7 @@ class MessageStore:
                 f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id IN (SELECT store_id FROM messages WHERE session_id = ?)",
                 (session_id,),
             )
+            self._conn.execute(f"DELETE FROM {ADOPTED_UID_TABLE} WHERE session_id = ?", (session_id,))
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
@@ -1845,7 +1866,8 @@ class MessageStore:
         the private connection. Requires a live connection: a closed store
         raises, matching direct ``_conn.commit()`` use.
         """
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.commit()
 
     def backup(self, dest: sqlite3.Connection) -> None:
         """Copy the store's database into the already-open ``dest`` connection.
@@ -1854,7 +1876,8 @@ class MessageStore:
         store without reaching its private connection. Requires a live
         connection, matching direct ``_conn.backup(dest)`` use.
         """
-        self._conn.backup(dest)
+        with self._write_lock:
+            self._conn.backup(dest)
 
     # -- Lifecycle ----------------------------------------------------------
 

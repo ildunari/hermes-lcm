@@ -344,18 +344,67 @@ def test_an_edited_request_under_a_recorded_id_is_not_passed(tmp_path):
         engine.shutdown()
 
 
-def test_a_lookalike_right_after_rows_without_ids_is_not_passed(tmp_path):
+def test_a_healthy_chat_from_an_older_build_does_not_repeat(tmp_path):
+    """The first resume trusts the text match and records the IDs it passed."""
     cfg = _config(tmp_path)
-    turn = _turn(1)
-    old = [{"role": "user", "content": "Start"}, {"role": "assistant", "content": "Ready"}]
-    _resume(cfg, tmp_path, [*old, *turn])
-    named = _ids(old, prefix="old")
-    quote = {"role": "user", "content": "[Current user objective preserved from compacted history] why?", "message_uid": "q"}
+    old = [m for k in range(1, 4) for m in _turn(k)]
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, deepcopy(old), conversation_id=CHAT, source="desktop")
+    engine.shutdown()
+    before = _stored(cfg, tmp_path)
+    assert _resume(cfg, tmp_path, old) == before
+    window = [*old, *_turn(4)]
+    after = _resume(cfg, tmp_path, window)
+    assert after == before + _expected(_turn(4))
+    assert _resume(cfg, tmp_path, window) == after
     engine = _engine(cfg, tmp_path)
     try:
-        assert _check(engine, [*named, *turn], 6) == 6
-        assert _check(engine, [*named, quote, *turn], 7) == 2
+        retried = [*old[:-1], dict(old[-1], message_uid="again"), *_turn(4)]
+        assert _check(engine, retried, len(retried)) == len(old) - 1
+        quote = {"role": "user", "content": "[Current user objective preserved from compacted history] why?", "message_uid": "q"}
+        assert _check(engine, [*old, quote, *_turn(4)], len(window) + 1) == len(old)
     finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("at", [1, 3], ids=["between", "last"])
+def test_a_row_without_an_id_does_not_hide_a_retry(tmp_path, at):
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Say OK", "timestamp": LIVE}, {"role": "assistant", "content": "OK"},
+                 {"role": "user", "content": "Continue", "timestamp": LIVE + 90}, {"role": "assistant", "content": "Done"}])
+    chat[at].pop("message_uid")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(chat)
+        assert _check(engine, chat, 4) == 4
+        assert _check(engine, [dict(chat[0], message_uid="again"), *chat[1:]], 4) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_changed_reply_under_its_id_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*messages[:3], dict(messages[3], content="Another reply")], 4) == 3
+        shorter = [*messages[:2], dict(messages[2], content="[shortened]"), messages[3]]
+        assert _check(engine, shorter, 4) == 4  # the host shortens tool results itself
+    finally:
+        engine.shutdown()
+
+
+def test_a_store_commit_waits_for_a_running_append(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    done = threading.Event()
+    worker = threading.Thread(target=lambda: (engine._store.commit(), done.set()))
+    try:
+        with engine._store._write_lock:
+            worker.start()
+            assert not done.wait(0.2)
+        assert done.wait(5)
+    finally:
+        worker.join(5)
         engine.shutdown()
 
 
@@ -374,7 +423,7 @@ def test_a_reply_quoting_a_quarantine_placeholder_is_not_passed(tmp_path):
 
 
 def test_a_retried_exchange_is_kept_when_every_row_has_an_id(tmp_path):
-    """No rule or redaction needed: only rows without IDs excuse an unknown message."""
+    """No rule or redaction needed: an unknown ID is a new message."""
     cfg = _config(tmp_path)
     first = [{"role": "user", "content": "Say OK", "timestamp": LIVE}, {"role": "assistant", "content": "OK"}]
     rest = _ids([{"role": "user", "content": "Continue", "timestamp": LIVE + 90}, {"role": "assistant", "content": "Done"}], prefix="r")
@@ -528,7 +577,7 @@ def test_a_leftover_id_does_not_block_the_next_rows(tmp_path):
         engine._store._conn.commit()
         engine.ingest([*messages, *_turn(2)])
         assert engine._store.get_session_count(SID) == 8
-        assert "ghost" not in engine._store.recorded_host_uids(SID, ["ghost"])
+        assert "ghost" not in engine._store.recorded_host_uids(SID, CHAT, ["ghost"])
     finally:
         engine.shutdown()
 

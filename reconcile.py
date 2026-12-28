@@ -1785,9 +1785,9 @@ class ReconcileMixin:
         """Correct a resume's text-matched cursor with the host's message IDs.
 
         Back: the text match can pass a message that was never stored, such as
-        a resent or edited one. When the newest stored row has a recorded ID, the
-        cursor returns to the first such message. Messages from before the first
-        recorded one may only predate the IDs, so they do not count.
+        a resent or edited one. The cursor returns to the first such message. A
+        chat with no recorded ID at all was stored by an older build: there the
+        text match is trusted once, and the IDs it passed are recorded.
 
         Forward: the text match can stop early, for example at a request the host
         saved differently. The cursor moves only when an unbroken run of
@@ -1798,8 +1798,7 @@ class ReconcileMixin:
         """
         try:
             rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
-            newest = rows[0]["identity"] if rows else None
-            if newest is None:
+            if not rows:
                 return cursor
             # Judge scaffolds on the view the text match used: a quarantined
             # reply that merely opens like one is a message.
@@ -1831,24 +1830,28 @@ class ReconcileMixin:
             identity = host_message_identity(messages[at])
             if identity is not None:
                 named[at] = identity
-        recorded = self._store.recorded_host_uids(self._session_id, [uid for uid, _digest in named.values()])
-        first = next((at for at, (uid, _digest) in named.items() if uid in recorded), start)
-        # Messages before the first recorded one are excused only when the rows
-        # stored just before it have no IDs either, so they can be those rows.
-        older = sum(at < first and not self._is_replayed_context_scaffold_message(replay_messages[at]) for at in named)
-        if older and not self._store.rows_before_lack_host_ids(self._session_id, named[first][0], older):
-            first = start
+        # The text match passes a scaffold without finding a row for it.
+        scaffolds = {at for at in named if self._is_replayed_context_scaffold_message(replay_messages[at])}
+        if not self._store.session_has_host_ids(self._session_id):
+            redacting = self._config.sensitive_patterns_enabled
+            adopted = [host_message_identity(messages[at], redacted=replay_messages[at] if redacting else None)
+                       for at in named if at not in scaffolds]
+            self._store.adopt_host_ids(self._session_id, self._conversation_id, [i for i in adopted if i is not None])
+            return cursor
+        recorded = self._store.recorded_host_uids(
+            self._session_id, self._conversation_id, [uid for uid, _digest in named.values()])
         for at, (uid, digest) in named.items():
-            scaffold = self._is_replayed_context_scaffold_message(replay_messages[at])
             digests = recorded.get(uid)
             if digests is None:
-                # The text match passes a scaffold without finding a row for it.
-                if at >= first or scaffold:
-                    return at
-            elif (scaffold or messages[at].get("role") == "user") and digest and not digests & {"", digest}:
+                return at
+            if not digest or digest in digests:
+                continue
+            # The host shortens stored tool results, which the text match knows.
+            # Any other change under the same ID is a new version to store.
+            if at in scaffolds or (messages[at].get("role") != "tool" and "" not in digests):
                 shown = host_message_identity(messages[at], redacted=replay_messages[at])
                 if shown is None or shown[1] not in digests:
-                    return at  # changed after it was stored
+                    return at
         return cursor
 
     def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
@@ -1864,7 +1867,7 @@ class ReconcileMixin:
         if self._config.sensitive_patterns_enabled:
             return cursor
         identities = [host_message_identity(msg) for msg in messages]
-        if identities.count(rows[0]["identity"]) != 1:
+        if rows[0]["identity"] is None or identities.count(rows[0]["identity"]) != 1:
             return cursor
         end = identities.index(rows[0]["identity"]) + 1
         conversation = _normalize_conversation_id_value(self._conversation_id)
