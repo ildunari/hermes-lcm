@@ -587,7 +587,8 @@ class MessageStore:
                         msg.get("tool_call_id"),
                         tc_json,
                         # Some tool errors carry only the wire ``name``; the host saves it as this.
-                        msg.get("tool_name") or (msg.get("name") if msg.get("role") == "tool" else None),
+                        msg.get("tool_name") or (
+                            msg.get("name") if msg.get("role") == "tool" and isinstance(msg.get("name"), str) else None),
                         ts,
                         est,
                         0,
@@ -617,18 +618,16 @@ class MessageStore:
 
     def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
         """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
+        rows = self.get_session_tail(session_id, limit)[::-1]
+        if not rows:
+            return rows
         with self._write_lock:
-            rows = self._conn.execute(
-                f"SELECT m.store_id, m.conversation_id, m.role, m.content, m.tool_calls, u.uid, u.digest "
-                f"FROM messages m LEFT JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
-                f"WHERE m.session_id = ? ORDER BY m.store_id DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-        return [
-            {"store_id": int(row[0]), "conversation_id": row[1] or "", "role": row[2], "content": row[3] or "",
-             "tool_calls": row[4] or "", "identity": (row[5], row[6]) if row[5] else None}
-            for row in rows
-        ]
+            known = {row[0]: (row[1], row[2]) for row in self._conn.execute(
+                f"SELECT u.store_id, u.uid, u.digest FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
+                "WHERE m.session_id = ? AND u.store_id >= ?", (session_id, rows[-1]["store_id"]))}
+        for row in rows:
+            row["identity"] = known.get(row["store_id"])
+        return rows
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""
@@ -644,7 +643,7 @@ class MessageStore:
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self._write_lock:
+        with self._write_lock, self._conn:
             self._conn.execute(
                 f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id IN (SELECT store_id FROM messages WHERE session_id = ?)",
                 (session_id,),
@@ -653,9 +652,7 @@ class MessageStore:
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
             )
-            self._conn.commit()
-            deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+            return cur.rowcount if cur.rowcount is not None else 0
 
     def gc_externalized_tool_result(
         self,

@@ -178,18 +178,21 @@ def host_message_identity(msg: Dict[str, Any], *, comparable: bool = True) -> tu
     the digest of what was said is part of the identity. The digest is empty,
     and proves nothing about the content, when the caller says the stored text
     differs, or for a marker of output kept in a file, which can change while
-    the marker does not.
+    the marker does not. A request the host merged from several sends is named
+    by all of their IDs, so sending one part again makes a new name.
     """
-    uid = msg.get("message_uid")
-    if not isinstance(uid, str) or not uid or not uid.isascii():
+    absorbed = msg.get("_absorbed_message_uids") or []
+    parts = [msg.get("message_uid"), *(absorbed if isinstance(absorbed, (list, tuple)) else [absorbed])]
+    if not all(isinstance(part, str) and part and part.isascii() for part in parts):
         return None
+    uid = "+".join(parts)
     content = msg.get("content")
     if not comparable or _is_hermes_persisted_output_marker(normalize_content_value(content) or ""):
         return uid, ""
     try:
         body = json.dumps(
             [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
-             msg.get("_absorbed_message_uids") or None, msg.get("tool_name") or msg.get("name") or None],
+             msg.get("tool_name") or msg.get("name") or None],
             sort_keys=True,
         )
     except (TypeError, ValueError, RecursionError):
@@ -1766,21 +1769,21 @@ class ReconcileMixin:
         return True
 
     def _check_cursor_by_host_ids(
-        self, messages: List[Dict[str, Any]], cursor: int, *, replay_messages: List[Dict[str, Any]],
+        self, messages: List[Dict[str, Any]], cursor: int, *, replay_messages: List[Dict[str, Any]], ignored: list[bool],
     ) -> int:
         """Correct a resume's text-matched cursor with the host's message IDs.
 
-        Back: the text match can take a resent message for the stored one. When
-        the newest stored row has a recorded ID, messages just before the cursor
-        whose ID this session never stored are new.
+        Back: the text match can pass a message that was never stored, such as
+        a resent one. When the newest stored row has a recorded ID, the cursor
+        returns to the first such message. Messages from before the first
+        recorded one may only predate the IDs, so they do not count.
 
         Forward: the text match can stop early, for example at a request the host
         saved differently. The cursor moves only when an unbroken run of
         messages, starting no later than the cursor (or right after LCM's own
         summary), equals the newest stored rows one for one, by host ID and
-        content, up to the last row. Not with redaction on: the rows and the
-        view compaction maps from then differ from what the host sent. Anything
-        else keeps the text match's answer.
+        content, up to the last row. Not with redaction on. Anything else keeps
+        the text match's answer.
         """
         try:
             rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
@@ -1792,16 +1795,10 @@ class ReconcileMixin:
             start = 0
             while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
                 start += 1
-            uids = [identity[0] if (identity := host_message_identity(msg, comparable=False)) else None
-                    for msg in messages[:cursor]]
-            recorded = self._store.recorded_host_uids(self._session_id, [uid for uid in uids if uid])
-            checked = cursor
-            while checked > start and uids[checked - 1] and uids[checked - 1] not in recorded:
-                checked -= 1
-            if checked != cursor:
-                reason, end = "host message ids: resent message", checked
-            else:
-                reason, end = "host message ids", self._host_id_run_end(messages, start, cursor, rows)
+            end = self._first_unrecorded_message(messages, start, cursor, replay_messages, ignored)
+            reason = "host message ids: message not stored"
+            if end == cursor:
+                reason, end = "host message ids", self._host_id_run_end(messages, start, cursor, rows, replay_messages)
             if end == cursor:
                 return cursor
             self._record_ingest_reconciliation(
@@ -1813,7 +1810,24 @@ class ReconcileMixin:
             logger.warning("LCM host message ID check failed; keeping the text match: %s", exc)
             return cursor
 
-    def _host_id_run_end(self, messages, start: int, cursor: int, rows: list) -> int:
+    def _first_unrecorded_message(self, messages, start: int, cursor: int, replay_messages, ignored) -> int:
+        """Index of the first message before ``cursor`` that was never stored, or ``cursor``."""
+        uids: dict[int, str] = {}
+        for at in range(start, cursor):
+            view = replay_messages[at]
+            text = normalize_content_value(view.get("content")) or ""
+            # Ingest drops these on every resume, so a missing row means nothing.
+            if (ignored[at] or self._is_ignored_active_replay_placeholder(view, text)
+                    or self._is_volatile_ignored_quarantine_placeholder(view, text)):
+                continue
+            identity = host_message_identity(messages[at], comparable=False)
+            if identity is not None:
+                uids[at] = identity[0]
+        recorded = self._store.recorded_host_uids(self._session_id, list(uids.values()))
+        first = next((at for at, uid in uids.items() if uid in recorded), start)
+        return next((at for at, uid in uids.items() if at >= first and uid not in recorded), cursor)
+
+    def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
         """End of the run of messages that equals the newest stored rows, or ``cursor``."""
         if self._config.sensitive_patterns_enabled:
             return cursor
@@ -1821,24 +1835,29 @@ class ReconcileMixin:
         if identities.count(rows[0]["identity"]) != 1:
             return cursor
         end = identities.index(rows[0]["identity"]) + 1
-        if end <= cursor:
-            return cursor
         conversation = _normalize_conversation_id_value(self._conversation_id)
-        at = end
+        at, floor = end, max(cursor, start)
+        if end <= floor:
+            return cursor
         for row in rows:
-            if (at <= start or row["identity"] is None or not row["identity"][1] or row["identity"] != identities[at - 1]
-                    or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
-                    or not self._stored_payloads_verified(row)):
+            if at <= floor:
                 break
+            if (row["identity"] is None or not row["identity"][1] or row["identity"] != identities[at - 1]
+                    or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                    or not self._stored_payloads_verified(row)
+                    # Compaction finds a message's row by this; without it a leaf would omit the message.
+                    or self._message_replay_identity(replay_messages[at - 1])
+                    != self._message_replay_identity(row, stored_row=True)):
+                return cursor
             at -= 1
-        return end if at <= max(cursor, start) else cursor
+        return end if at <= floor else cursor
 
     def _stored_payloads_verified(self, row: Dict[str, Any]) -> bool:
         """False when a stored row points at a payload file that is gone or damaged."""
         return all(
             verified_replay_payload(
                 ref, role=row["role"], session_id=self._session_id, config=self._config, hermes_home=self._hermes_home)
-            for text in (row["content"], row["tool_calls"]) for ref in extract_all_externalized_payload_refs(text)
+            for text in (row["content"] or "", json.dumps(row["tool_calls"] or "")) for ref in extract_all_externalized_payload_refs(text)
         )
 
     def _reconcile_ingest_cursor_from_store(

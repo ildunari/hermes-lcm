@@ -16,11 +16,14 @@ from copy import deepcopy
 
 import pytest
 
+from hermes_lcm import message_patterns
+from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
 
+from .test_lcm_core import _FakeTimeoutRegexEngine
 from .test_resume_replay_dedupe import BASE, CHAT, SID, _config, _engine, _expected, _host_view, _resume, _stored, _tool_turn
 
 LIVE = BASE + 0.25
@@ -35,8 +38,9 @@ def _ids(messages, prefix="m"):
     return [dict(m, message_uid=f"{prefix}{i}") for i, m in enumerate(deepcopy(messages))]
 
 
-def _check(engine, messages, cursor):
-    return engine._check_cursor_by_host_ids(messages, cursor, replay_messages=messages)
+def _check(engine, messages, cursor, view=None):
+    return engine._check_cursor_by_host_ids(
+        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages))
 
 
 def _turn(k):
@@ -54,6 +58,12 @@ def _chat(tmp_path, turns=8):
 def _summary(**extra):
     return {"role": "user", "content": SUMMARY, "timestamp": LIVE + 400, "message_uid": "summary",
             "_compressed_summary": True, **extra}
+
+
+@pytest.fixture
+def ignore_rules(monkeypatch):
+    """Ignore rules need the optional ``regex`` package; without it they are off."""
+    monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
 
 
 def _settles(cfg, tmp_path, window):
@@ -137,7 +147,7 @@ def test_a_quarantined_reply_that_opens_like_a_scaffold_is_not_passed(tmp_path):
     view = [scaffold, {"role": "assistant", "content": "[quarantined]"}, *messages]
     engine = _engine(cfg, tmp_path)
     try:
-        assert engine._check_cursor_by_host_ids([scaffold, loop, *messages], 1, replay_messages=view) == 1
+        assert _check(engine, [scaffold, loop, *messages], 1, view) == 1
         assert _check(engine, [scaffold, *messages], 1) == 5
     finally:
         engine.shutdown()
@@ -251,7 +261,7 @@ def test_different_secrets_that_redact_to_the_same_text_are_both_kept(tmp_path):
     assert len([k for k in after if k[0] == "user" and "password" in k[3].lower()]) == 2, (before, after)
 
 
-def test_an_edit_is_not_dropped_through_its_old_ignored_text(tmp_path):
+def test_an_edit_is_not_dropped_through_its_old_ignored_text(tmp_path, ignore_rules):
     turn = _turn(1)
     _resume(_config(tmp_path), tmp_path, [dict(turn[0], content="heartbeat ping"), *turn[1:]])
     cfg = _config(tmp_path, ignore_message_patterns=["^heartbeat"])
@@ -289,6 +299,62 @@ def test_a_deleted_row_is_stored_again(tmp_path):
     assert _expected(messages[4:5])[0] in after
 
 
+def test_resending_one_part_of_a_merged_request_is_kept(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    merged = {"role": "user", "content": "Do the job\n\nGo", "message_uid": "job", "_absorbed_message_uids": ["go"]}
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, merged])
+        assert _check(engine, [*messages, merged], 5) == 5
+        assert _check(engine, [*messages, dict(merged, _absorbed_message_uids=["go again"])], 5) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_a_message_once_ignored_is_stored_when_the_rule_is_gone(tmp_path, ignore_rules):
+    """Its text opens like LCM's own scaffold, so the text match passes it."""
+    quote = {"role": "user", "content": "[Current user objective preserved from compacted history] what is this?",
+             "message_uid": "quote", "timestamp": LIVE + 500}
+    done = {"role": "assistant", "content": "Done", "message_uid": "done"}
+    chat = [*_turn(1), quote, done]
+    ignoring = _config(tmp_path, ignore_message_patterns=["what is this"])
+    _resume(ignoring, tmp_path, chat)
+    stored = _resume(ignoring, tmp_path, chat)
+    assert len(stored) == 5  # a rule still in force causes no repeats
+    engine = _engine(_config(tmp_path), tmp_path)
+    try:
+        assert _check(engine, chat, 6) == 4
+    finally:
+        engine.shutdown()
+    after = _resume(_config(tmp_path), tmp_path, chat)
+    assert _expected([quote])[0] in after
+    assert _resume(_config(tmp_path), tmp_path, chat) == after
+
+
+def test_a_row_compaction_could_not_find_is_stored_again(tmp_path):
+    """For example a reply stored inline whose view is now a quarantine placeholder."""
+    cfg, messages = _chat(tmp_path, turns=1)
+    view = deepcopy(messages)
+    view[1]["content"] = "[quarantined]"
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, messages, 0) == 4
+        assert _check(engine, messages, 0, view) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_operator_cleanup_removes_the_ids_with_the_rows(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._session_id = "another"  # the bound session is never cleaned
+        assert _delete_clean_candidates_atomically(engine, {SID})["messages_deleted"] == 4
+        assert engine._store._conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 0
+    finally:
+        engine.shutdown()
+
+
 def test_turning_redaction_on_keeps_the_text_match_in_charge(tmp_path):
     turn = _turn(1)
     turn[0]["content"] = "password=hunter2aaaa"
@@ -313,8 +379,10 @@ def test_a_deep_rewind_keeps_a_verified_turn(tmp_path):
 def test_a_tool_error_with_only_a_wire_name_is_stored_named(tmp_path):
     cfg = _config(tmp_path)
     turn = _turn(1)
+    turn[2].pop("tool_name", None)
     turn[2]["name"] = "terminal"
-    _resume(cfg, tmp_path, turn)
+    odd = {"role": "tool", "tool_call_id": "z", "content": "bad", "name": {"not": "text"}, "message_uid": "odd"}
+    _resume(cfg, tmp_path, [*turn, odd])
     engine = _engine(cfg, tmp_path)
     try:
         assert engine._store.get_session_messages(SID)[2]["tool_name"] == "terminal"

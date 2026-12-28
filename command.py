@@ -54,7 +54,7 @@ from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
 from .rollup_store import RollupStore
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec
+from .store import MESSAGE_UID_TABLE, build_message_fts_spec
 from .chunking import (
     VALID_CONTENT_POLICIES,
     chunk_message,
@@ -1894,6 +1894,10 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
                 "WHERE scope.session_id = messages.session_id)"
             ).fetchall()
         ]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (MESSAGE_UID_TABLE,)).fetchone():
+            conn.executemany(
+                f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id = ?", [(store_id,) for store_id in deleted_store_ids]
+            )
         msg_cur = conn.execute(
             f"DELETE FROM messages WHERE EXISTS ("
             f"SELECT 1 FROM {scope_table} AS scope "
