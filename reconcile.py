@@ -30,10 +30,10 @@ from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
-    get_large_output_storage_dir,
     is_externalized_placeholder,
     load_externalized_payload,
     verified_externalized_replay_content,
+    verified_replay_payload,
 )
 from .ingest_protection import (
     _add_inline_persisted_output_generation_metadata,
@@ -184,12 +184,9 @@ def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
             or _is_hermes_persisted_output_marker(normalize_content_value(content) or "")):
         return None
     try:
-        if isinstance(content, list):
-            # The host saves a parts list as text and replays that text.
-            content = _host_durable_parts_text(json.dumps(content)) or content
         body = json.dumps(
             [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
-             msg.get("_absorbed_message_uids") or None],
+             msg.get("_absorbed_message_uids") or None, msg.get("tool_name") or msg.get("name") or None],
             sort_keys=True,
         )
     except (TypeError, ValueError, RecursionError):
@@ -1765,54 +1762,75 @@ class ReconcileMixin:
                 return False
         return True
 
-    def _extend_cursor_by_host_ids(self, messages: List[Dict[str, Any]], cursor: int) -> int:
-        """Move a resume's cursor over replayed messages the store ends with, by host message ID.
+    def _check_cursor_by_host_ids(
+        self, messages: List[Dict[str, Any]], cursor: int, *, replay_messages: List[Dict[str, Any]],
+    ) -> int:
+        """Correct a resume's text-matched cursor with the host's message IDs.
 
-        The text match can stop early, for example at a request the host saved
-        differently. The cursor moves only when an unbroken run of messages,
-        starting no later than the cursor (or right after LCM's own summary),
-        equals the newest stored rows one for one, by host ID and content, up
-        to the last row. The store then already looks as if the chat had never
-        been closed. Anything else keeps the text match's answer.
+        Back: the text match can take a resent message for the stored one. When
+        the newest stored row has a recorded ID, messages just before the cursor
+        whose ID no recent row has are new.
+
+        Forward: the text match can stop early, for example at a request the host
+        saved differently. The cursor moves only when an unbroken run of
+        messages, starting no later than the cursor (or right after LCM's own
+        summary), equals the newest stored rows one for one, by host ID and
+        content, up to the last row. Anything else keeps the text match's answer.
         """
         try:
-            identities = [host_message_identity(msg) for msg in messages]
-            start = 0
-            while start < len(messages) and self._is_replayed_context_scaffold_message(messages[start]):
-                start += 1
-            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
+            rows = self._store.get_session_tail_host_ids(self._session_id, max(len(messages), _ORDERED_REPLAY_MIN_ROWS))
             newest = rows[0]["identity"] if rows else None
-            if newest is None or identities.count(newest) != 1:
+            if newest is None:
                 return cursor
-            end = identities.index(newest) + 1
-            if end <= cursor:
+            # Judge scaffolds on the view the text match used: a quarantined
+            # reply that merely opens like one is a message.
+            start = 0
+            while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
+                start += 1
+            recorded = {row["identity"][0] for row in rows if row["identity"] is not None}
+            checked = cursor
+            while checked > start and isinstance(uid := messages[checked - 1].get("message_uid"), str) and uid and uid not in recorded:
+                checked -= 1
+            if checked != cursor:
+                reason, end = "host message ids: resent message", checked
+            else:
+                reason, end = "host message ids", self._host_id_run_end(messages, start, cursor, rows)
+            if end == cursor:
                 return cursor
-            conversation = _normalize_conversation_id_value(self._conversation_id)
-            at = end
-            for row in rows:
-                if (at <= start or row["identity"] is None or row["identity"] != identities[at - 1]
-                        or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
-                        or not self._stored_payloads_exist(row)):
-                    break
-                at -= 1
-            if at > max(cursor, start):
-                return cursor
+            self._record_ingest_reconciliation(
+                action="reconciled", reason=reason, cursor=end, incoming=len(messages),
+                session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(rows),
+            )
+            return end
         except Exception as exc:
             logger.warning("LCM host message ID check failed; keeping the text match: %s", exc)
             return cursor
-        self._record_ingest_reconciliation(
-            action="reconciled", reason="host message ids", cursor=end, incoming=len(messages),
-            session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(rows),
-        )
-        return end
 
-    def _stored_payloads_exist(self, row: Dict[str, Any]) -> bool:
-        """False when a stored row points at a payload file that is gone."""
-        refs = extract_all_externalized_payload_refs(row["content"]) + extract_all_externalized_payload_refs(row["tool_calls"])
-        if not refs:
-            return True
-        folder = get_large_output_storage_dir(self._config, self._hermes_home, create=False)
-        return all((folder / ref).is_file() for ref in refs)
+    def _host_id_run_end(self, messages, start: int, cursor: int, rows: list) -> int:
+        """End of the run of messages that equals the newest stored rows, or ``cursor``."""
+        identities = [host_message_identity(msg) for msg in messages]
+        if identities.count(rows[0]["identity"]) != 1:
+            return cursor
+        end = identities.index(rows[0]["identity"]) + 1
+        if end <= cursor:
+            return cursor
+        conversation = _normalize_conversation_id_value(self._conversation_id)
+        at = end
+        for row in rows:
+            if (at <= start or row["identity"] is None or row["identity"] != identities[at - 1]
+                    or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                    or not self._stored_payloads_verified(row)):
+                break
+            at -= 1
+        return end if at <= max(cursor, start) else cursor
+
+    def _stored_payloads_verified(self, row: Dict[str, Any]) -> bool:
+        """False when a stored row points at a payload file that is gone or damaged."""
+        return all(
+            verified_replay_payload(
+                ref, role=row["role"], session_id=self._session_id, config=self._config, hermes_home=self._hermes_home)
+            for text in (row["content"], row["tool_calls"]) for ref in extract_all_externalized_payload_refs(text)
+        )
 
     def _reconcile_ingest_cursor_from_store(
         self, messages: List[Dict[str, Any]], *, original_messages: List[Dict[str, Any]], ignored: list[bool],

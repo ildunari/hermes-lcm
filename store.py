@@ -605,14 +605,14 @@ class MessageStore:
         """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
         with self._write_lock:
             rows = self._conn.execute(
-                f"SELECT m.store_id, m.conversation_id, m.content, m.tool_calls, u.uid, u.digest "
+                f"SELECT m.store_id, m.conversation_id, m.role, m.content, m.tool_calls, u.uid, u.digest "
                 f"FROM messages m LEFT JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
                 f"WHERE m.session_id = ? ORDER BY m.store_id DESC LIMIT ?",
                 (session_id, limit),
             ).fetchall()
         return [
-            {"store_id": int(row[0]), "conversation_id": row[1] or "", "content": row[2] or "",
-             "tool_calls": row[3] or "", "identity": (row[4], row[5]) if row[4] else None}
+            {"store_id": int(row[0]), "conversation_id": row[1] or "", "role": row[2], "content": row[3] or "",
+             "tool_calls": row[4] or "", "identity": (row[5], row[6]) if row[5] else None}
             for row in rows
         ]
 

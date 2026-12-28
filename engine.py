@@ -5956,7 +5956,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if restored_prefix is None else len(restored_prefix.text)
             )
             if restored_prefix is None:
-                self._ingest_cursor = self._extend_cursor_by_host_ids(messages, self._ingest_cursor)
+                self._ingest_cursor = self._check_cursor_by_host_ids(
+                    messages, self._ingest_cursor, replay_messages=reconcile_messages,
+                )
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:

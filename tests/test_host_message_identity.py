@@ -17,6 +17,7 @@ from copy import deepcopy
 import pytest
 
 from hermes_lcm.db_bootstrap import classify_version_mismatch
+from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
 
@@ -32,6 +33,10 @@ SUMMARY = (
 def _ids(messages, prefix="m"):
     """The same messages, each with a host ID of its own."""
     return [dict(m, message_uid=f"{prefix}{i}") for i, m in enumerate(deepcopy(messages))]
+
+
+def _check(engine, messages, cursor):
+    return engine._check_cursor_by_host_ids(messages, cursor, replay_messages=messages)
 
 
 def _turn(k):
@@ -80,10 +85,51 @@ def test_resumes_after_messages_the_host_saved_differently(tmp_path):
     _settles(cfg, tmp_path, _host_view(replay))
 
 
-def test_a_screenshot_result_is_recognised_in_its_saved_form():
+def test_a_live_image_and_its_saved_text_are_different_content():
+    """Compaction cannot map the saved text to the image row, so the text is stored too."""
     parts = [{"type": "text", "text": "Shot"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
-    live = {"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": parts}
-    assert host_message_identity(live) == host_message_identity(dict(live, content="Shot\n[screenshot]"))
+    live = {"role": "user", "message_uid": "a", "content": parts}
+    assert host_message_identity(live) != host_message_identity(dict(live, content="Shot\n[screenshot]"))
+
+
+def test_a_retried_request_is_kept_when_the_store_holds_no_duplicates(tmp_path):
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Ready"},
+                 {"role": "user", "content": "Continue", "timestamp": LIVE + 10}])
+    _resume(cfg, tmp_path, chat[:1])
+    engine = _engine(cfg, tmp_path)
+    engine.ingest(_host_view(chat[:1]))
+    engine.ingest(_host_view(chat))
+    engine.shutdown()
+    before = _stored(cfg, tmp_path)
+    assert before == _expected(chat)
+    retry = dict(chat[2], message_uid="retry", timestamp=LIVE + 90)
+    assert _resume(cfg, tmp_path, [*_host_view(chat[:2]), retry]) == before + _expected([retry])
+
+
+def test_the_check_never_steps_back_into_the_summary_scaffold(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    scaffold = {"role": "user", "message_uid": "s", "content": "[Current user objective preserved from compacted history]\nGo"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        new = {"role": "user", "content": "new", "message_uid": "n"}
+        assert _check(engine, [scaffold, new], 1) == 1
+        assert _check(engine, [scaffold, new], 2) == 1
+    finally:
+        engine.shutdown()
+
+
+def test_a_quarantined_reply_that_opens_like_a_scaffold_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    scaffold = {"role": "user", "content": "[Current user objective preserved from compacted history]\nGo"}
+    loop = {"role": "assistant", "message_uid": "loop", "content": scaffold["content"] * 50}
+    view = [scaffold, {"role": "assistant", "content": "[quarantined]"}, *messages]
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert engine._check_cursor_by_host_ids([scaffold, loop, *messages], 1, replay_messages=view) == 1
+        assert _check(engine, [scaffold, *messages], 1) == 5
+    finally:
+        engine.shutdown()
 
 
 def test_undo_then_the_same_request_again_is_kept(tmp_path):
@@ -96,15 +142,23 @@ def test_undo_then_the_same_request_again_is_kept(tmp_path):
     assert _resume(cfg, tmp_path, [*_host_view(chat[:2]), again]) == before + _expected([again])
 
 
-def test_rows_whose_payload_file_is_gone_are_stored_again(tmp_path):
-    cfg, messages = _chat(tmp_path, turns=3)
+@pytest.mark.parametrize("damage", ["none", "missing", "truncated", "other-json"])
+def test_rows_whose_payload_file_is_unusable_do_not_count(tmp_path, damage):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    messages = _turn(1)
+    _resume(cfg, tmp_path, messages)
     engine = _engine(cfg, tmp_path)
     try:
-        assert engine._extend_cursor_by_host_ids(messages, 0) == len(messages)
-        engine._store._conn.execute(
-            "UPDATE messages SET content = '[Externalized payload: kind=raw_payload; role=user; chars=9; bytes=9; ref=gone.json]' "
-            "WHERE store_id = (SELECT MAX(store_id) FROM messages)")
-        assert engine._extend_cursor_by_host_ids(messages, 0) == 0
+        stored = engine._store.get_session_messages(SID)
+        refs = [ref for row in stored for ref in extract_all_externalized_payload_refs(row["content"] or "")]
+        files = [f for f in tmp_path.rglob("*.json") if f.name in refs]
+        assert files
+        for file in files:
+            if damage == "missing":
+                file.unlink()
+            elif damage != "none":
+                file.write_text(file.read_text()[:60] if damage == "truncated" else "{}")
+        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 0)
     finally:
         engine.shutdown()
 
@@ -113,11 +167,10 @@ def test_the_cursor_never_jumps_a_gap(tmp_path):
     cfg, messages = _chat(tmp_path, turns=3)
     engine = _engine(cfg, tmp_path)
     try:
-        extend = engine._extend_cursor_by_host_ids
         gap = [*messages[:5], {"role": "user", "content": "new", "message_uid": "n"}, *messages[5:]]
-        assert extend(gap, 2) == 2
-        assert extend(gap, 6) == len(gap)
-        assert extend(messages[:-1], 1) == 1  # the store ends with a row the replay lacks
+        assert _check(engine, gap, 2) == 2
+        assert _check(engine, gap, 6) == 5  # the text match had passed the new message
+        assert _check(engine, messages[:-1], 1) == 1  # the store ends with a row the replay lacks
     finally:
         engine.shutdown()
 
@@ -208,9 +261,9 @@ def test_another_session_or_chat_does_not_count(tmp_path):
         for attribute in ("_session_id", "_conversation_id"):
             kept = getattr(engine, attribute)
             setattr(engine, attribute, "other")
-            assert engine._extend_cursor_by_host_ids(messages, 0) == 0
+            assert _check(engine, messages, 0) == 0
             setattr(engine, attribute, kept)
-        assert engine._extend_cursor_by_host_ids(messages, 0) == len(messages)
+        assert _check(engine, messages, 0) == len(messages)
     finally:
         engine.shutdown()
 
