@@ -169,20 +169,23 @@ def _host_durable_parts_text(content: Any) -> str | None:
     return "\n".join(rendered) if saw_media else None
 
 
-def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
+def host_message_identity(msg: Dict[str, Any], *, comparable: bool = True) -> tuple[str, str] | None:
     """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
 
     Hermes gives each message one random ID and keeps it across restarts and
     compactions; a repeated message gets a new one. The host can also change a
     message under the same ID (an edit, a merge, a shortened tool result), so
-    the digest of what was said is part of the identity. A marker for output
-    kept in a file has none: the file can change while the marker does not.
+    the digest of what was said is part of the identity. The digest is empty,
+    and proves nothing about the content, when the caller says the stored text
+    differs, or for a marker of output kept in a file, which can change while
+    the marker does not.
     """
     uid = msg.get("message_uid")
-    content = msg.get("content")
-    if (not isinstance(uid, str) or not uid or not uid.isascii()
-            or _is_hermes_persisted_output_marker(normalize_content_value(content) or "")):
+    if not isinstance(uid, str) or not uid or not uid.isascii():
         return None
+    content = msg.get("content")
+    if not comparable or _is_hermes_persisted_output_marker(normalize_content_value(content) or ""):
+        return uid, ""
     try:
         body = json.dumps(
             [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id"),
@@ -190,7 +193,7 @@ def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
             sort_keys=True,
         )
     except (TypeError, ValueError, RecursionError):
-        return None
+        return uid, ""
     return uid, hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -1769,16 +1772,18 @@ class ReconcileMixin:
 
         Back: the text match can take a resent message for the stored one. When
         the newest stored row has a recorded ID, messages just before the cursor
-        whose ID no recent row has are new.
+        whose ID this session never stored are new.
 
         Forward: the text match can stop early, for example at a request the host
         saved differently. The cursor moves only when an unbroken run of
         messages, starting no later than the cursor (or right after LCM's own
         summary), equals the newest stored rows one for one, by host ID and
-        content, up to the last row. Anything else keeps the text match's answer.
+        content, up to the last row. Not with redaction on: the rows and the
+        view compaction maps from then differ from what the host sent. Anything
+        else keeps the text match's answer.
         """
         try:
-            rows = self._store.get_session_tail_host_ids(self._session_id, max(len(messages), _ORDERED_REPLAY_MIN_ROWS))
+            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
             newest = rows[0]["identity"] if rows else None
             if newest is None:
                 return cursor
@@ -1787,9 +1792,11 @@ class ReconcileMixin:
             start = 0
             while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
                 start += 1
-            recorded = {row["identity"][0] for row in rows if row["identity"] is not None}
+            uids = [identity[0] if (identity := host_message_identity(msg, comparable=False)) else None
+                    for msg in messages[:cursor]]
+            recorded = self._store.recorded_host_uids(self._session_id, [uid for uid in uids if uid])
             checked = cursor
-            while checked > start and isinstance(uid := messages[checked - 1].get("message_uid"), str) and uid and uid not in recorded:
+            while checked > start and uids[checked - 1] and uids[checked - 1] not in recorded:
                 checked -= 1
             if checked != cursor:
                 reason, end = "host message ids: resent message", checked
@@ -1808,6 +1815,8 @@ class ReconcileMixin:
 
     def _host_id_run_end(self, messages, start: int, cursor: int, rows: list) -> int:
         """End of the run of messages that equals the newest stored rows, or ``cursor``."""
+        if self._config.sensitive_patterns_enabled:
+            return cursor
         identities = [host_message_identity(msg) for msg in messages]
         if identities.count(rows[0]["identity"]) != 1:
             return cursor
@@ -1817,7 +1826,7 @@ class ReconcileMixin:
         conversation = _normalize_conversation_id_value(self._conversation_id)
         at = end
         for row in rows:
-            if (at <= start or row["identity"] is None or row["identity"] != identities[at - 1]
+            if (at <= start or row["identity"] is None or not row["identity"][1] or row["identity"] != identities[at - 1]
                     or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row)):
                 break

@@ -586,7 +586,8 @@ class MessageStore:
                         _normalize_content_value(msg.get("content")),
                         msg.get("tool_call_id"),
                         tc_json,
-                        msg.get("tool_name"),
+                        # Some tool errors carry only the wire ``name``; the host saves it as this.
+                        msg.get("tool_name") or (msg.get("name") if msg.get("role") == "tool" else None),
                         ts,
                         est,
                         0,
@@ -600,6 +601,19 @@ class MessageStore:
             if known:
                 self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
+
+    def recorded_host_uids(self, session_id: str, uids: List[str]) -> set[str]:
+        """Those of ``uids`` that a surviving row of this session was stored from."""
+        found: set[str] = set()
+        with self._write_lock:
+            for at in range(0, len(uids), 500):
+                chunk = uids[at:at + 500]
+                found.update(row[0] for row in self._conn.execute(
+                    f"SELECT u.uid FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
+                    f"WHERE m.session_id = ? AND u.uid IN ({','.join('?' * len(chunk))})",
+                    (session_id, *chunk),
+                ))
+        return found
 
     def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
         """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
@@ -631,6 +645,10 @@ class MessageStore:
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
         with self._write_lock:
+            self._conn.execute(
+                f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id IN (SELECT store_id FROM messages WHERE session_id = ?)",
+                (session_id,),
+            )
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),

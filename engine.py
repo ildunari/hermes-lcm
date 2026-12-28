@@ -4059,6 +4059,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             [count_message_tokens(msg) for msg in protected_messages],
             source=source,
             conversation_id=conversation_id,
+            host_ids=[host_message_identity(msg, comparable=not self._config.sensitive_patterns_enabled) for msg in kept],
         )
 
     # Older hosts declare None and discard the hook's return value.
@@ -6274,13 +6275,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
-        # Redaction can make two different texts equal, so those rows get no ID.
-        redacting = self._config.sensitive_patterns_enabled
-        host_ids = [
-            None if redacting and any(msg.get(k) != messages[idx].get(k) for k in ("content", "tool_calls"))
-            else host_message_identity(messages[idx])
-            for idx, msg in messages_to_store_with_index
-        ]
+        comparable = not self._config.sensitive_patterns_enabled
+        host_ids = [host_message_identity(messages[idx], comparable=comparable) for idx, _msg in messages_to_store_with_index]
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;

@@ -92,19 +92,30 @@ def test_a_live_image_and_its_saved_text_are_different_content():
     assert host_message_identity(live) != host_message_identity(dict(live, content="Shot\n[screenshot]"))
 
 
-def test_a_retried_request_is_kept_when_the_store_holds_no_duplicates(tmp_path):
+@pytest.mark.parametrize("last", ["Continue", "password=hunter2aaaa"], ids=["plain", "redacted"])
+def test_a_retried_request_is_kept_when_the_store_holds_no_duplicates(tmp_path, last):
+    """The redacted case turns redaction on after the first resume."""
     cfg = _config(tmp_path)
     chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Ready"},
-                 {"role": "user", "content": "Continue", "timestamp": LIVE + 10}])
+                 {"role": "user", "content": last, "timestamp": LIVE + 10}])
     _resume(cfg, tmp_path, chat[:1])
     engine = _engine(cfg, tmp_path)
     engine.ingest(_host_view(chat[:1]))
+    engine.shutdown()
+    if last != "Continue":
+        cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+        engine = _engine(cfg, tmp_path)
+        engine.ingest(_host_view(chat[:1]))
+    else:
+        engine = _engine(cfg, tmp_path)
+        engine.ingest(_host_view(chat[:1]))
     engine.ingest(_host_view(chat))
     engine.shutdown()
     before = _stored(cfg, tmp_path)
-    assert before == _expected(chat)
     retry = dict(chat[2], message_uid="retry", timestamp=LIVE + 90)
-    assert _resume(cfg, tmp_path, [*_host_view(chat[:2]), retry]) == before + _expected([retry])
+    after = _resume(cfg, tmp_path, [*_host_view(chat[:2]), retry])
+    assert after[:len(before)] == before and len(after) > len(before)
+    assert after[-1] == before[-1]  # the same text, stored again
 
 
 def test_the_check_never_steps_back_into_the_summary_scaffold(tmp_path):
@@ -248,10 +259,10 @@ def test_an_edit_is_not_dropped_through_its_old_ignored_text(tmp_path):
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [_summary(), edited, *turn[1:]])
 
 
-def test_a_file_backed_result_has_no_identity():
+def test_a_file_backed_result_proves_nothing_about_its_content():
     marker = ("<persisted-output>\nThis tool result was too large (1,082 characters, 1.0 KB).\n"
               "Full output saved to: /tmp/x/call.txt\nPreview (first 5 chars):\nabcde\n...\n</persisted-output>")
-    assert host_message_identity({"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": marker}) is None
+    assert host_message_identity({"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": marker}) == ("a", "")
 
 
 def test_another_session_or_chat_does_not_count(tmp_path):
@@ -278,6 +289,41 @@ def test_a_deleted_row_is_stored_again(tmp_path):
     assert _expected(messages[4:5])[0] in after
 
 
+def test_turning_redaction_on_keeps_the_text_match_in_charge(tmp_path):
+    turn = _turn(1)
+    turn[0]["content"] = "password=hunter2aaaa"
+    _resume(_config(tmp_path), tmp_path, turn)
+    engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
+    try:
+        assert _check(engine, turn, 0) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_deep_rewind_keeps_a_verified_turn(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, *_ids([{"role": "assistant", "content": f"r{k}"} for k in range(600)], prefix="r")])
+        assert _check(engine, messages, 4) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_a_tool_error_with_only_a_wire_name_is_stored_named(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _turn(1)
+    turn[2]["name"] = "terminal"
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert engine._store.get_session_messages(SID)[2]["tool_name"] == "terminal"
+        engine._store.delete_session_messages(SID)
+        assert engine._store._conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 0
+    finally:
+        engine.shutdown()
+
+
 # -- storage -------------------------------------------------------------------
 
 def test_the_side_table_does_not_make_the_database_look_newer(tmp_path):
@@ -298,5 +344,5 @@ def test_identity_covers_what_was_said_and_not_the_clock():
     assert host_message_identity(msg) == host_message_identity(same)
     for change in ({"content": "x"}, {"role": "user"}, {"tool_calls": None}, {"tool_call_id": "x"}, {"message_uid": "b"}):
         assert host_message_identity(dict(msg, **change)) != host_message_identity(msg)
-    assert host_message_identity(dict(msg, content=object())) is None
+    assert host_message_identity(dict(msg, content=object())) == ("a", "")
     assert host_message_identity(dict(msg, content="\ud800"))
