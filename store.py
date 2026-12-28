@@ -9,6 +9,7 @@ row identity (`store_id`) for DAG/source lookup.
 """
 
 
+import hashlib
 import json
 import logging
 import math
@@ -145,6 +146,33 @@ def _normalize_source_value(source: str | None) -> str:
 
 def _normalize_conversation_id_value(conversation_id: str | None) -> str:
     return (conversation_id or "").strip()
+
+
+# Which host message each row was stored from. A side table, so older builds
+# keep opening the database; it is created on first use.
+MESSAGE_UID_TABLE = "lcm_message_uid"
+
+
+def host_message_identity(msg: Dict[str, Any]) -> tuple[str, str] | None:
+    """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
+
+    Hermes gives each message one random ID and keeps it across restarts and
+    compactions; a repeated message gets a new one. The host can also change a
+    message under the same ID (an edit, a merge, a shortened tool result), so
+    the digest of what was said is part of the identity.
+    """
+    uid = msg.get("message_uid")
+    if not isinstance(uid, str) or not uid:
+        return None
+    content = msg.get("content")
+    try:
+        body = json.dumps(
+            [msg.get("role"), "" if content is None else content, msg.get("tool_calls") or None, msg.get("tool_call_id")],
+            sort_keys=True,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return uid, hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _normalize_observed_at(value: Any) -> float | None:
@@ -529,8 +557,12 @@ class MessageStore:
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
                                 source: str = "",
-                                conversation_id: str = "") -> List[int]:
+                                conversation_id: str = "",
+                                host_ids: List[tuple[str, str] | None] | None = None) -> List[int]:
         """Persist messages that already passed ingest protection.
+
+        ``host_ids`` holds one ``host_message_identity`` (or None) per message,
+        written in the same transaction as the rows.
 
         This is an internal fast path for callers that need the protected form
         before storage, for example to update active replay with raw-payload
@@ -541,6 +573,8 @@ class MessageStore:
             token_estimates = [0] * len(messages)
         elif len(token_estimates) != len(messages):
             raise ValueError("token_estimates must contain one estimate per message")
+        if host_ids is not None and len(host_ids) != len(messages):
+            raise ValueError("host_ids must contain one entry per message")
 
         ids = []
         with self._write_lock, self._conn:
@@ -573,7 +607,39 @@ class MessageStore:
                     ),
                 )
                 ids.append(cur.lastrowid)
+            known = [(i, *identity) for i, identity in zip(ids, host_ids or ()) if identity is not None]
+            if known:
+                self._conn.execute(
+                    f"""CREATE TABLE IF NOT EXISTS {MESSAGE_UID_TABLE} (
+                        store_id INTEGER PRIMARY KEY, uid TEXT NOT NULL, digest TEXT NOT NULL)"""
+                )
+                self._conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{MESSAGE_UID_TABLE}_uid ON {MESSAGE_UID_TABLE}(uid)"
+                )
+                self._conn.executemany(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
+
+    def store_ids_by_host_uid(self, session_id: str, uids: List[str]) -> dict[str, dict[str, int]]:
+        """``{uid: {digest: newest store_id}}`` for this session's surviving rows, oldest row first."""
+        found: dict[str, dict[str, int]] = {}
+        unique = list(dict.fromkeys(uids))
+        with self._write_lock:
+            if not unique or self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MESSAGE_UID_TABLE,)
+            ).fetchone() is None:
+                return found
+            for at in range(0, len(unique), 500):
+                chunk = unique[at:at + 500]
+                for uid, digest, store_id in self._conn.execute(
+                    f"SELECT u.uid, u.digest, u.store_id FROM {MESSAGE_UID_TABLE} u "
+                    f"JOIN messages m ON m.store_id = u.store_id "
+                    f"WHERE m.session_id = ? AND u.uid IN ({','.join('?' * len(chunk))}) ORDER BY u.store_id",
+                    (session_id, *chunk),
+                ):
+                    held = found.setdefault(str(uid), {})
+                    held.pop(str(digest), None)  # keep the newest row last
+                    held[str(digest)] = int(store_id)
+        return found
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

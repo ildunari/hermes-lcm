@@ -156,7 +156,7 @@ from .sqlite_util import (
     _is_sqlite_locked_error,
     _temporary_sqlite_busy_timeout,
 )
-from .store import MessageStore, _normalize_observed_at
+from .store import MessageStore, _normalize_observed_at, host_message_identity
 from .oversized_turn import host_messages_tokens
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
@@ -6214,6 +6214,22 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 kept.append((absolute_idx, store_msg))
             messages_to_store_with_index = kept
 
+        # The cursor is inferred from text and can stop early on a resume. A
+        # row is skipped past it only when this session already stored that very
+        # host message with the same content. Repeats carry their own ID.
+        # With redaction on, the digest covers the redacted text that is stored.
+        redacting = self._config.sensitive_patterns_enabled
+        host_ids = {idx: host_message_identity(msg if redacting else messages[idx])
+                    for idx, msg in messages_to_store_with_index}
+        stored_ids = self._store.store_ids_by_host_uid(
+            self._session_id, [identity[0] for identity in host_ids.values() if identity is not None]
+        )
+        if stored_ids:
+            messages_to_store_with_index = [
+                (idx, msg) for idx, msg in messages_to_store_with_index
+                if (identity := host_ids[idx]) is None or identity[1] not in stored_ids.get(identity[0], ())
+            ]
+
         if not messages_to_store_with_index:
             self._ingest_cursor = n
             self._compression_boundary_ingest_pending = False
@@ -6283,6 +6299,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             estimates,
             source=self._session_platform,
             conversation_id=conversation_id,
+            host_ids=[host_ids[idx] for idx, _msg in messages_to_store_with_index],
         )
         # Stored user payloads may be externalized, but an already-sent user
         # prefix must stay byte-stable when a later turn arrives. Only pressure
