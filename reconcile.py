@@ -1833,17 +1833,22 @@ class ReconcileMixin:
                 named[at] = identity
         recorded = self._store.recorded_host_uids(self._session_id, [uid for uid, _digest in named.values()])
         first = next((at for at, (uid, _digest) in named.items() if uid in recorded), start)
+        # Messages before the first recorded one are excused only when the rows
+        # stored just before it have no IDs either, so they can be those rows.
+        older = sum(at < first and not self._is_replayed_context_scaffold_message(replay_messages[at]) for at in named)
+        if older and not self._store.rows_before_lack_host_ids(self._session_id, named[first][0], older):
+            first = start
         for at, (uid, digest) in named.items():
+            scaffold = self._is_replayed_context_scaffold_message(replay_messages[at])
             digests = recorded.get(uid)
             if digests is None:
-                # Before the first recorded message a row may only predate the
-                # IDs, unless the text match passed it as a scaffold, not a row.
-                if at >= first or self._is_replayed_context_scaffold_message(replay_messages[at]):
+                # The text match passes a scaffold without finding a row for it.
+                if at >= first or scaffold:
                     return at
-            elif messages[at].get("role") == "user" and digest and not digests & {"", digest}:
+            elif (scaffold or messages[at].get("role") == "user") and digest and not digests & {"", digest}:
                 shown = host_message_identity(messages[at], redacted=replay_messages[at])
                 if shown is None or shown[1] not in digests:
-                    return at  # the request was edited after it was stored
+                    return at  # changed after it was stored
         return cursor
 
     def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
@@ -1871,7 +1876,7 @@ class ReconcileMixin:
                 break
             if (row["identity"] is None or row["identity"][1][:1] in ("", "~") or row["identity"] != identities[at - 1]
                     or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
-                    or not self._stored_payloads_verified(row)
+                    or not self._stored_payloads_verified(row, messages[at - 1])
                     # Compaction finds a message's row by this; without it a leaf would omit the message.
                     or self._message_replay_identity(replay_messages[at - 1])
                     != self._message_replay_identity(row, stored_row=True)):
@@ -1879,12 +1884,19 @@ class ReconcileMixin:
             at -= 1
         return end if at <= floor else cursor
 
-    def _stored_payloads_verified(self, row: Dict[str, Any]) -> bool:
-        """False when a stored row points at a payload file that is gone or damaged."""
+    def _stored_payloads_verified(self, row: Dict[str, Any], msg: Dict[str, Any]) -> bool:
+        """False when a stored row points at a payload file that is gone or damaged.
+
+        A reference ``msg`` itself contains is quoted text, not where LCM put its content.
+        """
+        def refs(item: Dict[str, Any]) -> set[str]:
+            texts = (normalize_content_value(item.get("content")) or "", json.dumps(item.get("tool_calls") or ""))
+            return {ref for text in texts for ref in extract_all_externalized_payload_refs(text)}
+
         return all(
             verified_replay_payload(
                 ref, role=row["role"], session_id=self._session_id, config=self._config, hermes_home=self._hermes_home)
-            for text in (row["content"] or "", json.dumps(row["tool_calls"] or "")) for ref in extract_all_externalized_payload_refs(text)
+            for ref in refs(row) - refs(msg)
         )
 
     def _reconcile_ingest_cursor_from_store(

@@ -17,7 +17,7 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import message_patterns
+from hermes_lcm import command, message_patterns, tools
 from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
@@ -369,6 +369,77 @@ def test_a_reply_quoting_a_quarantine_placeholder_is_not_passed(tmp_path):
         assert _check(engine, [*messages, quote], 5) == 4
         original = dict(quote, content="loop loop")
         assert _check(engine, [*messages, original], 5, [*messages, quote]) == 5
+    finally:
+        engine.shutdown()
+
+
+def test_a_retried_exchange_is_kept_when_every_row_has_an_id(tmp_path):
+    """No rule or redaction needed: only rows without IDs excuse an unknown message."""
+    cfg = _config(tmp_path)
+    first = [{"role": "user", "content": "Say OK", "timestamp": LIVE}, {"role": "assistant", "content": "OK"}]
+    rest = _ids([{"role": "user", "content": "Continue", "timestamp": LIVE + 90}, {"role": "assistant", "content": "Done"}], prefix="r")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*_ids(first), *rest])
+        retried = [*_ids(first, prefix="again"), *rest]
+        assert _check(engine, [*_ids(first), *rest], 4) == 4
+        assert _check(engine, retried, 4) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_shortened_result_passed_as_a_scaffold_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _turn(1)
+    turn[2]["content"] = "[Current user objective preserved from compacted history] long output"
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(turn)
+        assert _check(engine, turn, 4) == 4
+        short = [*turn[:2], dict(turn[2], content=turn[2]["content"][:-6] + "[truncated]"), turn[3]]
+        assert _check(engine, short, 4) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_a_reply_quoting_a_payload_marker_does_not_repeat_the_window(tmp_path):
+    quote = {"role": "assistant", "message_uid": "q",
+             "content": "It said [Externalized payload: kind=raw_payload; role=user; chars=9; bytes=9; ref=old.json]"}
+    _settles(_config(tmp_path), tmp_path, [_summary(), quote])
+
+
+def test_a_late_session_end_records_a_redacted_digest(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        ask = {"role": "user", "content": "First wording", "message_uid": "ask"}
+        engine._append_off_current_session_end_suffix(SID, [ask], source="cli", conversation_id=CHAT)
+        assert _check(engine, [ask], 1) == 1
+        assert _check(engine, [dict(ask, content="Second wording")], 1) == 0
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("check", ["doctor", "doctor repair", "tool"])
+def test_doctor_checks_wait_for_a_running_append(tmp_path, monkeypatch, check):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    held = []
+    lock = engine._store._write_lock
+
+    def probe(conn, spec):
+        if conn is engine._store._conn:
+            held.append(lock._is_owned())
+        return {"status": "pass", "detail": "ok"}
+
+    monkeypatch.setattr(command, "check_external_content_fts_integrity", probe)
+    monkeypatch.setattr(tools, "check_external_content_fts_integrity", probe)
+    try:
+        if check == "tool":
+            tools.lcm_doctor({}, engine=engine)
+        else:
+            command.handle_lcm_command(check, engine)
+        assert held and all(held)
     finally:
         engine.shutdown()
 

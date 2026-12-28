@@ -4059,7 +4059,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             [count_message_tokens(msg) for msg in protected_messages],
             source=source,
             conversation_id=conversation_id,
-            host_ids=[host_message_identity(msg, comparable=not self._config.sensitive_patterns_enabled) for msg in kept],
+            host_ids=[
+                host_message_identity(
+                    msg,
+                    redacted=self._redact_active_replay_messages([msg])[0]
+                    if self._config.sensitive_patterns_enabled and isinstance(msg, dict) else None,
+                )
+                for msg in kept
+            ],
         )
 
     # Older hosts declare None and discard the hook's return value.

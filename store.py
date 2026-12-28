@@ -10,6 +10,7 @@ row identity (`store_id`) for DAG/source lookup.
 
 
 import json
+from contextlib import nullcontext
 import logging
 import math
 import os
@@ -150,6 +151,14 @@ def _normalize_conversation_id_value(conversation_id: str | None) -> str:
 # Which host message each row was stored from. A side table, so older builds
 # keep opening the database.
 MESSAGE_UID_TABLE = "lcm_message_uid"
+
+
+def store_connection_lock(engine):
+    """Hold this around any savepoint or transaction on the store's shared connection.
+
+    Without it a rollback there can undo half of a running append.
+    """
+    return getattr(engine._store, "_write_lock", None) or nullcontext()
 
 
 def _normalize_observed_at(value: Any) -> float | None:
@@ -617,6 +626,18 @@ class MessageStore:
                 ):
                     found.setdefault(uid, set()).add(digest)
         return found
+
+    def rows_before_lack_host_ids(self, session_id: str, uid: str, count: int) -> bool:
+        """True when the ``count`` rows stored just before ``uid``'s first row all have no recorded ID."""
+        with self._write_lock:
+            rows = self._conn.execute(
+                f"SELECT u.uid FROM messages m LEFT JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
+                f"WHERE m.session_id = ? AND m.store_id < (SELECT MIN(f.store_id) FROM {MESSAGE_UID_TABLE} f "
+                "CROSS JOIN messages n ON n.store_id = f.store_id WHERE f.uid = ? AND n.session_id = ?) "
+                "ORDER BY m.store_id DESC LIMIT ?",
+                (session_id, uid, session_id, count),
+            ).fetchall()
+        return len(rows) == count and all(row[0] is None for row in rows)
 
     def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
         """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
