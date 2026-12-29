@@ -1,0 +1,673 @@
+"""A resume never stores a host message twice, and never skips one it has not stored.
+
+Shapes taken from two real chats. Hermes compacted Buffy's chat itself
+(``/compress``), so the replay opened with a host summary LCM did not know.
+Quickfire's chat held a request the host had annotated for the model and saved
+without the note. In both, matching by text stopped early and every resume
+stored the rest of the window again.
+
+Hermes gives each message a random ``message_uid`` and keeps it across restarts
+and compactions. LCM records it with a digest of the content. On a resume it
+moves the cursor only over an unbroken run of messages that equals the newest
+stored rows one for one. An affected chat repeats its window once, then never.
+"""
+
+import threading
+from copy import deepcopy
+
+import pytest
+
+from hermes_lcm import command, message_patterns, tools
+from hermes_lcm.command import _delete_clean_candidates_atomically
+from hermes_lcm.db_bootstrap import classify_version_mismatch
+from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
+from hermes_lcm.reconcile import host_message_identity
+from hermes_lcm.store import MESSAGE_UID_TABLE
+
+from .test_lcm_core import _FakeTimeoutRegexEngine
+from .test_resume_replay_dedupe import BASE, CHAT, SID, _config, _engine, _expected, _host_view, _resume, _stored, _tool_turn
+
+LIVE = BASE + 0.25
+SUMMARY = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\n\nWork so far.\n\n"
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+
+
+def _ids(messages, prefix="m"):
+    """The same messages, each with a host ID of its own."""
+    return [dict(m, message_uid=f"{prefix}{i}") for i, m in enumerate(deepcopy(messages))]
+
+
+def _check(engine, messages, cursor, view=None):
+    return engine._check_cursor_by_host_ids(
+        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages))
+
+
+def _turn(k):
+    return _ids(_tool_turn(k, user=f"Request {k}", stamp=LIVE + 100 * k), prefix=f"t{k}-")
+
+
+def _chat(tmp_path, turns=8):
+    """A chat ingested live. Returns (config, messages)."""
+    cfg = _config(tmp_path)
+    messages = [m for k in range(1, turns + 1) for m in _turn(k)]
+    _resume(cfg, tmp_path, messages)
+    return cfg, messages
+
+
+def _summary(**extra):
+    return {"role": "user", "content": SUMMARY, "timestamp": LIVE + 400, "message_uid": "summary",
+            "_compressed_summary": True, **extra}
+
+
+@pytest.fixture
+def ignore_rules(monkeypatch):
+    """Ignore rules need the optional ``regex`` package; without it they are off."""
+    monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+
+
+def _settles(cfg, tmp_path, window):
+    """One resume may repeat rows; every later one adds exactly the new turn."""
+    before = _stored(cfg, tmp_path)
+    stored = _resume(cfg, tmp_path, window)
+    assert stored[:len(before)] == before
+    for k in range(20, 25):
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
+
+
+def test_resumes_after_a_host_compaction(tmp_path):
+    cfg, messages = _chat(tmp_path)
+    _settles(cfg, tmp_path, [_summary(), *_host_view(messages[-12:])])
+
+
+def test_resumes_after_messages_the_host_saved_differently(tmp_path):
+    """An image or a note leaves the live row and the replayed row with different content."""
+    cfg = _config(tmp_path)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    replay = deepcopy(live)
+    live[4]["content"] += "\n\n[Check these results against your last answer.]"
+    live[8]["content"] = [{"type": "text", "text": "Request 3"},
+                          {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+    replay[8]["content"] = "Request 3\n[screenshot]\n<context>added by the host</context>"
+    _resume(cfg, tmp_path, live)
+    _settles(cfg, tmp_path, _host_view(replay))
+
+
+def test_a_live_image_and_its_saved_text_are_different_content():
+    """Compaction cannot map the saved text to the image row, so the text is stored too."""
+    parts = [{"type": "text", "text": "Shot"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+    live = {"role": "user", "message_uid": "a", "content": parts}
+    assert host_message_identity(live) != host_message_identity(dict(live, content="Shot\n[screenshot]"))
+
+
+@pytest.mark.parametrize("last", ["Continue", "password=hunter2aaaa"], ids=["plain", "redacted"])
+def test_a_retried_request_is_kept_when_the_store_holds_no_duplicates(tmp_path, last):
+    """The redacted case turns redaction on after the first resume."""
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Ready"},
+                 {"role": "user", "content": last, "timestamp": LIVE + 10}])
+    _resume(cfg, tmp_path, chat[:1])
+    engine = _engine(cfg, tmp_path)
+    engine.ingest(_host_view(chat[:1]))
+    engine.shutdown()
+    if last != "Continue":
+        cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+        engine = _engine(cfg, tmp_path)
+        engine.ingest(_host_view(chat[:1]))
+    else:
+        engine = _engine(cfg, tmp_path)
+        engine.ingest(_host_view(chat[:1]))
+    engine.ingest(_host_view(chat))
+    engine.shutdown()
+    before = _stored(cfg, tmp_path)
+    retry = dict(chat[2], message_uid="retry", timestamp=LIVE + 90)
+    after = _resume(cfg, tmp_path, [*_host_view(chat[:2]), retry])
+    assert after[:len(before)] == before and len(after) > len(before)
+    assert after[-1] == before[-1]  # the same text, stored again
+
+
+def test_the_check_never_steps_back_into_the_summary_scaffold(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    scaffold = {"role": "user", "message_uid": "s", "content": "[Current user objective preserved from compacted history]\nGo"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        new = {"role": "user", "content": "new", "message_uid": "n"}
+        assert _check(engine, [scaffold, new], 1) == 1
+        assert _check(engine, [scaffold, new], 2) == 1
+    finally:
+        engine.shutdown()
+
+
+def test_a_quarantined_reply_that_opens_like_a_scaffold_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    scaffold = {"role": "user", "content": "[Current user objective preserved from compacted history]\nGo"}
+    loop = {"role": "assistant", "message_uid": "loop", "content": scaffold["content"] * 50}
+    view = [scaffold, {"role": "assistant", "content": "[quarantined]"}, *messages]
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [scaffold, loop, *messages], 1, view) == 1
+        assert _check(engine, [scaffold, *messages], 1) == 5
+    finally:
+        engine.shutdown()
+
+
+def test_undo_then_the_same_request_again_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Ready"},
+                 {"role": "user", "content": "Continue", "timestamp": LIVE + 10}])
+    _resume(cfg, tmp_path, chat)
+    before = _resume(cfg, tmp_path, _host_view(chat[:2]))
+    again = dict(chat[2], message_uid="again", timestamp=LIVE + 90)
+    assert _resume(cfg, tmp_path, [*_host_view(chat[:2]), again]) == before + _expected([again])
+
+
+@pytest.mark.parametrize("damage", ["none", "missing", "truncated", "other-json"])
+def test_rows_whose_payload_file_is_unusable_do_not_count(tmp_path, damage):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    messages = _turn(1)
+    _resume(cfg, tmp_path, messages)
+    engine = _engine(cfg, tmp_path)
+    try:
+        stored = engine._store.get_session_messages(SID)
+        refs = [ref for row in stored for ref in extract_all_externalized_payload_refs(row["content"] or "")]
+        files = [f for f in tmp_path.rglob("*.json") if f.name in refs]
+        assert files
+        for file in files:
+            if damage == "missing":
+                file.unlink()
+            elif damage != "none":
+                file.write_text(file.read_text()[:60] if damage == "truncated" else "{}")
+        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 0)
+    finally:
+        engine.shutdown()
+
+
+def test_the_cursor_never_jumps_a_gap(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=3)
+    engine = _engine(cfg, tmp_path)
+    try:
+        gap = [*messages[:5], {"role": "user", "content": "new", "message_uid": "n"}, *messages[5:]]
+        assert _check(engine, gap, 2) == 2
+        assert _check(engine, gap, 6) == 5  # the text match had passed the new message
+        assert _check(engine, messages[:-1], 1) == 1  # the store ends with a row the replay lacks
+    finally:
+        engine.shutdown()
+
+
+def test_chat_stored_before_ids_were_recorded_repeats_at_most_once(tmp_path):
+    cfg = _config(tmp_path)
+    messages = [m for k in range(1, 9) for m in _turn(k)]
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, deepcopy(messages), conversation_id=CHAT, source="desktop")
+    engine.shutdown()
+    window = [_summary(), *_host_view(messages[-12:])]
+    stored = _resume(cfg, tmp_path, window)
+    for k in range(20, 23):
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
+
+
+# -- nothing new is ever skipped ----------------------------------------------
+
+def _added(tmp_path, stored, replay):
+    cfg = _config(tmp_path)
+    before = _resume(cfg, tmp_path, stored)
+    after = _resume(cfg, tmp_path, [_summary(), *replay])
+    assert after[:len(before)] == before
+    return after[len(before):]
+
+
+@pytest.mark.parametrize("part", [slice(0, 4), slice(1, 3), slice(3, 4), slice(0, 1), slice(1, 2)],
+                         ids=["whole-turn", "tool-pair", "reply", "request", "unfinished-call"])
+def test_an_identical_message_with_its_own_id_is_kept(tmp_path, part):
+    """Same text, time and call IDs: only the host ID says it happened again."""
+    turn = _turn(1)
+    again = [dict(m, message_uid=f"new-{m['message_uid']}") for m in turn[part]]
+    assert _added(tmp_path, turn, [*turn, *again])[-len(again):] == _expected(again)
+
+
+@pytest.mark.parametrize("change", [
+    {"content": "Request 1, edited"}, {"content": "Request 1\n[screenshot]"}, {"content": SUMMARY + "\n\nRequest 1"},
+], ids=["edit", "image", "folded-into-summary"])
+def test_changed_content_under_the_same_id_is_kept(tmp_path, change):
+    turn = _turn(1)
+    changed = dict(turn[0], **change)
+    assert _expected([changed])[0] in _added(tmp_path, turn, [changed, *turn[1:]])
+
+
+@pytest.mark.parametrize("uid", [None, "", 7, ["m0"], "\ud800"], ids=["none", "empty", "number", "list", "surrogate"])
+def test_a_message_without_a_usable_id_is_kept(tmp_path, uid):
+    turn = _turn(1)
+    unknown = [dict(m, message_uid=uid) for m in turn]
+    assert _added(tmp_path, unknown, unknown)[-4:] == _expected(turn)
+
+
+def test_a_second_send_merged_into_the_same_request_is_kept(tmp_path):
+    turn = _turn(1)
+    first = dict(turn[0], content="A\n\nB", _absorbed_message_uids=["b1"])
+    second = dict(first, _absorbed_message_uids=["b2"])
+    assert _expected([second])[0] in _added(tmp_path, [first, *turn[1:]], [second, *turn[1:]])
+
+
+def test_different_secrets_that_redact_to_the_same_text_are_both_kept(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    turn = _turn(1)
+    before = _resume(cfg, tmp_path, [dict(turn[0], content="password=hunter2aaaa"), *turn[1:]])
+    after = _resume(cfg, tmp_path, [_summary(), dict(turn[0], content="password=hunter2bbbb"), *turn[1:]])
+    assert "hunter2" not in str(after)
+    assert len([k for k in after if k[0] == "user" and "password" in k[3].lower()]) == 2, (before, after)
+
+
+def test_an_edit_is_not_dropped_through_its_old_ignored_text(tmp_path, ignore_rules):
+    turn = _turn(1)
+    _resume(_config(tmp_path), tmp_path, [dict(turn[0], content="heartbeat ping"), *turn[1:]])
+    cfg = _config(tmp_path, ignore_message_patterns=["^heartbeat"])
+    edited = dict(turn[0], content="A real question")
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [_summary(), edited, *turn[1:]])
+
+
+def test_a_file_backed_result_proves_nothing_about_its_content():
+    marker = ("<persisted-output>\nThis tool result was too large (1,082 characters, 1.0 KB).\n"
+              "Full output saved to: /tmp/x/call.txt\nPreview (first 5 chars):\nabcde\n...\n</persisted-output>")
+    assert host_message_identity({"role": "tool", "message_uid": "a", "tool_call_id": "x", "content": marker}) == ("a", "")
+
+
+def test_another_session_or_chat_does_not_count(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=2)
+    engine = _engine(cfg, tmp_path)
+    try:
+        for attribute in ("_session_id", "_conversation_id"):
+            kept = getattr(engine, attribute)
+            setattr(engine, attribute, "other")
+            assert _check(engine, messages, 0) == 0
+            setattr(engine, attribute, kept)
+        assert _check(engine, messages, 0) == len(messages)
+    finally:
+        engine.shutdown()
+
+
+def test_a_deleted_row_is_stored_again(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=3)
+    engine = _engine(cfg, tmp_path)
+    engine._store._conn.execute("DELETE FROM messages WHERE content = 'Request 2'")
+    engine._store._conn.commit()
+    engine.shutdown()
+    after = _resume(cfg, tmp_path, [_summary(), *_host_view(messages)])
+    assert _expected(messages[4:5])[0] in after
+
+
+def test_resending_one_part_of_a_merged_request_is_kept(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    merged = {"role": "user", "content": "Do the job\n\nGo", "message_uid": "job", "_absorbed_message_uids": ["go"]}
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, merged])
+        assert _check(engine, [*messages, merged], 5) == 5
+        assert _check(engine, [*messages, dict(merged, _absorbed_message_uids=["go again"])], 5) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_a_message_once_ignored_is_stored_when_the_rule_is_gone(tmp_path, ignore_rules):
+    """Its text opens like LCM's own scaffold, so the text match passes it."""
+    quote = {"role": "user", "content": "[Current user objective preserved from compacted history] what is this?",
+             "message_uid": "quote", "timestamp": LIVE + 500}
+    done = {"role": "assistant", "content": "Done", "message_uid": "done"}
+    chat = [*_turn(1), quote, done]
+    ignoring = _config(tmp_path, ignore_message_patterns=["what is this"])
+    _resume(ignoring, tmp_path, chat)
+    stored = _resume(ignoring, tmp_path, chat)
+    assert len(stored) == 5  # a rule still in force causes no repeats
+    engine = _engine(_config(tmp_path), tmp_path)
+    try:
+        assert _check(engine, chat, 6) == 4
+    finally:
+        engine.shutdown()
+    after = _resume(_config(tmp_path), tmp_path, chat)
+    assert _expected([quote])[0] in after
+    assert _resume(_config(tmp_path), tmp_path, chat) == after
+
+
+def test_an_edited_request_under_a_recorded_id_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    edit = {"role": "user", "content": "First wording", "message_uid": "edit"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, edit])
+        assert _check(engine, [*messages, edit], 5) == 5
+        assert _check(engine, [*messages, dict(edit, content="Second wording")], 5) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_a_healthy_chat_from_an_older_build_does_not_repeat(tmp_path):
+    """The first resume trusts the text match and records the IDs it passed."""
+    cfg = _config(tmp_path)
+    old = [m for k in range(1, 4) for m in _turn(k)]
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, deepcopy(old), conversation_id=CHAT, source="desktop")
+    engine.shutdown()
+    before = _stored(cfg, tmp_path)
+    assert _resume(cfg, tmp_path, old) == before
+    window = [*old, *_turn(4)]
+    after = _resume(cfg, tmp_path, window)
+    assert after == before + _expected(_turn(4))
+    assert _resume(cfg, tmp_path, window) == after
+    engine = _engine(cfg, tmp_path)
+    try:
+        retried = [*old[:-1], dict(old[-1], message_uid="again"), *_turn(4)]
+        assert _check(engine, retried, len(retried)) == len(old) - 1
+        quote = {"role": "user", "content": "[Current user objective preserved from compacted history] why?", "message_uid": "q"}
+        assert _check(engine, [*old, quote, *_turn(4)], len(window) + 1) == len(old)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("at", [1, 3], ids=["between", "last"])
+def test_a_row_without_an_id_does_not_hide_a_retry(tmp_path, at):
+    cfg = _config(tmp_path)
+    chat = _ids([{"role": "user", "content": "Say OK", "timestamp": LIVE}, {"role": "assistant", "content": "OK"},
+                 {"role": "user", "content": "Continue", "timestamp": LIVE + 90}, {"role": "assistant", "content": "Done"}])
+    chat[at].pop("message_uid")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(chat)
+        assert _check(engine, chat, 4) == 4
+        assert _check(engine, [dict(chat[0], message_uid="again"), *chat[1:]], 4) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_changed_reply_under_its_id_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*messages[:3], dict(messages[3], content="Another reply")], 4) == 3
+        shorter = [*messages[:2], dict(messages[2], content="[shortened]"), messages[3]]
+        assert _check(engine, shorter, 4) == 4  # the host shortens tool results itself
+    finally:
+        engine.shutdown()
+
+
+def _grows_by_new_turns_only(cfg, tmp_path, window, settle=1):
+    """After ``settle`` resumes, each later one adds exactly its new turn."""
+    for k in range(30, 30 + settle):
+        window = window + _host_view(_turn(k))
+        stored = _resume(cfg, tmp_path, window)
+    for k in range(40, 44):
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
+
+
+def test_a_reply_stripped_of_its_reasoning_is_no_edit(tmp_path):
+    cfg = _config(tmp_path)
+    turns = [m for k in range(1, 4) for m in _turn(k)]
+    shown = deepcopy(turns)
+    turns[-1]["content"] = "<think>Let me see.</think>" + turns[-1]["content"]
+    before = _resume(cfg, tmp_path, turns)
+    assert _resume(cfg, tmp_path, _host_view(shown)) == before
+    _grows_by_new_turns_only(cfg, tmp_path, _host_view(shown))
+
+
+@pytest.mark.parametrize("case", ["row without an ID", "file marker", "redaction"])
+def test_a_plain_chat_settles_after_a_retry(tmp_path, case):
+    """The step back stores the retry; the forward step must then get past every row."""
+    redaction = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]) if case == "redaction" else {}
+    cfg = _config(tmp_path, **redaction)
+    chat = _ids([{"role": "user", "content": "Start", "timestamp": LIVE}, {"role": "assistant", "content": "Hi"},
+                 {"role": "user", "content": "password=hunter2aaaa", "timestamp": LIVE + 10}, {"role": "assistant", "content": "Done"}])
+    if case == "row without an ID":
+        chat[0].pop("message_uid")
+    if case == "file marker":
+        chat[0]["content"] = "<persisted-output>\nOutput too large (9 chars). Full output saved to: /tmp/x\n</persisted-output>"
+    _resume(cfg, tmp_path, chat)
+    window = [*chat[:2], dict(chat[2], message_uid="again"), chat[3]]
+    counts = []
+    for k in range(6):
+        counts.append(len(_resume(cfg, tmp_path, window)))
+        window = [*window, {"role": "user", "content": f"Ask {k}", "message_uid": f"p{k}", "timestamp": LIVE + 100 + k},
+                  {"role": "assistant", "content": f"Answer {k}", "message_uid": f"q{k}"}]
+    assert counts[0] > 4  # the retry is stored
+    assert [b - a for a, b in zip(counts[2:], counts[3:])] == [2, 2, 2]
+
+
+def test_ids_of_another_chat_in_the_session_do_not_block_adoption(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert engine._store.chat_has_host_ids(SID, CHAT)
+        assert not engine._store.chat_has_host_ids(SID, "other")
+    finally:
+        engine.shutdown()
+
+
+def test_a_store_commit_waits_for_a_running_append(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    done = threading.Event()
+    worker = threading.Thread(target=lambda: (engine._store.commit(), done.set()))
+    try:
+        with engine._store._write_lock:
+            worker.start()
+            assert not done.wait(0.2)
+        assert done.wait(5)
+    finally:
+        worker.join(5)
+        engine.shutdown()
+
+
+def test_a_reply_quoting_a_quarantine_placeholder_is_not_passed(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    text = ("[LCM active replay placeholder: assistant output quarantined; kind=quarantined_assistant_output; reason=loop; "
+            "scope=ignored_message_pattern; field=content; chars=9; bytes=9; sha256=0123456789abcdef]")
+    quote = {"role": "assistant", "content": text, "message_uid": "q"}
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*messages, quote], 5) == 4
+        original = dict(quote, content="loop loop")
+        assert _check(engine, [*messages, original], 5, [*messages, quote]) == 5
+    finally:
+        engine.shutdown()
+
+
+def test_a_retried_exchange_is_kept_when_every_row_has_an_id(tmp_path):
+    """No rule or redaction needed: an unknown ID is a new message."""
+    cfg = _config(tmp_path)
+    first = [{"role": "user", "content": "Say OK", "timestamp": LIVE}, {"role": "assistant", "content": "OK"}]
+    rest = _ids([{"role": "user", "content": "Continue", "timestamp": LIVE + 90}, {"role": "assistant", "content": "Done"}], prefix="r")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*_ids(first), *rest])
+        retried = [*_ids(first, prefix="again"), *rest]
+        assert _check(engine, [*_ids(first), *rest], 4) == 4
+        assert _check(engine, retried, 4) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_shortened_result_passed_as_a_scaffold_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _turn(1)
+    turn[2]["content"] = "[Current user objective preserved from compacted history] long output"
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(turn)
+        assert _check(engine, turn, 4) == 4
+        short = [*turn[:2], dict(turn[2], content=turn[2]["content"][:-6] + "[truncated]"), turn[3]]
+        assert _check(engine, short, 4) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_a_reply_quoting_a_payload_marker_does_not_repeat_the_window(tmp_path):
+    quote = {"role": "assistant", "message_uid": "q",
+             "content": "It said [Externalized payload: kind=raw_payload; role=user; chars=9; bytes=9; ref=old.json]"}
+    _settles(_config(tmp_path), tmp_path, [_summary(), quote])
+
+
+def test_a_late_session_end_records_a_redacted_digest(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        ask = {"role": "user", "content": "First wording", "message_uid": "ask"}
+        engine._append_off_current_session_end_suffix(SID, [ask], source="cli", conversation_id=CHAT)
+        assert _check(engine, [ask], 1) == 1
+        assert _check(engine, [dict(ask, content="Second wording")], 1) == 0
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("check", ["doctor", "doctor repair", "tool"])
+def test_doctor_checks_wait_for_a_running_append(tmp_path, monkeypatch, check):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    held = []
+    lock = engine._store._write_lock
+
+    def probe(conn, spec):
+        if conn is engine._store._conn:
+            held.append(lock._is_owned())
+        return {"status": "pass", "detail": "ok"}
+
+    monkeypatch.setattr(command, "check_external_content_fts_integrity", probe)
+    monkeypatch.setattr(tools, "check_external_content_fts_integrity", probe)
+    try:
+        if check == "tool":
+            tools.lcm_doctor({}, engine=engine)
+        else:
+            command.handle_lcm_command(check, engine)
+        assert held and all(held)
+    finally:
+        engine.shutdown()
+
+
+def test_operator_cleanup_waits_for_a_running_append(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    done = threading.Event()
+
+    def clean():
+        _delete_clean_candidates_atomically(engine, {"unrelated"})
+        done.set()
+
+    worker = threading.Thread(target=clean)
+    try:
+        with engine._store._write_lock:
+            worker.start()
+            assert not done.wait(0.2)
+        assert done.wait(5)
+    finally:
+        worker.join(5)
+        engine.shutdown()
+
+
+def test_a_row_compaction_could_not_find_is_stored_again(tmp_path):
+    """For example a reply stored inline whose view is now a quarantine placeholder."""
+    cfg, messages = _chat(tmp_path, turns=1)
+    view = deepcopy(messages)
+    view[1]["content"] = "[quarantined]"
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, messages, 0) == 4
+        assert _check(engine, messages, 0, view) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_operator_cleanup_removes_the_ids_with_the_rows(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._session_id = "another"  # the bound session is never cleaned
+        assert _delete_clean_candidates_atomically(engine, {SID})["messages_deleted"] == 4
+        assert engine._store._conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 0
+    finally:
+        engine.shutdown()
+
+
+def test_the_forward_step_does_not_pass_a_row_stored_before_redaction(tmp_path):
+    """Compaction maps from the redacted view, which that row does not match."""
+    turn = _turn(1)
+    turn[0]["content"] = "password=hunter2aaaa"
+    _resume(_config(tmp_path), tmp_path, turn)
+    engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
+    try:
+        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_deep_rewind_keeps_a_verified_turn(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([*messages, *_ids([{"role": "assistant", "content": f"r{k}"} for k in range(600)], prefix="r")])
+        assert _check(engine, messages, 4) == 4
+    finally:
+        engine.shutdown()
+
+
+def test_deleting_a_session_removes_its_ids(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._store.delete_session_messages(SID)
+        assert engine._store._conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_leftover_id_does_not_block_the_next_rows(tmp_path):
+    """A rollback on the shared connection can leave an ID whose row number is used again."""
+    cfg, messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._store._conn.execute(f"INSERT INTO {MESSAGE_UID_TABLE} VALUES (5, 'ghost', 'x')")
+        engine._store._conn.commit()
+        engine.ingest([*messages, *_turn(2)])
+        assert engine._store.get_session_count(SID) == 8
+        assert "ghost" not in engine._store.recorded_host_uids(SID, CHAT, ["ghost"])
+    finally:
+        engine.shutdown()
+
+
+def test_an_edit_of_a_request_stored_with_redaction_is_not_passed(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    turn = _turn(1)
+    ask = {"role": "user", "content": "First wording", "message_uid": "ask"}
+    _resume(cfg, tmp_path, [*turn, ask])
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [*turn, ask], 5) == 5
+        assert _check(engine, [*turn, dict(ask, content="Second wording")], 5) == 4
+    finally:
+        engine.shutdown()
+
+
+# -- storage -------------------------------------------------------------------
+
+def test_the_side_table_does_not_make_the_database_look_newer(tmp_path):
+    cfg, _ = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        conn = engine._store._conn
+        assert conn.execute(f"SELECT COUNT(*) FROM {MESSAGE_UID_TABLE}").fetchone()[0] == 4
+        assert "newer" not in classify_version_mismatch(conn)
+    finally:
+        engine.shutdown()
+
+
+def test_identity_covers_what_was_said_and_not_the_clock():
+    msg = {"role": "assistant", "content": None, "message_uid": "a", "timestamp": 1.5,
+           "tool_calls": [{"id": "x", "function": {"name": "f", "arguments": "{}"}}]}
+    same = dict(msg, content="", timestamp=9.0, _db_persisted=True)
+    assert host_message_identity(msg) == host_message_identity(same)
+    for change in ({"content": "x"}, {"role": "user"}, {"tool_calls": None}, {"tool_call_id": "x"}, {"message_uid": "b"}):
+        assert host_message_identity(dict(msg, **change)) != host_message_identity(msg)
+    assert host_message_identity(dict(msg, content=object())) == ("a", "")
+    assert host_message_identity(dict(msg, content="\ud800"))

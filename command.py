@@ -54,7 +54,7 @@ from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
 from .rollup_store import RollupStore
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec
+from .store import ADOPTED_UID_TABLE, MESSAGE_UID_TABLE, build_message_fts_spec, store_connection_lock
 from .chunking import (
     VALID_CONTENT_POLICIES,
     chunk_message,
@@ -927,8 +927,9 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
     conn = engine._store.connection
     for label, spec in specs.items():
         try:
-            structural_needs_repair = external_content_fts_needs_repair(conn, spec)
-            integrity_check = check_external_content_fts_integrity(conn, spec)
+            with store_connection_lock(engine):
+                structural_needs_repair = external_content_fts_needs_repair(conn, spec)
+                integrity_check = check_external_content_fts_integrity(conn, spec)
             integrity_status = str(integrity_check.get("status") or "fail")
             needs_repair = structural_needs_repair or integrity_status == "fail"
             content_count = int(conn.execute(
@@ -1003,8 +1004,9 @@ def _doctor_repair_apply_text(engine) -> str:
 
     conn = engine._store.connection
     try:
-        messages_result = repair_external_content_fts(conn, build_message_fts_spec())
-        nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
+        with store_connection_lock(engine):
+            messages_result = repair_external_content_fts(conn, build_message_fts_spec())
+            nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1322,7 +1324,8 @@ def _doctor_text(engine) -> str:
 
     try:
         store_fts_count = int(store_conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0])
-        store_fts_integrity = check_external_content_fts_integrity(store_conn, build_message_fts_spec())
+        with store_connection_lock(engine):
+            store_fts_integrity = check_external_content_fts_integrity(store_conn, build_message_fts_spec())
         store_fts = _fts_text_status(store_fts_integrity)
         if store_fts == "fail":
             issues.append("messages_fts")
@@ -1856,6 +1859,12 @@ def _doctor_retention_text(engine) -> str:
 
 
 def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
+    """Delete cleanup candidates while no append can use the shared connection."""
+    with store_connection_lock(engine):
+        return _delete_clean_candidates_locked(engine, session_ids)
+
+
+def _delete_clean_candidates_locked(engine, session_ids: set[str]) -> dict[str, int]:
     """Delete cleanup candidates in one SQLite transaction.
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
@@ -1894,6 +1903,15 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
                 "WHERE scope.session_id = messages.session_id)"
             ).fetchall()
         ]
+        id_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if MESSAGE_UID_TABLE in id_tables:
+            conn.executemany(
+                f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id = ?", [(store_id,) for store_id in deleted_store_ids]
+            )
+        if ADOPTED_UID_TABLE in id_tables:
+            conn.execute(
+                f"DELETE FROM {ADOPTED_UID_TABLE} WHERE session_id IN (SELECT session_id FROM {scope_table})"
+            )
         msg_cur = conn.execute(
             f"DELETE FROM messages WHERE EXISTS ("
             f"SELECT 1 FROM {scope_table} AS scope "

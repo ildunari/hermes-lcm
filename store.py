@@ -10,6 +10,7 @@ row identity (`store_id`) for DAG/source lookup.
 
 
 import json
+from contextlib import nullcontext
 import logging
 import math
 import os
@@ -145,6 +146,21 @@ def _normalize_source_value(source: str | None) -> str:
 
 def _normalize_conversation_id_value(conversation_id: str | None) -> str:
     return (conversation_id or "").strip()
+
+
+# Which host message each row was stored from. A side table, so older builds
+# keep opening the database.
+MESSAGE_UID_TABLE = "lcm_message_uid"
+# Messages matched by text to rows from before the IDs were recorded.
+ADOPTED_UID_TABLE = "lcm_message_uid_adopted"
+
+
+def store_connection_lock(engine):
+    """Hold this around any savepoint or transaction on the store's shared connection.
+
+    Without it a rollback there can undo half of a running append.
+    """
+    return getattr(engine._store, "_write_lock", None) or nullcontext()
 
 
 def _normalize_observed_at(value: Any) -> float | None:
@@ -401,6 +417,7 @@ class MessageStore:
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
+        self._ensure_message_uid_table()
         self._conn.commit()
 
     def _ensure_source_column(self) -> None:
@@ -457,6 +474,22 @@ class MessageStore:
         )
         self._conn.execute(
             "UPDATE messages SET ingested_at = timestamp WHERE ingested_at IS NULL"
+        )
+
+    def _ensure_message_uid_table(self) -> None:
+        # Created at open, never during a turn: a schema change there makes
+        # other connections reload their FTS tables in the middle of a read.
+        self._conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {MESSAGE_UID_TABLE} (
+                store_id INTEGER PRIMARY KEY, uid TEXT NOT NULL, digest TEXT NOT NULL)"""
+        )
+        self._conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{MESSAGE_UID_TABLE}_uid ON {MESSAGE_UID_TABLE}(uid)"
+        )
+        self._conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {ADOPTED_UID_TABLE} (
+                session_id TEXT NOT NULL, conversation_id TEXT NOT NULL, uid TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY (session_id, conversation_id, uid))"""
         )
 
     # -- Write operations ---------------------------------------------------
@@ -529,8 +562,12 @@ class MessageStore:
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
                                 source: str = "",
-                                conversation_id: str = "") -> List[int]:
+                                conversation_id: str = "",
+                                host_ids: List[tuple[str, str] | None] | None = None) -> List[int]:
         """Persist messages that already passed ingest protection.
+
+        ``host_ids`` holds one ``host_message_identity`` (or None) per message,
+        written in the same transaction as the rows.
 
         This is an internal fast path for callers that need the protected form
         before storage, for example to update active replay with raw-payload
@@ -541,6 +578,8 @@ class MessageStore:
             token_estimates = [0] * len(messages)
         elif len(token_estimates) != len(messages):
             raise ValueError("token_estimates must contain one estimate per message")
+        if host_ids is not None and len(host_ids) != len(messages):
+            raise ValueError("host_ids must contain one entry per message")
 
         ids = []
         with self._write_lock, self._conn:
@@ -573,30 +612,93 @@ class MessageStore:
                     ),
                 )
                 ids.append(cur.lastrowid)
+            known = [(i, *identity) for i, identity in zip(ids, host_ids or ()) if identity is not None]
+            if known:
+                # REPLACE: a row ID can be reused after another user of this
+                # connection rolled back; a leftover ID must not block the row.
+                self._conn.executemany(f"INSERT OR REPLACE INTO {MESSAGE_UID_TABLE} VALUES (?, ?, ?)", known)
         return ids
+
+    def recorded_host_uids(self, session_id: str, conversation_id: str, uids: List[str]) -> Dict[str, set[str]]:
+        """Digests of those of ``uids`` this chat stored a surviving row for, or adopted."""
+        found: Dict[str, set[str]] = {}
+        conversation = _normalize_conversation_id_value(conversation_id)
+        with self._write_lock:
+            for at in range(0, len(uids), 500):
+                chunk = uids[at:at + 500]
+                marks = ",".join("?" * len(chunk))
+                # CROSS JOIN keeps SQLite on the uid index instead of walking the session.
+                for uid, digest in self._conn.execute(
+                    f"SELECT u.uid, u.digest FROM {MESSAGE_UID_TABLE} u CROSS JOIN messages m ON m.store_id = u.store_id "
+                    f"WHERE u.uid IN ({marks}) AND m.session_id = ? AND COALESCE(m.conversation_id, '') = ? "
+                    f"UNION ALL SELECT uid, digest FROM {ADOPTED_UID_TABLE} "
+                    f"WHERE uid IN ({marks}) AND session_id = ? AND conversation_id = ?",
+                    (*chunk, session_id, conversation, *chunk, session_id, conversation),
+                ):
+                    found.setdefault(uid, set()).add(digest)
+        return found
+
+    def chat_has_host_ids(self, session_id: str, conversation_id: str) -> bool:
+        """True once any row of this chat was stored, or adopted, with a host ID."""
+        chat = (session_id, _normalize_conversation_id_value(conversation_id))
+        with self._write_lock:
+            return bool(self._conn.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {ADOPTED_UID_TABLE} WHERE session_id = ? AND conversation_id = ?) OR EXISTS ("
+                f"SELECT 1 FROM messages m JOIN {MESSAGE_UID_TABLE} u ON u.store_id = m.store_id "
+                "WHERE m.session_id = ? AND COALESCE(m.conversation_id, '') = ?)",
+                (*chat, *chat),
+            ).fetchone()[0])
+
+    def adopt_host_ids(self, session_id: str, conversation_id: str, identities: List[tuple[str, str]]) -> None:
+        """Record messages whose rows were stored before IDs were."""
+        conversation = _normalize_conversation_id_value(conversation_id)
+        with self._write_lock, self._conn:
+            self._conn.executemany(
+                f"INSERT OR REPLACE INTO {ADOPTED_UID_TABLE} VALUES (?, ?, ?, ?)",
+                [(session_id, conversation, *identity) for identity in identities],
+            )
+
+    def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
+        """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
+        rows = self.get_session_tail(session_id, limit)[::-1]
+        if not rows:
+            return rows
+        with self._write_lock:
+            known = {row[0]: (row[1], row[2]) for row in self._conn.execute(
+                f"SELECT u.store_id, u.uid, u.digest FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
+                "WHERE m.session_id = ? AND u.store_id >= ?", (session_id, rows[-1]["store_id"]))}
+        for row in rows:
+            row["identity"] = known.get(row["store_id"])
+        return rows
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
-        with self._write_lock:
+        with self._write_lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE messages SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
             )
-            self._conn.commit()
+            self._conn.execute(
+                f"UPDATE OR REPLACE {ADOPTED_UID_TABLE} SET session_id = ? WHERE session_id = ?",
+                (new_session_id, old_session_id),
+            )
             return cur.rowcount if cur.rowcount is not None else 0
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self._write_lock:
+        with self._write_lock, self._conn:
+            self._conn.execute(
+                f"DELETE FROM {MESSAGE_UID_TABLE} WHERE store_id IN (SELECT store_id FROM messages WHERE session_id = ?)",
+                (session_id,),
+            )
+            self._conn.execute(f"DELETE FROM {ADOPTED_UID_TABLE} WHERE session_id = ?", (session_id,))
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
             )
-            self._conn.commit()
-            deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+            return cur.rowcount if cur.rowcount is not None else 0
 
     def gc_externalized_tool_result(
         self,
@@ -1766,7 +1868,8 @@ class MessageStore:
         the private connection. Requires a live connection: a closed store
         raises, matching direct ``_conn.commit()`` use.
         """
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.commit()
 
     def backup(self, dest: sqlite3.Connection) -> None:
         """Copy the store's database into the already-open ``dest`` connection.
@@ -1775,7 +1878,8 @@ class MessageStore:
         store without reaching its private connection. Requires a live
         connection, matching direct ``_conn.backup(dest)`` use.
         """
-        self._conn.backup(dest)
+        with self._write_lock:
+            self._conn.backup(dest)
 
     # -- Lifecycle ----------------------------------------------------------
 

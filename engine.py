@@ -142,7 +142,7 @@ from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliaryCheckpoint, AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
-from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, host_message_identity
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
@@ -4059,6 +4059,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             [count_message_tokens(msg) for msg in protected_messages],
             source=source,
             conversation_id=conversation_id,
+            host_ids=[
+                host_message_identity(
+                    msg,
+                    redacted=self._redact_active_replay_messages([msg])[0]
+                    if self._config.sensitive_patterns_enabled and isinstance(msg, dict) else None,
+                )
+                for msg in kept
+            ],
         )
 
     # Older hosts declare None and discard the hook's return value.
@@ -5955,6 +5963,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 if restored_prefix is None else len(restored_prefix.text)
             )
+            if restored_prefix is None:
+                self._ingest_cursor = self._check_cursor_by_host_ids(
+                    messages, self._ingest_cursor, replay_messages=reconcile_messages, ignored=ignored_original_messages,
+                )
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -6270,6 +6282,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
+        redacting = self._config.sensitive_patterns_enabled
+        host_ids = [
+            host_message_identity(messages[idx], redacted=msg if redacting else None)
+            for idx, msg in messages_to_store_with_index
+        ]
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;
@@ -6283,6 +6300,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             estimates,
             source=self._session_platform,
             conversation_id=conversation_id,
+            host_ids=host_ids,
         )
         # Stored user payloads may be externalized, but an already-sent user
         # prefix must stay byte-stable when a later turn arrives. Only pressure

@@ -18,6 +18,7 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,7 @@ from .externalize import (
     is_externalized_placeholder,
     load_externalized_payload,
     verified_externalized_replay_content,
+    verified_replay_payload,
 )
 from .ingest_protection import (
     _add_inline_persisted_output_generation_metadata,
@@ -44,6 +46,7 @@ from .ingest_protection import (
     _persisted_output_marker_identity_digest,
     _persisted_output_preview_prefix_digest,
     _persisted_output_saved_path,
+    extract_all_externalized_payload_refs,
     extract_ingest_externalized_refs,
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
@@ -51,7 +54,7 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
-from .store import _normalize_observed_at
+from .store import _normalize_conversation_id_value, _normalize_observed_at
 
 import logging
 
@@ -164,6 +167,53 @@ def _host_durable_parts_text(content: Any) -> str | None:
             return None
     # A text-only list is not a host projection difference worth crediting.
     return "\n".join(rendered) if saw_media else None
+
+
+def host_message_identity(
+    msg: Dict[str, Any], *, comparable: bool = True, redacted: Dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    """``(message_uid, digest)`` of a host message, or None when it has no durable ID.
+
+    Hermes gives each message one random ID and keeps it across restarts and
+    compactions; a repeated message gets a new one. The host can also change a
+    message under the same ID (an edit, a merge, a shortened tool result), so
+    the digest of what was said is part of the identity. The digest is empty,
+    and proves nothing about the content, when the caller says the stored text
+    differs, or for a marker of output kept in a file, which can change while
+    the marker does not. A request the host merged from several sends is named
+    by all of their IDs, so sending one part again makes a new name.
+
+    With ``redacted``, the digest covers that view and starts with ``~``: two
+    secrets can redact to the same text, so it can show an edit, never equality.
+    """
+    if not isinstance(msg, dict):
+        return None
+    absorbed = msg.get("_absorbed_message_uids") or []
+    parts = [msg.get("message_uid"), *(absorbed if isinstance(absorbed, (list, tuple)) else [absorbed])]
+    if not all(isinstance(part, str) and part and part.isascii() for part in parts):
+        return None
+    uid = "+".join(parts)
+    content = msg.get("content")
+    if not comparable or _is_hermes_persisted_output_marker(normalize_content_value(content) or ""):
+        return uid, ""
+    if redacted is not None:
+        content = redacted.get("content")
+    calls = (msg if redacted is None else redacted).get("tool_calls")
+    try:
+        if msg.get("role") == "assistant":
+            # LCM strips reasoning from replies it keeps in context; that is no edit.
+            cleaned = _clean_active_assistant_message({"role": "assistant", "content": content, "tool_calls": calls})
+            if cleaned is not None:
+                content, calls = cleaned.get("content"), cleaned.get("tool_calls")
+        body = json.dumps(
+            [msg.get("role"), "" if content is None else content, calls or None, msg.get("tool_call_id"),
+             msg.get("tool_name") or None],
+            sort_keys=True,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return uid, ""
+    digest = hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()
+    return uid, digest if redacted is None else "~" + digest
 
 
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
@@ -1733,6 +1783,142 @@ class ReconcileMixin:
             if key.role == "user" and key.observed_at != durable.observed_at:
                 return False
         return True
+
+    def _check_cursor_by_host_ids(
+        self, messages: List[Dict[str, Any]], cursor: int, *, replay_messages: List[Dict[str, Any]], ignored: list[bool],
+    ) -> int:
+        """Correct a resume's text-matched cursor with the host's message IDs.
+
+        Back: the text match can pass a message that was never stored, such as
+        a resent or edited one. The cursor returns to the first such message. A
+        chat with no recorded ID at all was stored by an older build: there the
+        text match is trusted once, and the IDs it passed are recorded.
+
+        Forward: the text match can stop early, for example at a request the host
+        saved differently. The cursor moves only when an unbroken run of
+        messages, starting no later than the cursor (or right after LCM's own
+        summary), equals the newest stored rows one for one, by host ID and
+        content, up to the last row. Anything else keeps the text match's answer.
+        """
+        try:
+            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
+            if not rows:
+                return cursor
+            # Judge scaffolds on the view the text match used: a quarantined
+            # reply that merely opens like one is a message.
+            start = 0
+            while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
+                start += 1
+            end = self._first_unrecorded_message(messages, start, cursor, replay_messages, ignored)
+            reason = "host message ids: message not stored"
+            if end == cursor:
+                reason, end = "host message ids", self._host_id_run_end(messages, start, cursor, rows, replay_messages)
+            if end == cursor:
+                return cursor
+            self._record_ingest_reconciliation(
+                action="reconciled", reason=reason, cursor=end, incoming=len(messages),
+                session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(rows),
+            )
+            return end
+        except Exception as exc:
+            logger.warning("LCM host message ID check failed; keeping the text match: %s", exc)
+            return cursor
+
+    def _first_unrecorded_message(self, messages, start: int, cursor: int, replay_messages, ignored) -> int:
+        """Index of the first message before ``cursor`` that was never stored, or ``cursor``."""
+        named: dict[int, tuple[str, str]] = {}
+        for at in range(start, cursor):
+            # Ingest drops these on every resume, so a missing row means nothing.
+            if ignored[at] or self._is_generated_replay_placeholder(messages[at], replay_messages[at]):
+                continue
+            identity = host_message_identity(messages[at])
+            if identity is not None:
+                named[at] = identity
+        # The text match passes a scaffold without finding a row for it.
+        scaffolds = {at for at in named if self._is_replayed_context_scaffold_message(replay_messages[at])}
+        if not self._store.chat_has_host_ids(self._session_id, self._conversation_id):
+            redacting = self._config.sensitive_patterns_enabled
+            adopted = [host_message_identity(messages[at], redacted=replay_messages[at] if redacting else None)
+                       for at in named if at not in scaffolds]
+            self._store.adopt_host_ids(self._session_id, self._conversation_id, [i for i in adopted if i is not None])
+            return cursor
+        recorded = self._store.recorded_host_uids(
+            self._session_id, self._conversation_id, [uid for uid, _digest in named.values()])
+        for at, (uid, digest) in named.items():
+            digests = recorded.get(uid)
+            if digests is None:
+                return at
+            if not digest or digest in digests:
+                continue
+            # The host shortens stored tool results, which the text match knows.
+            # Any other change under the same ID is a new version to store.
+            if at in scaffolds or (messages[at].get("role") != "tool" and "" not in digests):
+                shown = host_message_identity(messages[at], redacted=replay_messages[at])
+                if shown is None or shown[1] not in digests:
+                    return at
+        return cursor
+
+    def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
+        """True for a placeholder LCM put in place of ``msg``. Quoted placeholder text is a message."""
+        text = text_content_for_pattern_matching(view.get("content")) or ""
+        replaced = (text_content_for_pattern_matching(msg.get("content")) or "") != text
+        if self._is_volatile_ignored_quarantine_placeholder(view, text):
+            return replaced or self._active_replay_placeholder_digest(text) in self._load_generated_ignored_placeholder_hashes()
+        return replaced and self._is_ignored_active_replay_placeholder(view, text)
+
+    def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
+        """End of the run of messages that equals the newest stored rows, or ``cursor``."""
+        identities = [host_message_identity(msg) for msg in messages]
+        uids = [identity[0] if identity else None for identity in identities]
+        newest = rows[0]["identity"]
+        if newest is None or uids.count(newest[0]) != 1:
+            return cursor
+        end = uids.index(newest[0]) + 1
+        at, floor = end, max(cursor, start)
+        if end <= floor:
+            return cursor
+        conversation = _normalize_conversation_id_value(self._conversation_id)
+        stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
+        for row in rows:
+            if at <= floor:
+                break
+            msg, identity = messages[at - 1], identities[at - 1]
+            if row["identity"] is None:
+                # A row from before the IDs, or a message the host never named.
+                same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
+            else:
+                # Without a comparable digest the text comparison below decides.
+                known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
+                same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
+            if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                    or not self._stored_payloads_verified(row, msg)
+                    or not self._compaction_finds_row(replay_messages[at - 1], row)):
+                return cursor
+            at -= 1
+        return end if at <= floor else cursor
+
+    def _compaction_finds_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when the compaction mapping matches ``view`` to ``row``; otherwise a leaf would omit the message."""
+        shown, kept = self._message_replay_identity(view), self._message_replay_identity(row, stored_row=True)
+        if shown == kept:
+            return True
+        cleaned = self._active_cleanup_replay_identity(shown)
+        return cleaned is not None and cleaned == self._active_cleanup_replay_identity(kept)
+
+    def _stored_payloads_verified(self, row: Dict[str, Any], msg: Dict[str, Any]) -> bool:
+        """False when a stored row points at a payload file that is gone or damaged.
+
+        A reference ``msg`` itself contains is quoted text, not where LCM put its content.
+        """
+        def refs(item: Dict[str, Any]) -> set[str]:
+            texts = (normalize_content_value(item.get("content")) or "", json.dumps(item.get("tool_calls") or ""))
+            return {ref for text in texts for ref in extract_all_externalized_payload_refs(text)}
+
+        return all(
+            verified_replay_payload(
+                ref, role=row["role"], session_id=self._session_id, config=self._config, hermes_home=self._hermes_home)
+            for ref in refs(row) - refs(msg)
+        )
 
     def _reconcile_ingest_cursor_from_store(
         self, messages: List[Dict[str, Any]], *, original_messages: List[Dict[str, Any]], ignored: list[bool],

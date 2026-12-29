@@ -82,7 +82,7 @@ from .rollup_store import RollupStore
 from .search_query import AGE_DECAY_RATE, normalize_search_sort
 from .session_patterns import build_session_match_keys, compile_session_pattern
 from .sqlite_util import _sqlite_savepoint
-from .store import build_message_fts_spec
+from .store import build_message_fts_spec, store_connection_lock
 from .vector_store import VectorStore
 
 if TYPE_CHECKING:
@@ -6962,7 +6962,8 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         ("nodes_fts_integrity", engine._dag.connection, build_nodes_fts_spec()),
     ):
         try:
-            fts_integrity = check_external_content_fts_integrity(conn, spec)
+            with store_connection_lock(engine):
+                fts_integrity = check_external_content_fts_integrity(conn, spec)
             status = fts_integrity["status"]
             checks.append({
                 "check": check_name,

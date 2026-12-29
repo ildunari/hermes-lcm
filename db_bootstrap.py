@@ -318,6 +318,7 @@ _KNOWN_FEATURE_TABLE_PREFIXES = (
     "lcm_query",
     "lcm_trajectory",
     "lcm_summary_quality",
+    "lcm_message_uid",
 )
 
 # The known opt-in feature families whose derived tables an interim build may
