@@ -1920,7 +1920,8 @@ class ReconcileMixin:
                 # Without a comparable digest the text comparison below decides.
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
                 same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
-            if (not same or (strict and unproven) or row["conversation_id"] != conversation
+            if (not same or (strict and unproven) or self._brings_reasoning(views[at - 1], row)
+                    or row["conversation_id"] != conversation
                     or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
                     or not self._compaction_finds_row(views[at - 1], row)):
@@ -1934,6 +1935,13 @@ class ReconcileMixin:
                 and self._compaction_cites(replay_messages, pairs, end, rows, matched))):
             return cursor
         return end
+
+    def _brings_reasoning(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True for a reply with reasoning inside its text that the row lacks. The digest leaves reasoning out."""
+        if view.get("role") != "assistant":
+            return False
+        shown = self._message_replay_identity(view)
+        return self._active_cleanup_replay_identity(shown) not in (None, shown) and not self._reply_adds_nothing(view, row)
 
     def _is_blank_reply(self, row: Dict[str, Any]) -> bool:
         """True for a stored reply with nothing visible in it."""

@@ -1745,11 +1745,16 @@ def test_a_saved_screenshot_does_not_change_the_source_of_a_later_answer(tmp_pat
         engine.shutdown()
 
 
-def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path):
+@pytest.mark.parametrize("first", [
+    "<think>Valve A failed.</think>Done.",
+    pytest.param("Done.", marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        "known limit: the first reply with inline reasoning is stored, but a leaf can cite an older reply that reads the same"))),
+])
+def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
     cfg = _config(tmp_path, fresh_tail_count=2)
     live = _turn(1)
     saved = _with_image(live)
-    old = _pair("a", "Status?", "<think>Valve A failed.</think>Done.")
+    old = _pair("a", "Status?", first)
     middle = _pair("b", "Status?", "Still checking.")
     latest = _pair("c", "Status?", "<think>Valve B failed.</think>Done.")
     _resume(cfg, tmp_path, live + old)
@@ -1763,6 +1768,29 @@ def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path):
     engine = _engine(cfg, tmp_path)
     try:
         engine.ingest(saved + latest)
+        if latest[-1]["content"] not in [r["content"] for r in engine._store.get_session_messages(SID)]:
+            raise RuntimeError("the latest answer was not stored")  # never part of the known limit
         assert _leaf_contents(engine, saved + latest, _turn(3))[-1] == latest[-1]["content"]
     finally:
         engine.shutdown()
+
+
+def test_a_live_image_replay_keeps_a_fuller_reply_after_a_saved_replay(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=4)
+    live = _turn(1)
+    saved = _with_image(live)
+    engine = _engine(cfg, tmp_path)
+    try:
+        active = engine.compress(_turn(42) + live, force=True, current_tokens=50_000)
+        summary = dict(active[0], message_uid="lcm-generated", display_kind="hidden")
+    finally:
+        engine.shutdown()
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([summary, *saved])
+    finally:
+        engine.shutdown()
+    edited = dict(live[-1], content="<think>The valve leaked.</think>" + live[-1]["content"])
+    window = [summary, *live[:-1], edited, *_pair("new", "Next?", "Ready.")]
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, window)
