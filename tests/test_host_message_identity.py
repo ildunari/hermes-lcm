@@ -1743,3 +1743,26 @@ def test_a_saved_screenshot_does_not_change_the_source_of_a_later_answer(tmp_pat
         assert _leaf_contents(engine, saved + third, _turn(3))[-1] == third[-1]["content"]
     finally:
         engine.shutdown()
+
+
+def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=2)
+    live = _turn(1)
+    saved = _with_image(live)
+    old = _pair("a", "Status?", "<think>Valve A failed.</think>Done.")
+    middle = _pair("b", "Status?", "Still checking.")
+    latest = _pair("c", "Status?", "<think>Valve B failed.</think>Done.")
+    _resume(cfg, tmp_path, live + old)
+    for window in (live + middle, saved + middle):
+        engine = _engine(cfg, tmp_path)
+        try:
+            engine.on_session_end(SID, [])
+            engine.ingest(window)
+        finally:
+            engine.shutdown()
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(saved + latest)
+        assert _leaf_contents(engine, saved + latest, _turn(3))[-1] == latest[-1]["content"]
+    finally:
+        engine.shutdown()

@@ -1948,8 +1948,8 @@ class ReconcileMixin:
         is about to be stored, so it must not already match an older row, now or
         later: behind the last cited row there may only be copies of this run.
         Compaction drops the system prompt and the opening scaffolds and looks up
-        a part of the window again, so each view must hold, and no other reply
-        may read like one here.
+        a part of the window again, so each view must hold, and no stored
+        reply may have reasoning inside its text.
         """
         prompt = int(bool(replay_messages) and replay_messages[0].get("role") == "system")
         first = next((at for at, view in enumerate(replay_messages)
@@ -1971,26 +1971,22 @@ class ReconcileMixin:
                 return False  # not all rows behind it were read
             if not all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last):
                 return False
-        return not self._another_reply_reads_the_same([row for _at, row in pairs if row["role"] == "assistant"])
+        return not self._holds_inline_reasoning()
 
-    def _another_reply_reads_the_same(self, replies: list) -> bool:
-        """True when the store holds a reply that differs from one of ``replies`` only in its reasoning."""
-        def shown(row):
-            return self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
+    def _holds_inline_reasoning(self) -> bool:
+        """True when a stored reply not yet compacted has reasoning inside its text.
 
-        if not replies:
-            return False
-        contents: dict[tuple, set] = {}
-        for row in replies:
-            contents.setdefault(shown(row), set()).add(row["content"])
-        if any(len(kept) > 1 for kept in contents.values()):
-            return True
+        Compaction matches replies without their reasoning, so two different
+        replies can read the same there, one that arrives later included.
+        """
         after = self._last_compacted_store_id
         while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
             after = page[-1]["store_id"]
             for row in page:
-                if row["role"] == "assistant" and (kept := contents.get(shown(row))) and row["content"] not in kept:
-                    return True
+                if row["role"] == "assistant":
+                    kept = self._message_replay_identity(row, stored_row=True)
+                    if self._active_cleanup_replay_identity(kept) not in (None, kept):
+                        return True
         return False
 
     def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
