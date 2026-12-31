@@ -1471,3 +1471,29 @@ def test_a_retry_does_not_inherit_the_ignore_match_of_an_older_builds_row(tmp_pa
     cfg = _config(tmp_path, ignore_message_patterns=["Internal polling"])
     retry = _pair("retry", "Status?", "Done.")
     assert _expected([retry[1]])[0] in _resume(cfg, tmp_path, retry)
+
+
+def test_a_fresh_reply_after_a_changed_answer_does_not_inherit_an_ignore_match(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    _store_without_ids(cfg, tmp_path, _pair("a", "Status?", "Working.")
+                       + _pair("b", "Continue", "<think>Internal polling</think>Done.")
+                       + _pair("c", "Status?", "<think>Old check</think>Ready."))
+    cfg = _config(tmp_path, ignore_message_patterns=["Internal polling"])
+    window = _pair("d", "Status?", "<think>Fresh check</think>Ready.") + _pair("e", "Continue", "Done.")
+    assert _expected(window[-1:])[0] in _resume(cfg, tmp_path, window)
+
+
+def test_a_saved_notice_cites_its_own_reply(tmp_path):
+    cfg = _config(tmp_path)
+    other = _pair("b", "Check complete.", "<think>Internal polling</think>Ready.")
+    _annotate(other)
+    _store_without_ids(cfg, tmp_path, _pair("a", "Check complete.", "Ready.") + other)
+    live = _pair("c", "Check complete.", "Ready.")
+    saved = _annotate(live)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(live)
+        engine.ingest([saved, live[1]])
+        assert _leaf_contents(engine, [saved, live[1]], _turn(3))[-1] == "Ready."
+    finally:
+        engine.shutdown()
