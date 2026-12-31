@@ -721,6 +721,7 @@ def test_a_blank_reply_the_compaction_dropped_does_not_repeat_the_window(tmp_pat
 
 
 CLEARED = "[Old tool output cleared to save context space]"
+IMAGE_TEXT = "Image loaded\n[screenshot]"  # how the host saves PARTS, whichever image it held
 DUPLICATE = "[Duplicate tool output \u2014 same content as a more recent call]"
 
 
@@ -735,13 +736,12 @@ def _shortened_chat(cfg, tmp_path, saved):
     return [_lcm_summary(), *_host_view(replay)]
 
 
-@pytest.mark.parametrize("saved", ["Image loaded\n[screenshot]", CLEARED], ids=["image", "cleared"])
-def test_a_tool_result_the_host_emptied_does_not_repeat_the_window(tmp_path, saved):
+def test_an_image_result_saved_as_text_does_not_repeat_the_window(tmp_path):
     cfg = _config(tmp_path)
-    _resumes_add_only_new_turns(cfg, tmp_path, _shortened_chat(cfg, tmp_path, saved))
+    _resumes_add_only_new_turns(cfg, tmp_path, _shortened_chat(cfg, tmp_path, IMAGE_TEXT))
 
 
-@pytest.mark.parametrize("saved", [DUPLICATE, "[terminal] ran `step 2` -> exit 0"], ids=["duplicate", "one-line"])
+@pytest.mark.parametrize("saved", [CLEARED, DUPLICATE, "[terminal] ran `step 2` -> exit 0"], ids=["cleared", "duplicate", "one-line"])
 def test_a_shortened_result_that_may_say_something_new_is_stored_once(tmp_path, saved):
     """The window repeats one time, with the new form in it, and then settles."""
     cfg = _config(tmp_path)
@@ -839,17 +839,20 @@ def test_the_second_engine_keeps_a_message_the_first_never_saw(tmp_path):
     assert _stored(cfg, tmp_path).count(_expected([resent])[0]) == 2
 
 
-def test_compaction_cites_the_row_of_a_shortened_result(tmp_path):
-    """The summary's sources must include the original, not skip it."""
-    cfg, messages = _chat(tmp_path, turns=3)
+def test_compaction_cites_the_row_of_an_image_result_saved_as_text(tmp_path):
+    """The summary's sources must include the original, and nothing for a form that proves nothing."""
+    cfg, messages = _config(tmp_path), [m for k in range(1, 4) for m in _turn(k)]
+    messages[6]["content"] = PARTS
+    _resume(cfg, tmp_path, messages)
     replay = _host_view(messages)
-    replay[6]["content"] = "[Old tool output cleared to save context space]"
     engine = _engine(cfg, tmp_path)
     try:
         rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
+        replay[6]["content"] = IMAGE_TEXT
         assert engine._get_store_ids_for_messages(replay) == rows
-        replay[6]["content"] = "another result"
-        assert engine._get_store_ids_for_messages(replay) == rows[:6] + rows[7:]
+        for other in (CLEARED, "another result"):
+            replay[6]["content"] = other
+            assert engine._get_store_ids_for_messages(replay) == rows[:6] + rows[7:]
     finally:
         engine.shutdown()
 
@@ -906,30 +909,40 @@ def _cited_results(cfg, tmp_path, replay):
         engine.shutdown()
 
 
+def _other_image():
+    return [PARTS[0], {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+
+
+def _with_image(turn):
+    turn[2].update(tool_name="terminal", content=PARTS)
+    return [*turn[:2], dict(turn[2], content=IMAGE_TEXT), turn[3]]
+
+
 @pytest.mark.parametrize("first", [3, 4], ids=["cut-off-turn", "whole-turn"])
-def test_a_cleared_result_with_two_stored_versions_cites_neither(tmp_path, first):
+def test_an_image_text_with_two_stored_versions_cites_neither(tmp_path, first):
     cfg, turn = _config(tmp_path), _turn(1)
+    replay = _with_image(turn)
     _resume(cfg, tmp_path, turn[:first])
-    turn[2]["content"] = "corrected"
-    _resume(cfg, tmp_path, turn)
-    assert _cited_results(cfg, tmp_path, [*turn[:2], dict(turn[2], content=CLEARED), turn[3]]) == []
+    _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
+    assert _cited_results(cfg, tmp_path, replay) == []
 
 
-@pytest.mark.parametrize("why", ["unprovable-digest", "other-conversation"])
-def test_a_cleared_result_is_not_mapped_without_one_provable_version(tmp_path, why):
+@pytest.mark.parametrize("why", ["none", "unprovable-digest", "other-conversation"])
+def test_an_image_text_is_mapped_only_to_one_provable_version(tmp_path, why):
     """Two file markers have the same empty digest; a row of another binding may be another version."""
     cfg, turn = _config(tmp_path), _turn(1)
+    replay = _with_image(turn)
     _resume(cfg, tmp_path, turn)
     engine = _engine(cfg, tmp_path)
     try:
         with engine._store._conn as conn:
             if why == "unprovable-digest":
                 conn.execute(f"UPDATE {MESSAGE_UID_TABLE} SET digest = ''")
-            else:
+            elif why == "other-conversation":
                 conn.execute("UPDATE messages SET conversation_id = 'elsewhere' WHERE role = 'tool'")
     finally:
         engine.shutdown()
-    assert _cited_results(cfg, tmp_path, [*turn[:2], dict(turn[2], content=CLEARED), turn[3]]) == []
+    assert len(_cited_results(cfg, tmp_path, replay)) == (why == "none")
 
 
 def test_the_second_engine_keeps_an_edit_that_redacts_to_the_same_text(tmp_path):
@@ -1003,13 +1016,21 @@ def test_the_second_engine_keeps_a_reply_with_its_reasoning(tmp_path):
         two.shutdown()
 
 
-@pytest.mark.parametrize("how", ["blank-reply", "cleared-result", "empty-close"])
+def _annotate(turn):
+    """Add the host's note to the live request; return the request as the host saves it."""
+    saved = dict(turn[0])
+    turn[0]["content"] += NOTE
+    return dict(saved, api_content=turn[0]["content"])
+
+
+@pytest.mark.parametrize("how", ["blank-reply", "annotated-request", "empty-close"])
 def test_a_resume_keeps_reasoning_the_stored_reply_lacks(tmp_path, how):
     cfg, turn = _config(tmp_path), _turn(1)
+    saved = _annotate(turn)
     _resume(cfg, tmp_path, [*turn, BLANK] if how == "blank-reply" else turn)
     replay = [_lcm_summary(), *turn[:3], dict(turn[3], content="<think>extra</think>" + turn[3]["content"])]
-    if how == "cleared-result":
-        replay[3] = dict(turn[2], content=CLEARED)
+    if how == "annotated-request":
+        replay[1] = saved
     engine = _engine(cfg, tmp_path)
     try:
         if how == "empty-close":
@@ -1020,13 +1041,13 @@ def test_a_resume_keeps_reasoning_the_stored_reply_lacks(tmp_path, how):
         engine.shutdown()
 
 
-def test_a_cleared_result_does_not_hide_a_redacted_edit(tmp_path):
+def test_an_annotated_request_does_not_hide_a_redacted_edit(tmp_path):
     first, ask = _turn(1), dict(_turn(2)[0], content="password=examplePassOne")
+    saved = _annotate(first)
     _resume(_config(tmp_path), tmp_path, first)
     cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
     _resume(cfg, tmp_path, [*first, ask])
-    first[2]["content"] = CLEARED
-    rows = _resume(cfg, tmp_path, [_lcm_summary(), *first, dict(ask, content="password=examplePassTwo")])
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), saved, *first[1:], dict(ask, content="password=examplePassTwo")])
     assert sum("password=" in row[3] for row in rows) == 2
 
 
@@ -1063,12 +1084,14 @@ def test_an_empty_close_keeps_an_edit_that_opens_like_a_scaffold(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("extra", ["", "\n\nAnd ship it Friday."], ids=["summary-only", "with-new-text"])
+@pytest.mark.parametrize("extra", ["", "\n\nAnd ship it Friday.", "header"], ids=["summary-only", "with-new-text", "edited-header"])
 def test_a_closed_engine_skips_only_a_summary_it_can_rebuild(tmp_path, extra):
     cfg, messages = _chat(tmp_path)
     engine = _engine(cfg, tmp_path)
     try:
-        summary = _stored_summary(engine, extra)
+        summary = _stored_summary(engine, "" if extra == "header" else extra)
+        if extra == "header":
+            summary["content"] = summary["content"].replace("Recent Summary (d0", "Corrected Summary (d9")
         before = engine._store.get_session_count(SID)
         engine.on_session_end(SID, [])
         engine.ingest([summary, *_host_view(messages)])
@@ -1078,18 +1101,34 @@ def test_a_closed_engine_skips_only_a_summary_it_can_rebuild(tmp_path, extra):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("why", ["adopted-original", "skill-rule", "tool-name"])
-def test_a_cleared_result_that_may_stand_for_another_version_is_not_mapped(tmp_path, why):
+@pytest.mark.parametrize("why", ["adopted-original", "tool-name"])
+def test_an_image_text_that_may_stand_for_another_version_is_not_mapped(tmp_path, why):
     cfg, turn = _config(tmp_path), _turn(1)
-    name = {"skill-rule": "skill_view", "tool-name": None}.get(why, "terminal")
-    turn[2]["tool_name"] = name
+    replay = _with_image(turn)
     if why == "adopted-original":
         engine = _engine(cfg, tmp_path)
         engine._store.append_batch(SID, turn[:3], conversation_id=CHAT)
         engine.shutdown()
         _resume(cfg, tmp_path, turn[:3])
-        _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content="corrected"), turn[3]])
+        _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
     else:
-        _resume(cfg, tmp_path, turn)
-    cleared = dict(turn[2], content=CLEARED, tool_name=name or "terminal")
-    assert _cited_results(cfg, tmp_path, [*turn[:2], cleared, turn[3]]) == []
+        _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], tool_name=None), turn[3]])
+    assert _cited_results(cfg, tmp_path, replay) == []
+
+
+def test_an_image_result_does_not_change_which_reply_a_leaf_cites(tmp_path):
+    """An older copy of the reply reads the same once its reasoning is removed."""
+    cfg, turn = _config(tmp_path), _turn(1)
+    turn[2].update(tool_name="terminal", content=PARTS)
+    _older_copy(cfg, tmp_path, [*turn[:3], dict(turn[3], content="<think>Earlier guess</think>Done.")])
+    turn[3]["content"] = "<think>New evidence</think>Done."
+    _resume(cfg, tmp_path, turn)
+    replay = [*turn[:2], dict(turn[2], content=IMAGE_TEXT), turn[3]]
+    _resume(cfg, tmp_path, replay)
+    engine = _engine(cfg, tmp_path)
+    try:
+        sources = engine._get_store_id_map_for_messages(replay)
+        rows = {r["store_id"]: r["content"] for r in engine._store.get_session_messages(SID)}
+        assert rows[sources[id(replay[3])]] == turn[3]["content"]
+    finally:
+        engine.shutdown()

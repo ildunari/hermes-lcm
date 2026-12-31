@@ -169,10 +169,6 @@ def _host_durable_parts_text(content: Any) -> str | None:
     return "\n".join(rendered) if saw_media else None
 
 
-# hermes-agent ``agent/compaction``: an old result the host emptied. It says nothing.
-_HOST_CLEARED_RESULT = "[Old tool output cleared to save context space]"
-
-
 def host_message_identity(
     msg: Dict[str, Any], *, comparable: bool = True, redacted: Dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
@@ -1903,6 +1899,8 @@ class ReconcileMixin:
         conversation = _normalize_conversation_id_value(self._conversation_id)
         stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
         matched: set[tuple[str, str]] = set()
+        pairs: list[tuple[int, dict]] = []
+        changed = False
         for row in rows:
             if at <= floor:
                 break
@@ -1924,15 +1922,35 @@ class ReconcileMixin:
                 same = identity is not None and identity[0] == row["identity"][0]
                 if same and len(known) > 1:
                     same = resaved = identity[0] in self._single_versions([identity[0]]) and self._host_saved_form(msg, row)
-                    strict = strict or resaved
+                    strict, changed = strict or resaved, changed or resaved
             if (not same or (strict and unproven) or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
                     or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
                 return cursor
             if row["identity"] is not None and row["identity"][1]:
                 matched.add(row["identity"])
+            pairs.append((at - 1, row))
             at -= 1
-        return end if at <= floor else cursor
+        if at > floor or (changed and not self._compaction_cites(messages, replay_messages, pairs)):
+            return cursor
+        return end
+
+    def _compaction_cites(self, messages, replay_messages, pairs: list) -> bool:
+        """True when a leaf over this run would cite, for each message, the content of the row it matched.
+
+        Compaction maps messages by text on its own, so an older copy of a reply
+        can win there and push a neighbour out of range.
+        """
+        views = list(replay_messages)
+        for at, row in pairs:
+            if normalize_content_value(messages[at].get("content")) != row["content"]:
+                views[at] = messages[at]  # a saved form is recognised on the host's own message
+        cited = self._get_store_id_map_for_messages(views)
+        for at, row in pairs:
+            source = row if cited.get(id(views[at])) == row["store_id"] else self._store.get(cited.get(id(views[at])) or 0)
+            if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
+                return False
+        return True
 
     def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when a reply is the stored text, or that text without its reasoning."""
@@ -1945,11 +1963,12 @@ class ReconcileMixin:
     def _host_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when ``msg`` adds nothing to ``row``, the only stored version of that message.
 
-        Three forms the host saves are certain: a cleared tool result, a result
-        with images saved as text, and a request without the note the host added
-        for the model. The host keeps the text it sent and an edit discards it,
-        so sent text that opens with the stored row proves the note. Any other
-        difference, one-line results included, can carry something new.
+        Two forms the host saves are certain: a tool result with images saved as
+        text, and a request without the note the host added for the model. The
+        host keeps the text it sent and an edit discards it, so sent text that
+        opens with the stored row proves the note. Any other difference can say
+        something new. That includes a cleared result: the host can add an
+        instruction to a result before clearing it.
         """
         saved, kept = msg.get("content"), row.get("content")
         if msg.get("role") != row.get("role") or not isinstance(saved, str) or not isinstance(kept, str) or not saved:
@@ -1961,9 +1980,6 @@ class ReconcileMixin:
             return False
         if (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name"):
             return False
-        if saved == _HOST_CLEARED_RESULT:
-            # The host can add a reload rule to a loaded skill before clearing it.
-            return row.get("tool_name") != "skill_view"
         if is_externalized_placeholder(kept):
             kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
         return bool(kept) and _host_durable_parts_text(kept) == saved
@@ -1987,11 +2003,13 @@ class ReconcileMixin:
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False
-        nodes = re.findall(r"^\[([\w -]+ Summary \(d\d+, node (\d+)\))\]$", text, re.MULTILINE)
-        for label, node_id in nodes:
+        nodes = re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)
+        for node_id in nodes:
             node = self._dag.get_node(int(node_id))
             if node is not None and node.session_id == self._session_id:
-                text = text.replace(f"[{label}]\n{node.summary}\n[Expand for details: {node.expand_hint}]", "", 1)
+                label = {0: "Recent", 1: "Session Arc", 2: "Durable"}.get(node.depth, f"Depth-{node.depth}")
+                header = f"[{label} Summary (d{node.depth}, node {node.node_id})]"
+                text = text.replace(f"{header}\n{node.summary}\n[Expand for details: {node.expand_hint}]", "", 1)
         return bool(nodes) and not text.replace("\n\n---\n\n", "").strip()
 
     def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
