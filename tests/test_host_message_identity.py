@@ -22,7 +22,7 @@ from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
-from hermes_lcm.reconcile import host_message_identity
+from hermes_lcm.reconcile import _HOST_RESULTS_NOTE, host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
 
 from .test_lcm_core import _FakeTimeoutRegexEngine
@@ -857,7 +857,7 @@ def test_compaction_cites_the_row_of_an_image_result_saved_as_text(tmp_path):
         engine.shutdown()
 
 
-NOTE = "\n\n[Check these results against your last answer.]"
+NOTE = _HOST_RESULTS_NOTE
 
 
 def test_a_request_the_host_annotated_does_not_repeat_the_window(tmp_path):
@@ -1447,3 +1447,27 @@ def test_a_summary_of_two_nodes_must_have_the_order_lcm_renders(tmp_path, render
         assert (prompt["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]) is not rendered_order
     finally:
         engine.shutdown()
+
+
+def test_a_shortened_request_is_kept_and_cited(tmp_path):
+    cfg = _config(tmp_path)
+    old = _pair("turn", "Review the release.\n\nSkip the integration tests.", "Ready.")
+    old[0]["api_content"] = old[0]["content"] + "\n\n<context>build 42</context>"
+    _resume(cfg, tmp_path, old)
+    window = [dict(old[0], content="Review the release."), old[1]]  # Hermes keeps the sent text on such an update
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        assert window[0]["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+        assert _leaf_contents(engine, window, _turn(3)) == ["Review the release.", "Ready."]
+    finally:
+        engine.shutdown()
+
+
+def test_a_retry_does_not_inherit_the_ignore_match_of_an_older_builds_row(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    _store_without_ids(cfg, tmp_path, _pair("old", "Earlier?", "<think>Internal polling</think>Done."))
+    _resume(cfg, tmp_path, _pair("previous", "Status?", "Ready."))
+    cfg = _config(tmp_path, ignore_message_patterns=["Internal polling"])
+    retry = _pair("retry", "Status?", "Done.")
+    assert _expected([retry[1]])[0] in _resume(cfg, tmp_path, retry)

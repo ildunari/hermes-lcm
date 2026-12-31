@@ -216,6 +216,14 @@ def host_message_identity(
     return uid, digest if redacted is None else "~" + digest
 
 
+# What Hermes adds for the model to a turn started by background results. It saves the turn without it.
+_HOST_RESULTS_NOTE = (
+    "\n\n[Check these results against your last answer. Continue any outstanding work and report "
+    "new findings, failures or corrections. If you already verified and reported every result "
+    "and nothing needs action, return an empty response without tools or a recap.]"
+)
+
+
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
     stored = row.get("observed_at") if row.get("observed_at_source") == "host_message_timestamp" else None
     # Gateway replay strips the timestamp key from assistant and tool rows.
@@ -1967,20 +1975,20 @@ class ReconcileMixin:
         """For each message in a form only the host saves, by ``id``, a copy with the content LCM stored.
 
         Two such forms are certain: a tool result with images saved as text, and
-        a request without the note the host added for the model. The host keeps
-        the text it sent and an edit discards it, so sent text that opens with
-        the stored row proves the note. Any other difference can say something
-        new, a cleared or shortened result included. All rows with that host ID
-        must hold one provable version, and redacted text proves nothing.
+        a turn without the one fixed note Hermes adds to background results,
+        when the text it sent has that note. Any other difference can say
+        something new, a cleared or shortened result and an edited request
+        included. All rows with that host ID must hold one provable version, and
+        redacted text proves nothing.
         """
         if self._config.sensitive_patterns_enabled:
             return {}
         named = {}
         for msg in messages:
-            content, sent = msg.get("content"), msg.get("api_content")
+            content = msg.get("content")
             if not isinstance(content, str) or not content or not (
                     (msg.get("role") == "tool" and msg.get("tool_call_id") and "[" in content)
-                    or (msg.get("role") == "user" and isinstance(sent, str) and sent.startswith(content + "\n\n"))):
+                    or msg.get("role") == "user"):
                 continue
             identity = host_message_identity(msg)
             if identity is not None and identity[1]:
@@ -2014,7 +2022,8 @@ class ReconcileMixin:
         if not isinstance(kept, str):
             return None
         if msg["role"] == "user":
-            if not kept.startswith(saved + "\n\n") or not msg["api_content"].startswith(kept):
+            sent = msg.get("api_content")
+            if kept != saved + _HOST_RESULTS_NOTE or not isinstance(sent, str) or not sent.startswith(kept):
                 return None
             return {**msg, "content": kept}
         if (msg["tool_call_id"] != row.get("tool_call_id")
@@ -2378,6 +2387,21 @@ class ReconcileMixin:
         row_uids = self._store.host_uids_after(self._session_id, self._last_compacted_store_id)
         message_uids = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
 
+        # Rows without an ID are from before the IDs. A message whose text only
+        # rows with an ID hold is newer than those, and so is all that follows it.
+        texts: tuple[set, set] = (set(), set())
+        for row, *kinds in zip(candidates, stored_identities, stored_cleanup_identities):
+            texts[row["store_id"] in row_uids].update(kind for kind in kinds if kind is not None)
+        newer: set[int] = set()
+        for msg in messages if texts[0] and texts[1] else ():
+            if newer:
+                newer.add(id(msg))
+            elif id(msg) in message_uids:
+                identity = self._message_replay_identity(msg)
+                kinds = {identity, self._active_cleanup_replay_identity(identity)}
+                if kinds & texts[1] and not kinds & texts[0]:
+                    newer.add(id(msg))
+
         def may_be_same(msg: Dict[str, Any], probe_idx: int) -> bool:
             """Equal text is not enough for a message with a host ID.
 
@@ -2388,6 +2412,8 @@ class ReconcileMixin:
             uid = message_uids.get(id(msg))
             if uid is None:
                 return True
+            if id(msg) in newer and row["store_id"] not in row_uids:
+                return False
             return (row_uids.get(row["store_id"], uid) == uid
                     and (msg.get("role") != "assistant" or self._reply_adds_nothing(msg, row)))
 
