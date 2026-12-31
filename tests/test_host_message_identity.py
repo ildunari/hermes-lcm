@@ -1272,3 +1272,68 @@ def test_a_user_who_quotes_the_summary_is_kept(tmp_path, ignore_rules):
         assert engine._store.recorded_host_uids(SID, CHAT, ["user-quote"])
     finally:
         engine.shutdown()
+
+
+def test_a_full_reply_survives_an_ignore_rule_for_its_stripped_copy(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    old = _ids([{"role": "user", "content": "Status?"},
+                {"role": "assistant", "content": "<think>Older inspection.</think>Done."}], "old")
+    current = _ids([old[0], dict(old[1], content="Done.")], "current")
+    _resume(cfg, tmp_path, old + current)
+    full = dict(current[1], content="<think>Fresh inspection.</think>Done.")
+    engine = _engine(_config(tmp_path, ignore_message_patterns=[r"^Done\.$"]), tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([current[0], full])
+        assert full["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+    finally:
+        engine.shutdown()
+
+
+def test_a_leaf_cites_the_full_reply_over_its_stripped_copy(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _ids([{"role": "user", "content": "Status?"},
+                 {"role": "assistant", "content": "<think>I checked the receipt.</think>Done."}])
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, turn, conversation_id=CHAT)
+    engine.shutdown()
+    _store_with_ids(cfg, tmp_path, [turn[0], dict(turn[1], content="Done.")])
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert turn[1]["content"] in _leaf_contents(engine, turn, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+def test_one_row_whose_payload_is_gone_leaves_the_mapping_to_the_text(tmp_path, monkeypatch):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        rows = engine._store.get_session_messages(SID)
+        assert len(engine._rows_by_host_id(turn, rows)) == 4
+        monkeypatch.setattr(engine, "_stored_payloads_verified", lambda row, msg: row["role"] != "tool")
+        assert engine._rows_by_host_id(turn, rows) == {}
+    finally:
+        engine.shutdown()
+
+
+def test_an_annotated_request_after_rows_of_an_older_build_does_not_repeat(tmp_path):
+    """The opening messages are known only by adoption; their rows carry no ID."""
+    cfg = _config(tmp_path)
+    old, live = [m for k in (1, 2) for m in _turn(k)], [m for k in (3, 4) for m in _turn(k)]
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, old, conversation_id=CHAT)
+    engine.shutdown()
+    _resume(cfg, tmp_path, old)
+    saved = _annotate(live)
+    _resume(cfg, tmp_path, old + live)
+    assert _stored(cfg, tmp_path) == _expected(old + live)
+    replay = [*old, saved, *live[1:]]
+    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
+    engine = _engine(cfg, tmp_path)
+    try:
+        rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
+        assert engine._get_store_ids_for_messages(replay) == rows[:len(replay)]
+    finally:
+        engine.shutdown()

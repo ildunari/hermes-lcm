@@ -2479,30 +2479,37 @@ class ReconcileMixin:
         return ids_by_message_id
 
     def _rows_by_host_id(self, messages, candidates: list) -> dict[int, int]:
-        """Index in ``candidates`` of the row of each message whose host ID has one row, with the same content.
+        """Index in ``candidates`` of the row of each stored message, by host ID, or nothing at all.
 
-        A form only the host saves counts as the same content. Rows out of the
-        messages' order prove nothing about the order, so then none is used.
+        Every message whose ID this chat knows must have exactly one row, in the
+        messages' order, with the same content or a form only the host saves.
+        Fixing some and matching the rest by text would push a neighbour onto
+        another copy, so one doubtful message leaves the whole list to the text.
+        Only messages before the first such row may lack one: an older build
+        stored them without IDs, and the text finds them below that row.
         """
-        named = {}
-        for msg in messages:
-            identity = host_message_identity(msg)
-            if identity is not None and identity[1]:
-                named[id(msg)] = identity
-        if not named or not candidates or self._config.sensitive_patterns_enabled:
+        if not candidates or self._config.sensitive_patterns_enabled:
             return {}
-        # With several stored rows nothing says which one the host means.
-        single = self._single_versions(uid for uid, _digest in named.values())
+        named = [(msg, identity) for msg in messages if (identity := host_message_identity(msg)) is not None]
+        uids = sorted({identity[0] for _msg, identity in named})
+        known = self._store.recorded_host_uids(self._session_id, self._conversation_id, uids)
+        single = self._single_versions(uids)
         index = {row["store_id"]: at for at, row in enumerate(candidates)}
-        rows = {uid: (index[store_id], digest)
-                for store_id, uid, digest, _chat in self._store.host_id_rows(self._session_id, sorted(single))
-                if store_id in index}
+        stored = self._store.host_id_rows(self._session_id, uids)
+        with_row = {uid for _store_id, uid, _digest, _chat in stored}
+        rows = {uid: (index[store_id], digest) for store_id, uid, digest, _chat in stored
+                if uid in single and store_id in index}
         found, last = {}, -1
-        for msg in messages:
-            uid, digest = named.get(id(msg), ("", ""))
-            if uid not in rows or not (rows[uid][1] == digest or self._host_saved_form(msg, candidates[rows[uid][0]])):
+        for msg, (uid, digest) in named:
+            if uid not in known or (uid not in with_row and not found):
                 continue
-            if rows[uid][0] <= last:
+            if uid not in rows or rows[uid][0] <= last:
                 return {}
-            last = found[id(msg)] = rows[uid][0]
+            last, stored_digest = rows[uid]
+            row = candidates[last]
+            if not (stored_digest == digest or self._host_saved_form(msg, row)) or not self._stored_payloads_verified(row, msg):
+                return {}
+            if msg.get("role") == "assistant" and not self._reply_adds_nothing(msg, row):
+                return {}  # the digest leaves out reasoning, which the row may lack
+            found[id(msg)] = last
         return found
