@@ -21,6 +21,7 @@ from hermes_lcm import command, message_patterns, tools
 from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import classify_version_mismatch
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import _HOST_RESULTS_NOTE, host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
@@ -1604,3 +1605,52 @@ def test_a_corrected_notice_leaves_the_full_reply_to_the_next_leaf(tmp_path):
         assert [engine._store.get(i)["content"] for i in leaf.source_ids] == [live[1]["content"]]
     finally:
         engine.shutdown()
+
+
+def test_a_saved_notice_does_not_move_the_next_leaf_onto_another_reply(tmp_path):
+    live = _pair("x", "Background job finished.", "Done.")
+    saved = _annotate(live)
+    size = count_message_tokens(saved)
+    cfg = _config(tmp_path, fresh_tail_count=2, dynamic_leaf_chunk_enabled=True,
+                  leaf_chunk_tokens=size, dynamic_leaf_chunk_max=size)
+    _store_without_ids(cfg, tmp_path, [saved, live[1]])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(live[:1])
+        other = _engine(cfg, tmp_path)
+        try:
+            other.ingest(_pair("y", "Earlier status?", "<think>Valve is broken.</think>Done."))
+        finally:
+            other.shutdown()
+        engine.ingest(live)
+        engine.compress([saved, live[1], *_pair("z", "Third?", "Underway.")], force=True, current_tokens=50_000)
+        leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
+        assert [engine._store.get(i)["content"] for i in leaf.source_ids] == ["Done."]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("role", ["system", "assistant"])
+def test_a_blank_row_does_not_hide_an_edited_opening(tmp_path, role):
+    cfg = _config(tmp_path)
+    objective = {"role": "user", "message_uid": "o",
+                 "content": "[Current user objective preserved from compacted history]\nInspect."}
+    if role == "system":
+        note = LCMEngine._append_lcm_note_to_content
+        before, after = note("Inspect valve A."), note("Inspect valve B.")
+    else:
+        before = "[Recent Summary (d0, node 8)]\nWork.\n[Expand for details: work]"
+        after = "<think>Seal was broken.</think>" + before
+    old = {"role": role, "message_uid": "opening", "content": before}
+    edited = dict(old, content=after)
+    _resume(cfg, tmp_path, [old, objective])
+    turn = _turn(1)[1:]
+    _store_without_ids(cfg, tmp_path, [turn[0], dict(turn[1], content="prior result"), turn[2]])
+    _resume(cfg, tmp_path, turn)
+    other = _engine(cfg, tmp_path)
+    try:
+        other.on_session_start(SID, conversation_id="other-chat", platform="desktop")
+        other.ingest([BLANK])
+    finally:
+        other.shutdown()
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [edited, objective, *turn, *_turn(29)])

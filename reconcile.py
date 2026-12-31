@@ -1948,13 +1948,18 @@ class ReconcileMixin:
         return end
 
     def _opening_is_known(self, opening: List[Dict[str, Any]]) -> bool:
-        """True when each message before a run is LCM's own summary or note, or is stored. Its first words prove nothing."""
+        """True when each message before a run is LCM's own summary, or stored exactly. Its first words prove nothing.
+
+        A reply never counts: its digest leaves out reasoning.
+        """
         for msg in opening:
+            if self._is_own_summary(msg):
+                continue
             identity = host_message_identity(msg)
-            digests = self._store.recorded_host_uids(
-                self._session_id, self._conversation_id, [identity[0]]).get(identity[0], ()) if identity else ()
-            if msg.get("role") != "system" and not self._is_own_summary(msg) and not (
-                    identity and identity[1][:1] not in ("", "~") and identity[1] in digests):
+            if msg.get("role") == "assistant" or identity is None or identity[1][:1] in ("", "~"):
+                return False
+            if identity[1] not in self._store.recorded_host_uids(
+                    self._session_id, self._conversation_id, [identity[0]]).get(identity[0], ()):
                 return False
         return True
 
@@ -2337,6 +2342,11 @@ class ReconcileMixin:
         return (row is not None and row["role"] == msg.get("role") and self._stored_payloads_verified(row, msg)
                 and (row["role"] != "assistant" or self._reply_adds_nothing(msg, row)))
 
+    def _same_text(self, store_id: int, msg: Dict[str, Any]) -> bool:
+        """True when the row has exactly the text of ``msg``, reasoning included."""
+        row = self._store.get(store_id)
+        return row is not None and self._message_replay_identity(row, stored_row=True) == self._message_replay_identity(msg)
+
     def _first_row_of(self, messages: List[Dict[str, Any]], before: List[Dict[str, Any]]) -> int | None:
         """The first row not yet compacted of ``messages``, which come after ``before``.
 
@@ -2386,7 +2396,8 @@ class ReconcileMixin:
             if key in named and (current is None or key in originals or msg.get("role") == "assistant"):
                 view, uid, digest = named[key]
                 store_ids = [i for i in rows.get((uid, digest), []) if ceiling is None or i < ceiling]
-                if current is None or (key in originals and current not in store_ids) or not self._row_holds(current, view):
+                if (current is None or (key in originals and current not in store_ids) or not self._row_holds(current, view)
+                        or (current not in store_ids and not self._same_text(current, view))):
                     found = next((i for i in reversed(store_ids) if self._row_holds(i, view)), None)
                     if found is not None:
                         own[key] = current = found
