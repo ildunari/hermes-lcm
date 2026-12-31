@@ -1947,12 +1947,14 @@ class ReconcileMixin:
         can win there and push a neighbour out of range. A message after the run
         is about to be stored, so it must not already match an older row, now or
         later: behind the last cited row there may only be copies of this run.
-        Compaction drops the opening scaffolds and looks up a part of the window
-        again, so both views must hold, and no other reply may read like one here.
+        Compaction drops the system prompt and the opening scaffolds and looks up
+        a part of the window again, so each view must hold, and no other reply
+        may read like one here.
         """
+        prompt = int(bool(replay_messages) and replay_messages[0].get("role") == "system")
         first = next((at for at, view in enumerate(replay_messages)
-                      if not self._is_replayed_context_scaffold_message(view)), 0)
-        for begin in sorted({0, first}):
+                      if at >= prompt and not self._is_replayed_context_scaffold_message(view)), 0)
+        for begin in sorted({0, prompt, first}):
             cited = self._get_store_id_map_for_messages(replay_messages[begin:])
             if any(id(view) in cited for view in replay_messages[max(begin, end):]):
                 return False
@@ -1976,6 +1978,8 @@ class ReconcileMixin:
         def shown(row):
             return self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
 
+        if not replies:
+            return False
         contents: dict[tuple, set] = {}
         for row in replies:
             contents.setdefault(shown(row), set()).add(row["content"])
@@ -2298,13 +2302,33 @@ class ReconcileMixin:
         )
 
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
-        """Map messages to store_ids by text; an image result saved as text is matched as the original LCM stored."""
-        originals = self._stored_originals(messages)
-        if not originals:
-            return self._match_store_ids(messages)
-        views = [originals.get(id(msg), msg) for msg in messages]
-        matched = self._match_store_ids(views)
-        return {id(msg): matched[id(view)] for msg, view in zip(messages, views) if id(view) in matched}
+        """Map messages to store_ids by text, then add the rows of image results the host saved as text.
+
+        An added row lies between the rows of the messages around it, so it
+        changes no other match and never becomes the newest source of a leaf.
+        """
+        matched = self._match_store_ids(messages)
+        try:
+            originals = self._stored_originals([msg for msg in messages if id(msg) not in matched])
+            if not originals:
+                return matched
+            uids = {id(msg): host_message_identity(msg)[0] for msg in messages if id(msg) in originals}
+            rows: dict[str, list[int]] = {}
+            for store_id, uid, _digest, _conversation in self._store.host_id_rows(self._session_id, sorted(set(uids.values()))):
+                rows.setdefault(uid, []).append(store_id)
+            added, before = {}, self._last_compacted_store_id
+            for at, msg in enumerate(messages):
+                if id(msg) in uids:
+                    after = next((matched[id(later)] for later in messages[at + 1:] if id(later) in matched), 0)
+                    own = next((store_id for store_id in rows.get(uids[id(msg)], ()) if before < store_id < after), None)
+                    if own is not None:
+                        added[id(msg)] = before = own
+                else:
+                    before = matched.get(id(msg), before)
+            return {**matched, **added}
+        except Exception as exc:
+            logger.warning("LCM lookup of saved image results failed; keeping the text match: %s", exc)
+            return matched
 
     def _without_other_messages_rows(self, messages, matched: dict[int, int]) -> dict[int, int]:
         """``matched`` without the rows that are not the message itself, for messages with a host ID.

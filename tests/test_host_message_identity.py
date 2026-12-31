@@ -1707,3 +1707,39 @@ def test_a_leaf_after_a_saved_screenshot_cites_the_retried_answer(tmp_path):
         assert _leaf_contents(engine, window, _pair("tail", "Next?", "Waiting."))[-1] == answer["content"]
     finally:
         engine.shutdown()
+
+
+def test_a_system_prompt_does_not_change_which_retry_a_leaf_cites(tmp_path):
+    cfg = _config(tmp_path)
+    live = _turn(1)
+    saved = _with_image(live)
+    old = _pair("old", "Status?", "<think>Valve A leaked.</think>Done.")
+    retry = _pair("retry", "Status?", "<think>Valve B is sealed.</think>Done.")
+    system = {"role": "system", "content": "Inspect valves.", "message_uid": "system"}
+    _resume(cfg, tmp_path, [dict(system, content="Inspect pipes."), *live, *old])
+    _resume(cfg, tmp_path, [system, *live])
+    engine = _engine(cfg, tmp_path)
+    try:
+        prefix = [system, *saved]
+        engine.ingest(prefix)
+        engine.ingest(prefix + retry)
+        assert _leaf_contents(engine, prefix + retry, _turn(3))[-1] == retry[-1]["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_a_saved_screenshot_does_not_change_the_source_of_a_later_answer(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    live = _turn(1)
+    saved = _with_image(live)
+    first = _pair("first", "Status?", "Done.")
+    second = _pair("second", "Status?", "<think>Valve B failed.</think>Done.")
+    third = _pair("third", "Status?", "Done.")
+    _resume(_config(tmp_path, ignore_message_patterns=["Image loaded"]), tmp_path, live + first)
+    _resume(cfg, tmp_path, live + second)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(live + third)
+        assert _leaf_contents(engine, saved + third, _turn(3))[-1] == third[-1]["content"]
+    finally:
+        engine.shutdown()
