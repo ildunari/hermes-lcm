@@ -1853,11 +1853,24 @@ class ReconcileMixin:
                 continue
             # The host shortens stored tool results, which the text match knows.
             # Any other change under the same ID is a new version to store.
-            if at in scaffolds or (messages[at].get("role") != "tool" and "" not in digests):
+            if at in scaffolds or ("" not in digests and (
+                    messages[at].get("role") != "tool" or self._says_more_than_its_reference(messages[at]))):
                 shown = host_message_identity(messages[at], redacted=replay_messages[at])
                 if shown is None or shown[1] not in digests:
                     return at
         return cursor
+
+    @staticmethod
+    def _says_more_than_its_reference(msg: Dict[str, Any]) -> bool:
+        """True for a tool result with text of its own around a payload marker, or after an archive pointer.
+
+        The text match reads the file such a reference names, so it cannot see a change in that text.
+        """
+        text = (normalize_content_value(msg.get("content")) or "").strip()
+        if extract_all_externalized_payload_refs(text) and not is_externalized_placeholder(text):
+            return True
+        _head, pointer, tail = text.rpartition("full result: ")
+        return bool(pointer) and "\n" in tail
 
     def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
         """True for a placeholder LCM put in place of ``msg``. Quoted placeholder text is a message."""

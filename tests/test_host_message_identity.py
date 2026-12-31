@@ -1811,3 +1811,45 @@ def test_an_edited_tool_text_does_not_inherit_the_ignore_match_of_json_text(tmp_
     _resume(_config(tmp_path), tmp_path, live)
     cfg = _config(tmp_path, ignore_message_patterns=[r"^\[\{"])
     assert _expected([edited[2]])[0] in _resume(cfg, tmp_path, edited)
+
+
+def _replay_saved_window(cfg, tmp_path, live, saved):
+    _resume(cfg, tmp_path, live)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest(saved)
+    finally:
+        engine.shutdown()
+
+
+def test_an_instruction_added_to_a_pruned_result_is_kept_after_a_saved_image(tmp_path):
+    cfg = _config(tmp_path)
+    photo, skill = _turn(1), _turn(2)
+    saved_photo = _with_image(photo)
+    skill[1]["tool_calls"][0]["function"] = {"name": "skill_view", "arguments": '{"name":"example"}'}
+    skill[2].update(tool_name="skill_view", content="Original skill instructions. " * 80)
+    _replay_saved_window(cfg, tmp_path, photo + skill, saved_photo + skill)
+    archive = tmp_path / "home/cache/pruned/skill-2.txt"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text(skill[2]["content"])
+    ruled = dict(skill[2], content=(
+        f"[skill_view] name=example \u2014 full result: {archive}"
+        "\n\n## Skill Safety Rule\nReload the skill before continuing."))
+    window = [_lcm_summary(), *photo, *skill[:2], ruled, skill[3]]
+    rows = _resume(cfg, tmp_path, window)
+    assert _expected([ruled])[0] in rows
+    assert _resume(cfg, tmp_path, window) == rows
+
+
+def test_an_edit_around_a_quoted_payload_marker_is_kept_after_a_saved_image(tmp_path):
+    cfg = _config(tmp_path)
+    marker = maybe_externalize_tool_output(
+        "Valve log page 4", session_id=SID, tool_call_id="log",
+        config=replace(cfg, large_output_externalization_enabled=True), force=True)["placeholder"]
+    first, photo = _turn(1), _turn(2)
+    first[2]["content"] = "Valve status unverified. " + marker
+    saved_photo = _with_image(photo)
+    _replay_saved_window(cfg, tmp_path, first + photo, first + saved_photo)
+    edited = dict(first[2], content="Valve leak confirmed. " + marker)
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [*first[:2], edited, first[3], *photo])
