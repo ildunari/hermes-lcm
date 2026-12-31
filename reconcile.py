@@ -1874,12 +1874,17 @@ class ReconcileMixin:
 
         No message is ever stepped over. Two kinds of stored row are: a reply
         with nothing visible in it, which compaction drops from the chat, and a
-        second copy of a row this run already matched. After such a step, after
-        a form only the host saves, or with ``exact``, every row must prove that
-        nothing is lost: redacted text and a marker of output kept in a file
-        have no such digest, and a reply may not bring reasoning the row lacks.
+        second copy of a row this run already matched. After such a step, or
+        with ``exact``, every row must prove that nothing is lost: redacted text
+        and a marker of output kept in a file have no such digest, and a reply
+        may not bring reasoning the row lacks. The same holds after a message in
+        a form only the host saves, which is judged as the original it stands for.
         """
         strict, unproven = exact, False
+        originals = self._stored_originals(messages)
+        resaved = [id(msg) in originals for msg in messages]
+        views = [originals.get(id(msg), view) for msg, view in zip(messages, replay_messages)]
+        messages = [originals.get(id(msg), msg) for msg in messages]
 
         def blank(row) -> bool:
             return (row["role"] == "assistant"
@@ -1908,7 +1913,7 @@ class ReconcileMixin:
                     row["identity"] in matched or blank(row)):
                 strict = True
                 continue
-            resaved = False
+            strict = strict or resaved[at - 1]
             unproven = unproven or not (
                 row["identity"] and identity and all(i[1][:1] not in ("", "~") for i in (row["identity"], identity))
             ) or (msg.get("role") == "assistant" and not self._reply_adds_nothing(msg, row))
@@ -1918,13 +1923,11 @@ class ReconcileMixin:
             else:
                 # Without a comparable digest the text comparison below decides.
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
-                same = identity is not None and identity[0] == row["identity"][0]
-                if same and len(known) > 1:
-                    same = resaved = identity[0] in self._single_versions([identity[0]]) and self._host_saved_form(msg, row)
-                    strict = strict or resaved
-            if (not same or (strict and unproven) or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
+            if (not same or (strict and unproven) or row["conversation_id"] != conversation
+                    or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
-                    or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
+                    or not self._compaction_finds_row(views[at - 1], row)):
                 return cursor
             if row["identity"] is not None and row["identity"][1]:
                 matched.add(row["identity"])
@@ -1945,7 +1948,8 @@ class ReconcileMixin:
         if any(id(view) in cited for view in replay_messages[end:]):
             return False
         for at, row in pairs:
-            source = row if cited.get(id(replay_messages[at])) == row["store_id"] else self._store.get(cited.get(id(replay_messages[at])) or 0)
+            store_id = cited.get(id(replay_messages[at]))
+            source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
             if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
                 return False
         return True
@@ -1958,45 +1962,70 @@ class ReconcileMixin:
         cleaned = self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
         return cleaned is not None and said == cleaned[1]
 
-    def _host_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
-        """True when ``msg`` adds nothing to ``row``, the only stored version of that message.
+    def _stored_originals(self, messages) -> Dict[int, Dict[str, Any]]:
+        """For each message in a form only the host saves, by ``id``, a copy with the content LCM stored.
 
-        Two forms the host saves are certain: a tool result with images saved as
-        text, and a request without the note the host added for the model. The
-        host keeps the text it sent and an edit discards it, so sent text that
-        opens with the stored row proves the note. Any other difference can say
-        something new. That includes a cleared result: the host can add an
-        instruction to a result before clearing it.
+        Two such forms are certain: a tool result with images saved as text, and
+        a request without the note the host added for the model. The host keeps
+        the text it sent and an edit discards it, so sent text that opens with
+        the stored row proves the note. Any other difference can say something
+        new, a cleared or shortened result included. All rows with that host ID
+        must hold one provable version, and redacted text proves nothing.
         """
         if self._config.sensitive_patterns_enabled:
-            return False  # compaction gets the redacted text, which cannot be tied to the row
-        saved, kept = msg.get("content"), row.get("content")
-        if msg.get("role") != row.get("role") or not isinstance(saved, str) or not isinstance(kept, str) or not saved:
-            return False
-        if msg.get("role") == "user":
-            sent = msg.get("api_content")
-            return isinstance(sent, str) and kept.startswith(saved + "\n\n") and sent.startswith(kept)
-        if msg.get("role") != "tool" or not msg.get("tool_call_id") or msg.get("tool_call_id") != row.get("tool_call_id"):
-            return False
-        if (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name"):
-            return False
+            return {}
+        named = {}
+        for msg in messages:
+            content, sent = msg.get("content"), msg.get("api_content")
+            if not isinstance(content, str) or not content or not (
+                    (msg.get("role") == "tool" and msg.get("tool_call_id") and "[" in content)
+                    or (msg.get("role") == "user" and isinstance(sent, str) and sent.startswith(content + "\n\n"))):
+                continue
+            identity = host_message_identity(msg)
+            if identity is not None and identity[1]:
+                named[id(msg)] = (msg, *identity)
+        if not named:
+            return {}
+        here = _normalize_conversation_id_value(self._conversation_id)
+        uids = sorted({uid for _msg, uid, _digest in named.values()})
+        versions = self._store.recorded_host_uids(self._session_id, here, uids)
+        rows: dict[str, list] = {}
+        for store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, uids):
+            rows.setdefault(uid, []).append((store_id, digest, conversation))
+        found = {}
+        for key, (msg, uid, digest) in named.items():
+            stored = rows.get(uid, [])
+            kinds = {(kind, conversation) for _store_id, kind, conversation in stored}
+            if len(kinds) != 1 or len(versions.get(uid, ())) != 1 or digest in versions[uid]:
+                continue
+            kind, conversation = kinds.pop()
+            row = self._store.get(stored[0][0])
+            if kind[:1] in ("", "~") or conversation != here or row is None or row["role"] != msg["role"]:
+                continue
+            original = self._original_of_saved_form(msg, row)
+            if original is not None:
+                found[key] = original
+        return found
+
+    def _original_of_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any] | None:
+        """``msg`` with the content of ``row`` when it is only the host's saved form of it."""
+        saved, kept = msg["content"], row.get("content")
+        if not isinstance(kept, str):
+            return None
+        if msg["role"] == "user":
+            if not kept.startswith(saved + "\n\n") or not msg["api_content"].startswith(kept):
+                return None
+            return {**msg, "content": kept}
+        if (msg["tool_call_id"] != row.get("tool_call_id")
+                or (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name")):
+            return None
         if is_externalized_placeholder(kept):
             kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
         # Different images are saved as the same text, and an older build's row has no ID to tell them apart.
-        return (bool(kept) and _host_durable_parts_text(kept) == saved
-                and self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) == 1)
-
-    def _single_versions(self, uids) -> set[str]:
-        """Those of ``uids`` with one row in this session, of a provable version, in this conversation."""
-        found: dict[str, list] = {}
-        for _store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, sorted(set(uids))):
-            found.setdefault(uid, []).append((digest, conversation))
-        here = _normalize_conversation_id_value(self._conversation_id)
-        # Includes versions known only from rows an older build stored without IDs.
-        known = self._store.recorded_host_uids(self._session_id, here, sorted(found))
-        return {uid for uid, rows in found.items()
-                if len(rows) == 1 and len(known.get(uid, ())) == 1
-                and rows[0][0][:1] not in ("", "~") and rows[0][1] == here}
+        if (not kept or _host_durable_parts_text(kept) != saved
+                or self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) != 1):
+            return None
+        return {**msg, "content": json.loads(kept)}
 
     def _is_own_summary(self, msg: Dict[str, Any]) -> bool:
         """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
@@ -2007,14 +2036,14 @@ class ReconcileMixin:
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False
-        nodes = re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)
-        for node_id in nodes:
+        parts = []
+        for node_id in dict.fromkeys(re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)):
             node = self._dag.get_node(int(node_id))
             if node is not None and node.session_id == self._session_id:
                 label = {0: "Recent", 1: "Session Arc", 2: "Durable"}.get(node.depth, f"Depth-{node.depth}")
-                header = f"[{label} Summary (d{node.depth}, node {node.node_id})]"
-                text = text.replace(f"{header}\n{node.summary}\n[Expand for details: {node.expand_hint}]", "", 1)
-        return bool(nodes) and not text.replace("\n\n---\n\n", "").strip()
+                parts.append(f"[{label} Summary (d{node.depth}, node {node.node_id})]\n{node.summary}\n"
+                             f"[Expand for details: {node.expand_hint}]")
+        return bool(parts) and text == "\n\n---\n\n".join(parts)
 
     def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
         """Advance a live cursor past messages a second engine on this chat has stored.
@@ -2240,6 +2269,15 @@ class ReconcileMixin:
         )
 
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+        """Map messages to store_ids; a form only the host saves is matched as the original it stands for."""
+        originals = self._stored_originals(messages)
+        if not originals:
+            return self._match_store_ids(messages)
+        views = [originals.get(id(msg), msg) for msg in messages]
+        matched = self._match_store_ids(views)
+        return {id(msg): matched[id(view)] for msg, view in zip(messages, views) if id(view) in matched}
+
+    def _match_store_ids(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
         Matching starts strictly after ``_last_compacted_store_id`` so repeated
@@ -2261,11 +2299,8 @@ class ReconcileMixin:
                 break
             candidates.extend(page)
             next_candidate_after = page[-1]["store_id"]
-        pinned = self._rows_by_host_id(messages, candidates)
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
-            if id(msg) in pinned:
-                continue
             identity = self._message_replay_identity(msg)
             active_identity_counts[identity] = active_identity_counts.get(identity, 0) + 1
         stored_identity_counts: dict[tuple[Any, ...], int] = {}
@@ -2339,13 +2374,25 @@ class ReconcileMixin:
                 placeholder_identity_counts[raw_identity] = placeholder_identity_counts.get(raw_identity, 0) + 1
         self._current_compress_placeholder_identity_counts = placeholder_identity_counts
 
+        row_uids = self._store.host_uids_after(self._session_id, self._last_compacted_store_id)
+        message_uids = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
+
+        def may_be_same(msg: Dict[str, Any], probe_idx: int) -> bool:
+            """Equal text is not enough when both sides have a host ID: another ID is another message."""
+            row = candidates[probe_idx]
+            uid, row_uid = message_uids.get(id(msg)), row_uids.get(row["store_id"])
+            if uid is None or row_uid is None:
+                return True
+            return uid == row_uid and (msg.get("role") != "assistant" or self._reply_adds_nothing(msg, row))
+
         def find_raw_placeholder_match_index(
+            msg: Dict[str, Any],
             raw_identity: tuple[str, str, str, str],
             start_idx: int,
         ) -> int | None:
             probe_idx = start_idx
             while probe_idx < len(candidates):
-                if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                if stored_raw_placeholder_identity(probe_idx) == raw_identity and may_be_same(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -2354,7 +2401,7 @@ class ReconcileMixin:
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                raw_match_idx = find_raw_placeholder_match_index(raw_identity, start_idx)
+                raw_match_idx = find_raw_placeholder_match_index(msg, raw_identity, start_idx)
                 if raw_match_idx is not None:
                     return raw_match_idx
 
@@ -2363,12 +2410,13 @@ class ReconcileMixin:
             probe_idx = start_idx
             while probe_idx < len(candidates):
                 stored_identity = stored_identities[probe_idx]
-                if stored_identity == message_identity:
-                    return probe_idx
                 if (
-                    wanted_cleanup_identity is not None
-                    and stored_cleanup_identities[probe_idx] == wanted_cleanup_identity
-                ):
+                    stored_identity == message_identity
+                    or (
+                        wanted_cleanup_identity is not None
+                        and stored_cleanup_identities[probe_idx] == wanted_cleanup_identity
+                    )
+                ) and may_be_same(msg, probe_idx):
                     return probe_idx
                 probe_idx += 1
             return None
@@ -2382,17 +2430,13 @@ class ReconcileMixin:
             local_surplus_skips = dict(surplus_skips)
             probe_idx = start_store_idx
             for remaining_msg in messages[message_start_idx:]:
-                if pinned.get(id(remaining_msg), -1) >= probe_idx:
-                    matched_message_ids.add(id(remaining_msg))
-                    probe_idx = pinned[id(remaining_msg)] + 1
-                    continue
                 msg_content = normalize_content_value(remaining_msg.get("content")) or ""
                 if (
                     remaining_msg.get("store_id") is None
                     and self._content_has_externalized_placeholder_ref(msg_content)
                 ):
                     raw_identity = self._raw_externalized_placeholder_replay_identity(remaining_msg)
-                    raw_match_idx = find_raw_placeholder_match_index(raw_identity, probe_idx)
+                    raw_match_idx = find_raw_placeholder_match_index(remaining_msg, raw_identity, probe_idx)
                     if raw_match_idx is not None:
                         matched_message_ids.add(id(remaining_msg))
                         probe_idx = raw_match_idx + 1
@@ -2411,33 +2455,21 @@ class ReconcileMixin:
                 probe_idx = match_idx + 1
             return matched_message_ids
 
-        # A text match may not reach past the row of a later message known by ID.
-        ceilings, ceiling = [0] * len(messages), len(candidates)
-        for msg_idx in range(len(messages) - 1, -1, -1):
-            ceilings[msg_idx] = ceiling
-            ceiling = pinned.get(id(messages[msg_idx]), ceiling)
-
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
-            if id(msg) in pinned:
-                # Its text can equal a later message, so it is never matched by text.
-                if pinned[id(msg)] >= store_idx:
-                    ids_by_message_id[id(msg)] = candidates[pinned[id(msg)]]["store_id"]
-                    store_idx = pinned[id(msg)] + 1
-                continue
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
                 if placeholder_identity_counts.get(raw_identity, 0) > 1:
-                    match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if match_idx is not None:
                         ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                         store_idx = match_idx + 1
                 else:
                     # Prefer a later duplicate only when it does not orphan
                     # later active messages that still need monotonic mapping.
-                    first_match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
+                    first_match_idx = find_raw_placeholder_match_index(msg, raw_identity, store_idx)
                     if first_match_idx is not None:
                         baseline_suffix_ids = matched_remaining_message_ids(
                             msg_idx + 1,
@@ -2449,7 +2481,7 @@ class ReconcileMixin:
                     probe_idx = len(candidates) - 1
                     while first_match_idx is not None and probe_idx >= first_match_idx:
                         stored = candidates[probe_idx]
-                        if stored_raw_placeholder_identity(probe_idx) == raw_identity:
+                        if stored_raw_placeholder_identity(probe_idx) == raw_identity and may_be_same(msg, probe_idx):
                             candidate_suffix_ids = matched_remaining_message_ids(
                                 msg_idx + 1,
                                 probe_idx + 1,
@@ -2472,44 +2504,8 @@ class ReconcileMixin:
                 active_surplus_skips[message_identity] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
-            if match_idx is not None and match_idx < ceilings[msg_idx]:
+            if match_idx is not None:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
         return ids_by_message_id
-
-    def _rows_by_host_id(self, messages, candidates: list) -> dict[int, int]:
-        """Index in ``candidates`` of the row of each stored message, by host ID, or nothing at all.
-
-        Every message whose ID this chat knows must have exactly one row, in the
-        messages' order, with the same content or a form only the host saves.
-        Fixing some and matching the rest by text would push a neighbour onto
-        another copy, so one doubtful message leaves the whole list to the text.
-        Only messages before the first such row may lack one: an older build
-        stored them without IDs, and the text finds them below that row.
-        """
-        if not candidates or self._config.sensitive_patterns_enabled:
-            return {}
-        named = [(msg, identity) for msg in messages if (identity := host_message_identity(msg)) is not None]
-        uids = sorted({identity[0] for _msg, identity in named})
-        known = self._store.recorded_host_uids(self._session_id, self._conversation_id, uids)
-        single = self._single_versions(uids)
-        index = {row["store_id"]: at for at, row in enumerate(candidates)}
-        stored = self._store.host_id_rows(self._session_id, uids)
-        with_row = {uid for _store_id, uid, _digest, _chat in stored}
-        rows = {uid: (index[store_id], digest) for store_id, uid, digest, _chat in stored
-                if uid in single and store_id in index}
-        found, last = {}, -1
-        for msg, (uid, digest) in named:
-            if uid not in known or (uid not in with_row and not found):
-                continue
-            if uid not in rows or rows[uid][0] <= last:
-                return {}
-            last, stored_digest = rows[uid]
-            row = candidates[last]
-            if not (stored_digest == digest or self._host_saved_form(msg, row)) or not self._stored_payloads_verified(row, msg):
-                return {}
-            if msg.get("role") == "assistant" and not self._reply_adds_nothing(msg, row):
-                return {}  # the digest leaves out reasoning, which the row may lack
-            found[id(msg)] = last
-        return found

@@ -649,6 +649,13 @@ class MessageStore:
                     f"WHERE u.uid IN ({','.join('?' * len(chunk))}) AND m.session_id = ?", (*chunk, session_id)).fetchall()
         return sorted(tuple(row) for row in found)
 
+    def host_uids_after(self, session_id: str, store_id: int) -> Dict[int, str]:
+        """The host ID of each of this session's rows after ``store_id`` that has one."""
+        with self._write_lock:
+            return dict(self._conn.execute(
+                f"SELECT u.store_id, u.uid FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
+                "WHERE m.session_id = ? AND m.store_id > ?", (session_id, store_id)).fetchall())
+
     def count_tool_result_versions(self, session_id: str, tool_call_id: str) -> int:
         """How many different results this session stored for one tool call, with or without a host ID."""
         with self._write_lock:

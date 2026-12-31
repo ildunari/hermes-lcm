@@ -1305,15 +1305,61 @@ def test_a_leaf_cites_the_full_reply_over_its_stripped_copy(tmp_path):
         engine.shutdown()
 
 
-def test_one_row_whose_payload_is_gone_leaves_the_mapping_to_the_text(tmp_path, monkeypatch):
-    cfg, turn = _config(tmp_path), _turn(1)
-    _resume(cfg, tmp_path, turn)
+def _pair(tag, question, answer):
+    return _ids([{"role": "user", "content": question}, {"role": "assistant", "content": answer}], tag)
+
+
+def test_a_retry_does_not_inherit_the_ignore_match_of_an_older_reply(tmp_path, ignore_rules):
+    turns = [_pair("a", "Check", "Ready."), _pair("b", "Show results", "<think>First inspection</think>Done."),
+             _pair("c", "Check", "Ready."), _pair("d", "Show results", "<think>Internal polling</think>Done.")]
+    _resume(_config(tmp_path), tmp_path, sum(turns, []))
+    new = _pair("e", "Show results", "<think>Found a broken seal</think>Done.")
+    cfg = _config(tmp_path, ignore_message_patterns=["Internal polling"])
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), *turns[2], *new])
+    assert new[1]["content"] in [row[3] for row in rows]
+
+
+def test_a_leaf_keeps_the_first_answer_after_a_retry_of_the_second(tmp_path):
+    cfg = _config(tmp_path)
+    first = _pair("a", "Status?", "<think>First inspection</think>Done.")
+    saved = _annotate(first)
+    _resume(cfg, tmp_path, first)
+    prefix = [saved, first[1]]
+    _resume(cfg, tmp_path, prefix + _pair("b", "Status?", "<think>Second inspection</think>Done."))
+    retry = _pair("c", "Status?", "Rechecked.")
     engine = _engine(cfg, tmp_path)
     try:
-        rows = engine._store.get_session_messages(SID)
-        assert len(engine._rows_by_host_id(turn, rows)) == 4
-        monkeypatch.setattr(engine, "_stored_payloads_verified", lambda row, msg: row["role"] != "tool")
-        assert engine._rows_by_host_id(turn, rows) == {}
+        engine.ingest(prefix + retry)
+        assert _leaf_contents(engine, prefix, retry)[-1] == first[1]["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_a_hidden_prompt_that_repeats_a_summary_twice_is_kept(tmp_path):
+    cfg, turn = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        prompt = _stored_summary(engine)
+        prompt["content"] = "\n".join([prompt["content"]] * 2)
+        engine.on_session_end(SID, [])
+        engine.ingest([prompt, *turn])
+        assert engine._store.recorded_host_uids(SID, CHAT, [prompt["message_uid"]])
+    finally:
+        engine.shutdown()
+
+
+def test_a_quoted_payload_marker_does_not_displace_its_reply(tmp_path):
+    cfg = _config(tmp_path)
+    marker = "[Externalized payload: kind=raw_payload; role=user; chars=9; bytes=9; ref=old.json]"
+    first = _pair("a", marker, "I cannot open that file.")
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, first[:1], conversation_id=CHAT)
+    engine.shutdown()
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(first)
+        _resume(cfg, tmp_path, first + _ids(first, "b"))
+        assert first[1]["content"] in _leaf_contents(engine, first, _turn(3))
     finally:
         engine.shutdown()
 
