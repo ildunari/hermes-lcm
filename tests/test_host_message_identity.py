@@ -1424,6 +1424,7 @@ def test_a_reply_kept_in_a_file_keeps_the_leaf_on_its_own_turn(tmp_path):
     engine = _engine(cfg, tmp_path)
     try:
         engine.ingest(window)
+        assert any("[Externalized payload:" in r["content"] for r in engine._store.get_session_messages(SID))
         assert len(engine._get_store_id_map_for_messages(window)) == 4
         assert new[1]["content"] in _leaf_contents(engine, window, _turn(3))
     finally:
@@ -1495,5 +1496,46 @@ def test_a_saved_notice_cites_its_own_reply(tmp_path):
         engine.ingest(live)
         engine.ingest([saved, live[1]])
         assert _leaf_contents(engine, [saved, live[1]], _turn(3))[-1] == "Ready."
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("ignore_plain", [False, True])
+def test_a_fuller_reply_is_not_taken_for_its_stripped_row(tmp_path, ignore_rules, ignore_plain):
+    cfg = _config(tmp_path)
+    first, later = _pair("a", "Status?", "Ready."), _pair("b", "Continue", "Done.")
+    saved = _annotate(first)
+    _resume(cfg, tmp_path, first + later)
+    _resume(cfg, tmp_path, first)
+    if ignore_plain:
+        cfg = _config(tmp_path, ignore_message_patterns=[r"^Done\.$"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        prefix = [saved, first[1]]
+        engine.ingest(prefix)
+        full = dict(later[1], content="<think>Checked the seal.</think>Done.")
+        window = prefix + [later[0], full]
+        engine.ingest(window)
+        assert full["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+        assert full["content"] in _leaf_contents(engine, window, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+def test_a_later_copy_does_not_mark_the_fresh_tail_as_compacted(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=2)
+    first, second = _pair("a", "Start.", "Ready."), _pair("b", "Inspect.", "Done.")
+    retry = _pair("c", "Inspect.", "<think>Seal broken.</think>Done.")
+    _store_without_ids(cfg, tmp_path, first)
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(first)
+        engine.ingest(first + second)
+        _resume(cfg, tmp_path, first)
+        active = engine.compress(first + second, force=True, current_tokens=50_000)
+        engine.ingest(active + retry)
+        engine.compress(active + retry, force=True, current_tokens=50_000)
+        leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
+        assert [engine._store.get(i)["content"] for i in leaf.source_ids] == ["Inspect.", "Done."]
     finally:
         engine.shutdown()

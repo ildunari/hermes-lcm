@@ -2293,17 +2293,26 @@ class ReconcileMixin:
         return matched
 
     def _without_other_messages_rows(self, messages, matched: dict[int, int]) -> dict[int, int]:
-        """``matched`` without the rows not recorded under the message's own host ID.
+        """``matched`` without the rows that are not the message itself, for messages with a host ID.
 
         An ignore rule that matches a stored row drops the message mapped to it,
-        so equal text is not enough there. A message without an ID keeps its match.
+        so equal text is not enough there: the row needs the same host ID, and a
+        reply may not bring reasoning the row lacks.
         """
-        named = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
+        named = {id(msg): (msg, identity[0]) for msg in messages if (identity := host_message_identity(msg)) is not None}
         if not named:
             return matched
         own = {(store_id, uid) for store_id, uid, _digest, _conversation in self._store.host_id_rows(
-            self._session_id, sorted(set(named.values())))}
-        return {key: store_id for key, store_id in matched.items() if key not in named or (store_id, named[key]) in own}
+            self._session_id, sorted({uid for _msg, uid in named.values()}))}
+
+        def is_own(key: int, store_id: int) -> bool:
+            msg, uid = named[key]
+            if (store_id, uid) not in own:
+                return False
+            row = self._store.get(store_id) if msg.get("role") == "assistant" else None
+            return msg.get("role") != "assistant" or (row is not None and self._reply_adds_nothing(msg, row))
+
+        return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
 
     def _own_rows(self, messages: List[Dict[str, Any]], matched: dict[int, int]) -> dict[int, int]:
         """The stored row of each message that has one with its host ID and content, by ``id``."""
@@ -2322,19 +2331,27 @@ class ReconcileMixin:
                 self._session_id, sorted({uid for _view, uid, _digest in named.values()})):
             if conversation == here and store_id > self._last_compacted_store_id:
                 rows.setdefault((uid, digest), []).append(store_id)
-        own, last = {}, 0
-        for key, (view, uid, digest) in named.items():
-            store_ids = rows.get((uid, digest), [])
-            if matched.get(key) in store_ids:
-                last = matched[key]
-                continue
-            # Of several copies, take the next one in the chat's order.
-            for store_id in sorted(store_ids, key=lambda store_id: (store_id <= last, store_id)):
-                row = self._store.get(store_id)
-                if (row is not None and row["role"] == view.get("role") and self._stored_payloads_verified(row, view)
-                        and (row["role"] != "assistant" or self._reply_adds_nothing(view, row))):
-                    own[key] = last = store_id
-                    break
+
+        def holds(store_id: int, view: Dict[str, Any]) -> bool:
+            row = self._store.get(store_id)
+            return (row is not None and row["role"] == view.get("role") and self._stored_payloads_verified(row, view)
+                    and (row["role"] != "assistant" or self._reply_adds_nothing(view, row)))
+
+        # From the end, so that no row is taken from behind the next message's
+        # row: a leaf's newest source marks everything before it as compacted.
+        own: dict[int, int] = {}
+        ceiling = None
+        for msg in reversed(messages):
+            key, current = id(msg), matched.get(id(msg))
+            if key in named and (current is None or key in originals or msg.get("role") == "assistant"):
+                view, uid, digest = named[key]
+                store_ids = [i for i in rows.get((uid, digest), []) if ceiling is None or i < ceiling]
+                if current is None or (key in originals and current not in store_ids) or not holds(current, view):
+                    found = next((i for i in reversed(store_ids) if holds(i, view)), None)
+                    if found is not None:
+                        own[key] = current = found
+            if current is not None:
+                ceiling = current if ceiling is None else min(ceiling, current)
         return own
 
     def _match_store_ids(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
