@@ -5900,10 +5900,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return self._redact_active_replay_messages(messages)
 
         n = len(messages)
-        if not n and self._ingest_cursor_needs_reconcile:
+        if (not n and self._ingest_cursor_needs_reconcile
+                and self._store.chat_has_host_ids(self._session_id, self._conversation_id)):
             # Nothing to compare with the store yet. The host closes a temporary
             # compaction agent with an empty list and its engine can still serve
-            # the chat, so the check stays due for the first real list.
+            # the chat, so the check stays due for the first real list. Without
+            # recorded IDs that check could take a resent message for an old one.
             return self._redact_active_replay_messages(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor

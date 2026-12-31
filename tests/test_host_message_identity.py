@@ -12,7 +12,10 @@ moves the cursor only over an unbroken run of messages that equals the newest
 stored rows one for one. An affected chat repeats its window once, then never.
 """
 
+import json
+import sys
 import threading
+import types
 from copy import deepcopy
 
 import pytest
@@ -719,16 +722,28 @@ def test_a_blank_reply_the_compaction_dropped_does_not_repeat_the_window(tmp_pat
     _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(live)])
 
 
+def _host_shortens(monkeypatch):
+    """Stand in for the host function that turns an old result into one line."""
+    stubs = types.ModuleType("agent.compaction.stubs")
+    stubs._summarize_tool_result = lambda name, args, content, disposition=None: (
+        f"[terminal] exit {json.loads(content)['exit_code']}" if content.startswith("{") else f"[terminal] {len(content)} chars")
+    monkeypatch.setitem(sys.modules, "agent.compaction", types.ModuleType("agent.compaction"))
+    monkeypatch.setitem(sys.modules, "agent.compaction.stubs", stubs)
+
+
 @pytest.mark.parametrize("saved", [
     "Image loaded\n[screenshot]", "[Old tool output cleared to save context space]",
-    "[Duplicate tool output \u2014 same content as a more recent call]", "[terminal] ran `step 2` -> exit 0",
+    "[Duplicate tool output \u2014 same content as a more recent call]", "[terminal] 4 chars",
 ], ids=["image", "cleared", "duplicate", "one-line"])
-def test_a_tool_result_the_host_shortened_does_not_repeat_the_window(tmp_path, saved):
+def test_a_tool_result_the_host_shortened_does_not_repeat_the_window(tmp_path, monkeypatch, saved):
+    _host_shortens(monkeypatch)
     cfg = _config(tmp_path)
     live = [m for k in range(1, 7) for m in _turn(k)]
     live[6]["tool_name"] = "terminal"
     if saved.startswith("Image"):
         live[6]["content"] = PARTS
+    elif saved.startswith("[terminal]"):
+        live[6]["content"] = "done"
     _resume(cfg, tmp_path, [*live[:8], BLANK, *live[8:]])
     replay = deepcopy(live)
     replay[6]["content"] = saved
@@ -862,5 +877,68 @@ def test_a_trimmed_request_without_proof_of_a_host_note_is_kept(tmp_path, sent):
     engine = _engine(cfg, tmp_path)
     try:
         assert _check(engine, [edited, *live[1:]], 0) == 0
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("host", [True, False], ids=["host-function", "no-host-function"])
+@pytest.mark.parametrize("edit", ["[terminal] corrected result\nfailed checks: 3", "[terminal] 5 chars"])
+def test_an_edited_result_that_looks_shortened_is_kept(tmp_path, monkeypatch, edit, host):
+    if host:
+        _host_shortens(monkeypatch)
+    cfg, turn = _config(tmp_path), _turn(1)
+    turn[2].update(tool_name="terminal", content="done")
+    _resume(cfg, tmp_path, turn)
+    edited = dict(turn[2], content=edit)
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [*turn[:2], edited, turn[3]])
+
+
+@pytest.mark.parametrize("saved", ["[terminal] exit 1", "[Old tool output cleared to save context space]"])
+def test_a_shortened_result_cites_its_newest_version(tmp_path, monkeypatch, saved):
+    _host_shortens(monkeypatch)
+    cfg, turn = _config(tmp_path), _turn(1)
+    turn[2].update(tool_name="terminal", content='{"output":"OK","exit_code":0}')
+    _resume(cfg, tmp_path, turn[:3])
+    turn[2]["content"] = '{"output":"fatal","exit_code":1}'
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        results = [r["store_id"] for r in engine._store.get_session_messages(SID) if r["role"] == "tool"]
+        cited = engine._get_store_ids_for_messages([*turn[:2], dict(turn[2], content=saved), turn[3]])
+        assert len(results) == 2 and results[1] in cited and results[0] not in cited
+    finally:
+        engine.shutdown()
+
+
+def test_the_second_engine_keeps_an_edit_that_redacts_to_the_same_text(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    prefix = _turn(1)
+    _resume(cfg, tmp_path, prefix)
+    one, two = _engine(cfg, tmp_path), _engine(cfg, tmp_path)
+    message = dict(_turn(2)[0], content="password=examplePassOne")
+    try:
+        one.ingest(prefix)
+        two.ingest(prefix)
+        one.ingest([*prefix, message])
+        two.ingest([*prefix, dict(message, content="password=examplePassTwo")])
+        assert sum("password=" in (r["content"] or "") for r in two._store.get_session_messages(SID)) == 2
+    finally:
+        one.shutdown()
+        two.shutdown()
+
+
+def test_an_empty_close_does_not_adopt_a_resend_in_a_chat_without_ids(tmp_path):
+    cfg = _config(tmp_path)
+    ask = {"role": "user", "content": "Begin", "message_uid": "u"}
+    reply = {"role": "assistant", "content": "Ready", "message_uid": "a"}
+    old = dict(ask, content="Continue", message_uid="old", timestamp=LIVE)
+    seed = _engine(cfg, tmp_path)
+    seed._store.append_batch(SID, [ask, reply, old], conversation_id=CHAT)
+    seed.shutdown()
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([ask, reply, dict(old, message_uid="resent", timestamp=LIVE + 1)])
+        assert sum(r["content"] == "Continue" for r in engine._store.get_session_messages(SID)) == 2
     finally:
         engine.shutdown()
