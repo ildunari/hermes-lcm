@@ -1853,3 +1853,25 @@ def test_an_edit_around_a_quoted_payload_marker_is_kept_after_a_saved_image(tmp_
     _replay_saved_window(cfg, tmp_path, first + photo, first + saved_photo)
     edited = dict(first[2], content="Valve leak confirmed. " + marker)
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [*first[:2], edited, first[3], *photo])
+
+
+@pytest.mark.parametrize("case", ["two-markers", "json-text"])
+def test_a_plain_resume_keeps_an_edited_tool_result(tmp_path, case):
+    cfg = _config(tmp_path)
+    first, second = _turn(1), _turn(2)
+    if case == "two-markers":
+        marker = maybe_externalize_tool_output(
+            "Valve log page 4", session_id=SID, tool_call_id="log",
+            config=replace(cfg, large_output_externalization_enabled=True), force=True)["placeholder"]
+        first[2]["content"] = "Valve status unverified. " + marker
+        new = marker + " Valve leak confirmed. " + marker
+    else:
+        first[2]["content"] = json.dumps(PARTS, sort_keys=True)
+        new = IMAGE_TEXT
+    _resume(cfg, tmp_path, first + second)
+    edited = dict(first[2], content=new)
+    window = [*first[:2], edited, first[3], *second]
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, window)
+    settled = _resume(cfg, tmp_path, window)  # the window can repeat once after such an edit
+    assert _resume(cfg, tmp_path, window) == settled
+    assert _resume(cfg, tmp_path, window) == settled

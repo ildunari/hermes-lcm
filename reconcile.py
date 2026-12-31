@@ -1845,6 +1845,12 @@ class ReconcileMixin:
             return cursor
         recorded = self._store.recorded_host_uids(
             self._session_id, self._conversation_id, [uid for uid, _digest in named.values()])
+        # Text that reads like a saved image result, but whose stored row is no such image.
+        shots = [messages[at] for at, (uid, digest) in named.items()
+                 if messages[at].get("role") == "tool" and digest and digest not in recorded.get(uid, (digest,))
+                 and "[screenshot]" in (normalize_content_value(messages[at].get("content")) or "")]
+        images = self._stored_originals(shots) if shots else {}
+        not_images = set() if self._config.sensitive_patterns_enabled else {id(msg) for msg in shots if id(msg) not in images}
         for at, (uid, digest) in named.items():
             digests = recorded.get(uid)
             if digests is None:
@@ -1854,7 +1860,8 @@ class ReconcileMixin:
             # The host shortens stored tool results, which the text match knows.
             # Any other change under the same ID is a new version to store.
             if at in scaffolds or ("" not in digests and (
-                    messages[at].get("role") != "tool" or self._says_more_than_its_reference(messages[at]))):
+                    messages[at].get("role") != "tool" or id(messages[at]) in not_images
+                    or self._says_more_than_its_reference(messages[at]))):
                 shown = host_message_identity(messages[at], redacted=replay_messages[at])
                 if shown is None or shown[1] not in digests:
                     return at
@@ -1867,8 +1874,8 @@ class ReconcileMixin:
         The text match reads the file such a reference names, so it cannot see a change in that text.
         """
         text = (normalize_content_value(msg.get("content")) or "").strip()
-        if extract_all_externalized_payload_refs(text) and not is_externalized_placeholder(text):
-            return True
+        if extract_all_externalized_payload_refs(text) and (not is_externalized_placeholder(text) or "]" in text[:-1]):
+            return True  # the placeholder pattern also spans two markers and the text between them
         _head, pointer, tail = text.rpartition("full result: ")
         return bool(pointer) and "\n" in tail
 
