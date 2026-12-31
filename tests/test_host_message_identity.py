@@ -24,6 +24,7 @@ from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import _HOST_RESULTS_NOTE, host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
+from hermes_lcm.tokens import count_message_tokens
 
 from .test_lcm_core import _FakeTimeoutRegexEngine
 from .test_resume_replay_dedupe import BASE, CHAT, SID, _config, _engine, _expected, _host_view, _resume, _stored, _tool_turn
@@ -1566,5 +1567,40 @@ def test_a_fuller_replay_does_not_mark_the_fresh_tail_as_compacted(tmp_path):
         engine.compress(active + retry, force=True, current_tokens=50_000)
         leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
         assert [engine._store.get(i)["content"] for i in leaf.source_ids] == ["Continue.", "Done."]
+    finally:
+        engine.shutdown()
+
+
+def test_a_resume_stores_a_request_that_only_opens_like_a_host_note(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    quote = {"role": "user", "message_uid": "manual",
+             "content": "[Current user objective preserved from compacted history]\nCheck the oxygen sensor."}
+    turn = _turn(1)[1:]
+    old = deepcopy(turn)
+    old[1]["content"] = "a prior result"
+    _store_without_ids(cfg, tmp_path, old)
+    _resume(_config(tmp_path, ignore_message_patterns=[r"^\[Current user objective"]), tmp_path, [quote, *turn])
+    other = _engine(cfg, tmp_path)
+    try:
+        other.on_session_start(SID, conversation_id="other-chat", platform="desktop")
+        other.ingest([BLANK])
+    finally:
+        other.shutdown()
+    assert _expected([quote])[0] in _resume(cfg, tmp_path, [quote, *turn, *_turn(29)])
+
+
+def test_a_corrected_notice_leaves_the_full_reply_to_the_next_leaf(tmp_path):
+    live = _pair("x", "Background job finished.", "<think>Checked B.</think>Done.")
+    saved = _annotate(live)
+    size = count_message_tokens(saved)
+    cfg = _config(tmp_path, fresh_tail_count=2, dynamic_leaf_chunk_enabled=True,
+                  leaf_chunk_tokens=size, dynamic_leaf_chunk_max=size)
+    _store_without_ids(cfg, tmp_path, [saved, live[1]])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([live[0], dict(live[1], content="Done.")])
+        engine.compress([saved, live[1], *_pair("z", "Third?", "Underway.")], force=True, current_tokens=50_000)
+        leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
+        assert [engine._store.get(i)["content"] for i in leaf.source_ids] == [live[1]["content"]]
     finally:
         engine.shutdown()

@@ -1942,9 +1942,21 @@ class ReconcileMixin:
                 matched.add(row["identity"])
             pairs.append((at - 1, row))
             at -= 1
-        if at > floor or (strict and not self._compaction_cites(replay_messages, pairs, end)):
+        if at > floor or (strict and not (
+                self._opening_is_known(messages[cursor:start]) and self._compaction_cites(replay_messages, pairs, end))):
             return cursor
         return end
+
+    def _opening_is_known(self, opening: List[Dict[str, Any]]) -> bool:
+        """True when each message before a run is LCM's own summary or note, or is stored. Its first words prove nothing."""
+        for msg in opening:
+            identity = host_message_identity(msg)
+            digests = self._store.recorded_host_uids(
+                self._session_id, self._conversation_id, [identity[0]]).get(identity[0], ()) if identity else ()
+            if msg.get("role") != "system" and not self._is_own_summary(msg) and not (
+                    identity and identity[1][:1] not in ("", "~") and identity[1] in digests):
+                return False
+        return True
 
     def _compaction_cites(self, replay_messages, pairs: list, end: int) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
@@ -2319,18 +2331,30 @@ class ReconcileMixin:
 
         return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
 
+    def _row_holds(self, store_id: int, msg: Dict[str, Any]) -> bool:
+        """True when a row with the host ID and digest of ``msg`` also holds all of its reasoning and payloads."""
+        row = self._store.get(store_id)
+        return (row is not None and row["role"] == msg.get("role") and self._stored_payloads_verified(row, msg)
+                and (row["role"] != "assistant" or self._reply_adds_nothing(msg, row)))
+
     def _first_row_of(self, messages: List[Dict[str, Any]], before: List[Dict[str, Any]]) -> int | None:
         """The first row not yet compacted of ``messages``, which come after ``before``.
 
-        By host ID, and by text for a message that has no row with its ID.
+        By host ID when that row holds the message, else by text, else any row with the ID.
         """
-        uids = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
-        own: dict[str, int] = {}
-        for store_id, uid, _digest, _conversation in self._store.host_id_rows(self._session_id, sorted(set(uids.values()))):
+        named = {id(msg): identity for msg in messages if (identity := host_message_identity(msg)) is not None}
+        rows: dict[str, list[tuple[int, str]]] = {}
+        for store_id, uid, digest, _conversation in self._store.host_id_rows(
+                self._session_id, sorted({uid for uid, _digest in named.values()})):
             if store_id > self._last_compacted_store_id:
-                own.setdefault(uid, store_id)
+                rows.setdefault(uid, []).append((store_id, digest))
         matched = self._match_store_ids([*before, *messages])
-        found = [own.get(uids.get(id(msg), ""), matched.get(id(msg))) for msg in messages]
+        found = []
+        for msg in messages:
+            uid, digest = named.get(id(msg), ("", ""))
+            versions = rows.get(uid, [])
+            own = next((i for i, kept in versions if digest and kept == digest and self._row_holds(i, msg)), None)
+            found.append(own or matched.get(id(msg)) or (versions[0][0] if versions else None))
         return min((store_id for store_id in found if store_id is not None), default=None)
 
     def _own_rows(
@@ -2353,11 +2377,6 @@ class ReconcileMixin:
             if conversation == here and store_id > self._last_compacted_store_id:
                 rows.setdefault((uid, digest), []).append(store_id)
 
-        def holds(store_id: int, view: Dict[str, Any]) -> bool:
-            row = self._store.get(store_id)
-            return (row is not None and row["role"] == view.get("role") and self._stored_payloads_verified(row, view)
-                    and (row["role"] != "assistant" or self._reply_adds_nothing(view, row)))
-
         # From the end, so that no row is taken from behind the next message's
         # row: a leaf's newest source marks everything before it as compacted.
         own: dict[int, int] = {}
@@ -2367,8 +2386,8 @@ class ReconcileMixin:
             if key in named and (current is None or key in originals or msg.get("role") == "assistant"):
                 view, uid, digest = named[key]
                 store_ids = [i for i in rows.get((uid, digest), []) if ceiling is None or i < ceiling]
-                if current is None or (key in originals and current not in store_ids) or not holds(current, view):
-                    found = next((i for i in reversed(store_ids) if holds(i, view)), None)
+                if current is None or (key in originals and current not in store_ids) or not self._row_holds(current, view):
+                    found = next((i for i in reversed(store_ids) if self._row_holds(i, view)), None)
                     if found is not None:
                         own[key] = current = found
             if current is not None:
