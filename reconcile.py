@@ -1959,8 +1959,9 @@ class ReconcileMixin:
         said, kept = normalize_content_value(msg.get("content")) or "", row.get("content") or ""
         if said == kept:
             return True
-        cleaned = self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
-        return cleaned is not None and said == cleaned[1]
+        opened = self._message_replay_identity(row, stored_row=True)  # reads a reply kept in a payload file
+        cleaned = self._active_cleanup_replay_identity(opened)
+        return said == opened[1] or (cleaned is not None and said == cleaned[1])
 
     def _stored_originals(self, messages) -> Dict[int, Dict[str, Any]]:
         """For each message in a form only the host saves, by ``id``, a copy with the content LCM stored.
@@ -2036,14 +2037,14 @@ class ReconcileMixin:
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False
-        parts = []
-        for node_id in dict.fromkeys(re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)):
-            node = self._dag.get_node(int(node_id))
-            if node is not None and node.session_id == self._session_id:
-                label = {0: "Recent", 1: "Session Arc", 2: "Durable"}.get(node.depth, f"Depth-{node.depth}")
-                parts.append(f"[{label} Summary (d{node.depth}, node {node.node_id})]\n{node.summary}\n"
-                             f"[Expand for details: {node.expand_hint}]")
-        return bool(parts) and text == "\n\n---\n\n".join(parts)
+        node_ids = {int(i) for i in re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)}
+        nodes = [node for i in node_ids if (node := self._dag.get_node(i)) is not None and node.session_id == self._session_id]
+        nodes.sort(key=lambda node: (-node.depth, node.created_at, node.node_id))  # the order LCM renders them in
+        labels = {0: "Recent", 1: "Session Arc", 2: "Durable"}
+        return bool(nodes) and text == "\n\n---\n\n".join(
+            f"[{labels.get(node.depth, f'Depth-{node.depth}')} "
+            f"Summary (d{node.depth}, node {node.node_id})]\n{node.summary}\n[Expand for details: {node.expand_hint}]"
+            for node in nodes)
 
     def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
         """Advance a live cursor past messages a second engine on this chat has stored.
@@ -2378,12 +2379,17 @@ class ReconcileMixin:
         message_uids = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
 
         def may_be_same(msg: Dict[str, Any], probe_idx: int) -> bool:
-            """Equal text is not enough when both sides have a host ID: another ID is another message."""
+            """Equal text is not enough for a message with a host ID.
+
+            A row with another ID is another message, and a reply that brings
+            reasoning the row lacks is not that row, whoever stored it.
+            """
             row = candidates[probe_idx]
-            uid, row_uid = message_uids.get(id(msg)), row_uids.get(row["store_id"])
-            if uid is None or row_uid is None:
+            uid = message_uids.get(id(msg))
+            if uid is None:
                 return True
-            return uid == row_uid and (msg.get("role") != "assistant" or self._reply_adds_nothing(msg, row))
+            return (row_uids.get(row["store_id"], uid) == uid
+                    and (msg.get("role") != "assistant" or self._reply_adds_nothing(msg, row)))
 
         def find_raw_placeholder_match_index(
             msg: Dict[str, Any],

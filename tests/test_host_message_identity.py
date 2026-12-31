@@ -1383,3 +1383,67 @@ def test_an_annotated_request_after_rows_of_an_older_build_does_not_repeat(tmp_p
         assert engine._get_store_ids_for_messages(replay) == rows[:len(replay)]
     finally:
         engine.shutdown()
+
+
+def _store_without_ids(cfg, tmp_path, messages):
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, messages, conversation_id=CHAT)
+    engine.shutdown()
+
+
+@pytest.mark.parametrize("ignore_old", [False, True])
+def test_a_new_reply_is_not_taken_for_an_older_builds_row(tmp_path, ignore_rules, ignore_old):
+    cfg = _config(tmp_path)
+    old = _pair("old", "Status?", "Ready.")
+    _annotate(old)
+    _store_without_ids(cfg, tmp_path, old + _pair("past", "Continue", "<think>Old result</think>Done."))
+    current = _pair("current", "Status?", "Ready.")
+    saved = _annotate(current)
+    _resume(cfg, tmp_path, current)
+    if ignore_old:
+        cfg = _config(tmp_path, ignore_message_patterns=["Old result"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        prefix = [saved, current[1]]
+        engine.ingest(prefix)
+        new = _pair("new", "Continue", "<think>New result</think>Done.")
+        engine.ingest(prefix + new)
+        assert new[1]["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+        assert new[1]["content"] in _leaf_contents(engine, prefix + new, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+def test_a_reply_kept_in_a_file_keeps_the_leaf_on_its_own_turn(tmp_path):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=100)
+    _store_without_ids(cfg, tmp_path, _pair("old", "Report?", "Still running.")
+                       + _pair("past", "Continue", "<think>Old result</think>Done."))
+    report = "<think>Checked the original log.</think>All inspections passed. " + "Transcript with timestamps. " * 5
+    new = _pair("new", "Continue", "<think>New result</think>Done.")
+    window = _pair("current", "Report?", report) + new
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        assert len(engine._get_store_id_map_for_messages(window)) == 4
+        assert new[1]["content"] in _leaf_contents(engine, window, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("rendered_order", [True, False])
+def test_a_summary_of_two_nodes_must_have_the_order_lcm_renders(tmp_path, rendered_order):
+    cfg, turn = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        recent = _stored_summary(engine)
+        arc = engine._dag.add_node(SummaryNode(session_id=SID, depth=1, summary="First phase.", expand_hint="phase one"))
+        blocks = [f"[Session Arc Summary (d1, node {arc})]\nFirst phase.\n[Expand for details: phase one]", recent["content"]]
+        prompt = dict(recent, content="\n\n---\n\n".join(blocks if rendered_order else blocks[::-1]))
+        assert engine._is_own_summary(prompt) is rendered_order
+        rendered = [m for m in engine._assemble_context(None, _turn(3)) if m.get("display_kind") == "hidden"]
+        assert rendered[0]["content"] == "\n\n---\n\n".join(blocks)
+        engine.on_session_end(SID, [])
+        engine.ingest([prompt, *turn])
+        assert (prompt["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]) is not rendered_order
+    finally:
+        engine.shutdown()
