@@ -1886,13 +1886,9 @@ class ReconcileMixin:
         views = [originals.get(id(msg), view) for msg, view in zip(messages, replay_messages)]
         messages = [originals.get(id(msg), msg) for msg in messages]
 
-        def blank(row) -> bool:
-            return (row["role"] == "assistant"
-                    and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
-
         identities = [host_message_identity(msg) for msg in messages]
         uids = [identity[0] if identity else None for identity in identities]
-        while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and blank(rows[0]):
+        while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and self._is_blank_reply(rows[0]):
             rows, strict = rows[1:], True
         newest = rows[0]["identity"] if rows else None
         if newest is None or uids.count(newest[0]) != 1:
@@ -1910,7 +1906,7 @@ class ReconcileMixin:
                 break
             msg, identity = messages[at - 1], identities[at - 1]
             if not (row["identity"] and identity and row["identity"][0] == identity[0]) and (
-                    row["identity"] in matched or blank(row)):
+                    row["identity"] in matched or self._is_blank_reply(row)):
                 strict = True
                 continue
             strict = strict or resaved[at - 1]
@@ -1935,16 +1931,22 @@ class ReconcileMixin:
             at -= 1
         if at > floor or (strict and not (
                 (cursor >= start or (start == 1 and self._is_own_summary(messages[0])))
-                and self._compaction_cites(replay_messages, pairs, end))):
+                and self._compaction_cites(replay_messages, pairs, end, rows, matched))):
             return cursor
         return end
 
-    def _compaction_cites(self, replay_messages, pairs: list, end: int) -> bool:
+    def _is_blank_reply(self, row: Dict[str, Any]) -> bool:
+        """True for a stored reply with nothing visible in it."""
+        return (row["role"] == "assistant"
+                and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
+
+    def _compaction_cites(self, replay_messages, pairs: list, end: int, rows: list, matched: set) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
 
         Compaction maps messages by text on its own, so an older copy of a reply
         can win there and push a neighbour out of range. A message after the run
-        is about to be stored, so it must not already match an older row.
+        is about to be stored, so it must not already match an older row, now or
+        later: behind the last cited row there may only be copies of this run.
         """
         cited = self._get_store_id_map_for_messages(replay_messages)
         if any(id(view) in cited for view in replay_messages[end:]):
@@ -1954,7 +1956,10 @@ class ReconcileMixin:
             source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
             if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
                 return False
-        return True
+        last = cited[id(replay_messages[pairs[0][0]])]
+        if rows[-1]["store_id"] > last:
+            return False  # not all rows behind it were read
+        return all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last)
 
     def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when a reply is the stored text, or that text without its reasoning."""

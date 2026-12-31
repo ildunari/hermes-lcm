@@ -1668,3 +1668,21 @@ def test_a_second_leaf_keeps_fresh_reasoning_after_redaction(tmp_path):
         assert engine._store.get(leaf.source_ids[-1])["content"] == b[1]["content"]
     finally:
         engine.shutdown()
+
+
+def test_a_resend_after_a_saved_image_cites_the_fresh_reply(tmp_path):
+    cfg = _config(tmp_path)
+    live = _turn(1)
+    saved = _with_image(live)
+    old = _pair("old", "Next?", "<think>Old finding.</think>Done.")
+    retry = _pair("retry", "Next?", "<think>Fresh finding.</think>Done.")
+    _resume(cfg, tmp_path, live + old)
+    _store_with_ids(cfg, tmp_path, live)  # the replay after the follow-up was undone
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest(saved)
+        engine.ingest(saved + retry)
+        assert _leaf_contents(engine, saved + retry, _turn(3))[-1] == retry[1]["content"]
+    finally:
+        engine.shutdown()
