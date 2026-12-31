@@ -785,7 +785,7 @@ def test_a_store_row_with_content_still_stops_the_run(tmp_path):
 def _stored_summary(engine, extra=""):
     """A summary as LCM renders it from a node this session really has."""
     node = engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Work so far.", expand_hint="earlier work"))
-    return dict(_lcm_summary(), content=(
+    return dict(_lcm_summary(), display_kind="hidden", content=(
         f"[Recent Summary (d0, node {node})]\nWork so far.\n[Expand for details: earlier work]{extra}"))
 
 
@@ -1234,5 +1234,41 @@ def test_a_leaf_cites_the_right_turn_once_redaction_is_enabled(tmp_path):
     try:
         engine.ingest(window)
         assert new["content"] in _leaf_contents(engine, window, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+def test_a_resend_after_a_duplicated_tail_is_cited_by_its_own_row(tmp_path):
+    cfg = _config(tmp_path)
+    ask, ready, again, old = _ids([
+        {"role": "user", "content": "Status?"}, {"role": "assistant", "content": "Ready."},
+        {"role": "user", "content": "Continue"}, {"role": "assistant", "content": "<think>Old</think>Done."}])
+    saved = _annotate([ask])
+    _resume(cfg, tmp_path, [ask, ready, again, old])
+    _store_with_ids(cfg, tmp_path, [again, old])
+    engine = _engine(cfg, tmp_path)
+    try:
+        window = [saved, ready, again, old]
+        engine.ingest(window)
+        new = dict(old, message_uid="retry-a", content="<think>New</think>Done.")
+        window = [*window, dict(again, message_uid="retry-u"), new]
+        engine.ingest(window)
+        assert _leaf_contents(engine, window, _turn(3))[-1] == new["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_a_user_who_quotes_the_summary_is_kept(tmp_path, ignore_rules):
+    cfg = _config(tmp_path)
+    engine = _engine(cfg, tmp_path)
+    quote = {"role": "user", "content": _stored_summary(engine)["content"], "message_uid": "user-quote"}
+    engine.shutdown()
+    reply = {"role": "assistant", "content": "I see the quote.", "message_uid": "reply"}
+    _resume(_config(tmp_path, ignore_message_patterns=[r"^\[Recent Summary"]), tmp_path, [quote, reply])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([quote, reply])
+        assert engine._store.recorded_host_uids(SID, CHAT, ["user-quote"])
     finally:
         engine.shutdown()

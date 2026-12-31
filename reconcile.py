@@ -2002,8 +2002,8 @@ class ReconcileMixin:
         """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
         text = msg.get("content")
         identity = host_message_identity(msg)
-        if msg.get("role") != "user" or msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
-            return False  # a reply quoting it, or the host merged a message into it
+        if msg.get("role") != "user" or msg.get("display_kind") != "hidden" or msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
+            return False  # somebody quoting it, or the host merged a message into it
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False
@@ -2261,7 +2261,7 @@ class ReconcileMixin:
                 break
             candidates.extend(page)
             next_candidate_after = page[-1]["store_id"]
-        pinned = self._host_saved_form_rows(messages, candidates)
+        pinned = self._rows_by_host_id(messages, candidates)
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
             if id(msg) in pinned:
@@ -2411,6 +2411,12 @@ class ReconcileMixin:
                 probe_idx = match_idx + 1
             return matched_message_ids
 
+        # A text match may not reach past the row of a later message known by ID.
+        ceilings, ceiling = [0] * len(messages), len(candidates)
+        for msg_idx in range(len(messages) - 1, -1, -1):
+            ceilings[msg_idx] = ceiling
+            ceiling = pinned.get(id(messages[msg_idx]), ceiling)
+
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
@@ -2466,31 +2472,37 @@ class ReconcileMixin:
                 active_surplus_skips[message_identity] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
-            if match_idx is not None:
+            if match_idx is not None and match_idx < ceilings[msg_idx]:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
         return ids_by_message_id
 
-    def _host_saved_form_rows(self, messages, candidates: list) -> dict[int, int]:
-        """Index in ``candidates`` of the row of each message the host saved in another form, by host ID."""
+    def _rows_by_host_id(self, messages, candidates: list) -> dict[int, int]:
+        """Index in ``candidates`` of the row of each message whose host ID has one row, with the same content.
+
+        A form only the host saves counts as the same content. Rows out of the
+        messages' order prove nothing about the order, so then none is used.
+        """
         named = {}
         for msg in messages:
-            identity = host_message_identity(msg) if msg.get("role") in ("tool", "user") else None
-            if identity is not None:
+            identity = host_message_identity(msg)
+            if identity is not None and identity[1]:
                 named[id(msg)] = identity
-        if not named or not candidates:
+        if not named or not candidates or self._config.sensitive_patterns_enabled:
             return {}
-        # With several stored versions nothing says which one the host saved.
+        # With several stored rows nothing says which one the host means.
         single = self._single_versions(uid for uid, _digest in named.values())
         index = {row["store_id"]: at for at, row in enumerate(candidates)}
-        rows: dict[str, tuple[int, str]] = {}
-        for store_id, uid, digest, _chat in self._store.host_id_rows(self._session_id, sorted(single)):
-            if store_id in index:
-                rows.setdefault(uid, (index[store_id], digest))
-        found = {}
+        rows = {uid: (index[store_id], digest)
+                for store_id, uid, digest, _chat in self._store.host_id_rows(self._session_id, sorted(single))
+                if store_id in index}
+        found, last = {}, -1
         for msg in messages:
             uid, digest = named.get(id(msg), ("", ""))
-            if uid in rows and rows[uid][1] != digest and self._host_saved_form(msg, candidates[rows[uid][0]]):
-                found[id(msg)] = rows[uid][0]
+            if uid not in rows or not (rows[uid][1] == digest or self._host_saved_form(msg, candidates[rows[uid][0]])):
+                continue
+            if rows[uid][0] <= last:
+                return {}
+            last = found[id(msg)] = rows[uid][0]
         return found
