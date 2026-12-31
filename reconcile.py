@@ -216,15 +216,6 @@ def host_message_identity(
     return uid, digest if redacted is None else "~" + digest
 
 
-# What Hermes adds for the model to a turn started by background results. It saves the turn without it.
-_HOST_NOTICE_KINDS = ("process_complete", "async_delegation_complete")
-_HOST_RESULTS_NOTE = (
-    "\n\n[Check these results against your last answer. Continue any outstanding work and report "
-    "new findings, failures or corrections. If you already verified and reported every result "
-    "and nothing needs action, return an empty response without tools or a recap.]"
-)
-
-
 def _same_replay_stamp(msg: dict, row: dict) -> bool:
     stored = row.get("observed_at") if row.get("observed_at_source") == "host_message_timestamp" else None
     # Gateway replay strips the timestamp key from assistant and tool rows.
@@ -1943,25 +1934,10 @@ class ReconcileMixin:
             pairs.append((at - 1, row))
             at -= 1
         if at > floor or (strict and not (
-                self._opening_is_known(messages[cursor:start]) and self._compaction_cites(replay_messages, pairs, end))):
+                (cursor >= start or (start == 1 and self._is_own_summary(messages[0])))
+                and self._compaction_cites(replay_messages, pairs, end))):
             return cursor
         return end
-
-    def _opening_is_known(self, opening: List[Dict[str, Any]]) -> bool:
-        """True when each message before a run is LCM's own summary, or stored exactly. Its first words prove nothing.
-
-        A reply never counts: its digest leaves out reasoning.
-        """
-        for msg in opening:
-            if self._is_own_summary(msg):
-                continue
-            identity = host_message_identity(msg)
-            if msg.get("role") == "assistant" or identity is None or identity[1][:1] in ("", "~"):
-                return False
-            if identity[1] not in self._store.recorded_host_uids(
-                    self._session_id, self._conversation_id, [identity[0]]).get(identity[0], ()):
-                return False
-        return True
 
     def _compaction_cites(self, replay_messages, pairs: list, end: int) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
@@ -1992,21 +1968,18 @@ class ReconcileMixin:
     def _stored_originals(self, messages) -> Dict[int, Dict[str, Any]]:
         """For each message in a form only the host saves, by ``id``, a copy with the content LCM stored.
 
-        Two such forms are certain: a tool result with images saved as text, and
-        a turn without the one fixed note Hermes adds to background results,
-        when the text it sent has that note. Any other difference can say
-        something new, a cleared or shortened result and an edited request
-        included. All rows with that host ID must hold one provable version, and
-        redacted text proves nothing.
+        Only one such form is accepted: a tool result with images saved as text,
+        which its call ID ties to one row. Any other difference can say something
+        new, a cleared or shortened result and an edited request included. All
+        rows with that host ID must hold one provable version, and redacted text
+        proves nothing.
         """
         if self._config.sensitive_patterns_enabled:
             return {}
         named = {}
         for msg in messages:
             content = msg.get("content")
-            if not isinstance(content, str) or not content or not (
-                    (msg.get("role") == "tool" and msg.get("tool_call_id") and "[" in content)
-                    or msg.get("role") == "user"):
+            if msg.get("role") != "tool" or not msg.get("tool_call_id") or not isinstance(content, str) or "[" not in content:
                 continue
             identity = host_message_identity(msg)
             if identity is not None and identity[1]:
@@ -2039,12 +2012,6 @@ class ReconcileMixin:
         saved, kept = msg["content"], row.get("content")
         if not isinstance(kept, str):
             return None
-        if msg["role"] == "user":
-            sent = msg.get("api_content")
-            if (msg.get("display_kind") not in _HOST_NOTICE_KINDS or kept != saved + _HOST_RESULTS_NOTE
-                    or not isinstance(sent, str) or not sent.startswith(kept)):
-                return None
-            return {**msg, "content": kept}
         if (msg["tool_call_id"] != row.get("tool_call_id")
                 or (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name")):
             return None
@@ -2297,22 +2264,14 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
-    def _get_store_id_map_for_messages(
-        self, messages: List[Dict[str, Any]], following: List[Dict[str, Any]] | None = None,
-    ) -> dict[int, int]:
-        """Map messages to store_ids: by text, then corrected for each message whose own row is proven.
-
-        The correction never moves another message's match. It needs a row with
-        the message's host ID and the same content, or the original of a form
-        only the host saves. ``following`` are the messages after these in the
-        chat: a correction takes no row from behind theirs.
-        """
-        matched = self._match_store_ids(messages)
-        try:
-            matched.update(self._own_rows(messages, matched, following or []))
-        except Exception as exc:
-            logger.warning("LCM lookup of rows by host ID failed; keeping the text match: %s", exc)
-        return matched
+    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+        """Map messages to store_ids by text; an image result saved as text is matched as the original LCM stored."""
+        originals = self._stored_originals(messages)
+        if not originals:
+            return self._match_store_ids(messages)
+        views = [originals.get(id(msg), msg) for msg in messages]
+        matched = self._match_store_ids(views)
+        return {id(msg): matched[id(view)] for msg, view in zip(messages, views) if id(view) in matched}
 
     def _without_other_messages_rows(self, messages, matched: dict[int, int]) -> dict[int, int]:
         """``matched`` without the rows that are not the message itself, for messages with a host ID.
@@ -2335,75 +2294,6 @@ class ReconcileMixin:
             return msg.get("role") != "assistant" or (row is not None and self._reply_adds_nothing(msg, row))
 
         return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
-
-    def _row_holds(self, store_id: int, msg: Dict[str, Any]) -> bool:
-        """True when a row with the host ID and digest of ``msg`` also holds all of its reasoning and payloads."""
-        row = self._store.get(store_id)
-        return (row is not None and row["role"] == msg.get("role") and self._stored_payloads_verified(row, msg)
-                and (row["role"] != "assistant" or self._reply_adds_nothing(msg, row)))
-
-    def _same_text(self, store_id: int, msg: Dict[str, Any]) -> bool:
-        """True when the row has exactly the text of ``msg``, reasoning included."""
-        row = self._store.get(store_id)
-        return row is not None and self._message_replay_identity(row, stored_row=True) == self._message_replay_identity(msg)
-
-    def _first_row_of(self, messages: List[Dict[str, Any]], before: List[Dict[str, Any]]) -> int | None:
-        """The first row not yet compacted of ``messages``, which come after ``before``.
-
-        By host ID when that row holds the message, else by text, else any row with the ID.
-        """
-        named = {id(msg): identity for msg in messages if (identity := host_message_identity(msg)) is not None}
-        rows: dict[str, list[tuple[int, str]]] = {}
-        for store_id, uid, digest, _conversation in self._store.host_id_rows(
-                self._session_id, sorted({uid for uid, _digest in named.values()})):
-            if store_id > self._last_compacted_store_id:
-                rows.setdefault(uid, []).append((store_id, digest))
-        matched = self._match_store_ids([*before, *messages])
-        found = []
-        for msg in messages:
-            uid, digest = named.get(id(msg), ("", ""))
-            versions = rows.get(uid, [])
-            own = next((i for i, kept in versions if digest and kept == digest and self._row_holds(i, msg)), None)
-            found.append(own or matched.get(id(msg)) or (versions[0][0] if versions else None))
-        return min((store_id for store_id in found if store_id is not None), default=None)
-
-    def _own_rows(
-        self, messages: List[Dict[str, Any]], matched: dict[int, int], following: List[Dict[str, Any]],
-    ) -> dict[int, int]:
-        """The stored row of each message that has one with its host ID and content, by ``id``."""
-        originals = self._stored_originals(messages)
-        named = {}
-        for msg in messages:
-            view = originals.get(id(msg), msg)
-            identity = host_message_identity(view)
-            if identity is not None and identity[1][:1] not in ("", "~"):
-                named[id(msg)] = (view, *identity)
-        if not named:
-            return {}
-        here = _normalize_conversation_id_value(self._conversation_id)
-        rows: dict[tuple[str, str], list[int]] = {}
-        for store_id, uid, digest, conversation in self._store.host_id_rows(
-                self._session_id, sorted({uid for _view, uid, _digest in named.values()})):
-            if conversation == here and store_id > self._last_compacted_store_id:
-                rows.setdefault((uid, digest), []).append(store_id)
-
-        # From the end, so that no row is taken from behind the next message's
-        # row: a leaf's newest source marks everything before it as compacted.
-        own: dict[int, int] = {}
-        ceiling = self._first_row_of(following, messages) if following else None
-        for msg in reversed(messages):
-            key, current = id(msg), matched.get(id(msg))
-            if key in named and (current is None or key in originals or msg.get("role") == "assistant"):
-                view, uid, digest = named[key]
-                store_ids = [i for i in rows.get((uid, digest), []) if ceiling is None or i < ceiling]
-                if (current is None or (key in originals and current not in store_ids) or not self._row_holds(current, view)
-                        or (current not in store_ids and not self._same_text(current, view))):
-                    found = next((i for i in reversed(store_ids) if self._row_holds(i, view)), None)
-                    if found is not None:
-                        own[key] = current = found
-            if current is not None:
-                ceiling = current if ceiling is None else min(ceiling, current)
-        return own
 
     def _match_store_ids(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.

@@ -23,7 +23,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
-from hermes_lcm.reconcile import _HOST_RESULTS_NOTE, host_message_identity
+from hermes_lcm.reconcile import host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
 from hermes_lcm.tokens import count_message_tokens
 
@@ -859,25 +859,21 @@ def test_compaction_cites_the_row_of_an_image_result_saved_as_text(tmp_path):
         engine.shutdown()
 
 
-NOTE = _HOST_RESULTS_NOTE
+NOTE = "\n\n[Check these results against your last answer.]"
 
 
-def test_a_request_the_host_annotated_does_not_repeat_the_window(tmp_path):
-    """Hermes adds a note to a background-job turn, saves it without, and keeps the text it sent."""
+def test_a_request_the_host_annotated_repeats_once_then_settles(tmp_path):
+    """Hermes saves a background-job turn without the note it sent. That can also be an edit, so it is stored."""
     cfg = _config(tmp_path)
     live = [m for k in range(1, 7) for m in _turn(k)]
-    live[8]["display_kind"] = "process_complete"
     replay = deepcopy(live)
     live[8]["content"] += NOTE
     replay[8]["api_content"] = live[8]["content"] + "\n\n<context>recalled</context>"
     _resume(cfg, tmp_path, live)
-    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
-    engine = _engine(cfg, tmp_path)
-    try:
-        rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
-        assert engine._get_store_ids_for_messages(replay) == rows[:len(replay)]
-    finally:
-        engine.shutdown()
+    window = [_lcm_summary(), *_host_view(replay)]
+    rows = _resume(cfg, tmp_path, window)
+    assert _expected([replay[8]])[0] in rows
+    _resumes_add_only_new_turns(cfg, tmp_path, window)
 
 
 @pytest.mark.parametrize("sent", [None, "Request 1", "something else"])
@@ -1192,25 +1188,6 @@ def test_an_image_text_is_not_mapped_when_an_older_build_stored_another_image(tm
     assert _cited_results(cfg, tmp_path, replay) == []
 
 
-def test_a_leaf_cites_the_first_answer_to_a_repeated_question(tmp_path):
-    """The repeat equals the saved form of the first question word for word."""
-    cfg = _config(tmp_path)
-    ask, first = _ids([{"role": "user", "content": "Status?"}, {"role": "assistant", "content": "<think>First</think>Done."}])
-    saved = _annotate([ask])
-    _resume(cfg, tmp_path, [ask, first])
-    retry = dict(_turn(2)[0], content="Status?")
-    second = dict(first, message_uid="second", content="<think>Second</think>Done.")
-    engine = _engine(cfg, tmp_path)
-    try:
-        engine.ingest([saved, first, retry, second])
-        assert _stored(cfg, tmp_path) == _expected([ask, first, retry, second])
-        sources = engine._get_store_id_map_for_messages([saved, first, retry, second])
-        assert len(set(sources.values())) == 4
-        assert _leaf_contents(engine, [saved, first], [retry, second]) == [ask["content"], first["content"]]
-    finally:
-        engine.shutdown()
-
-
 @pytest.mark.parametrize("first", [True, False], ids=["quote-first", "after-the-summary"])
 def test_a_reply_that_quotes_the_summary_is_kept(tmp_path, first):
     cfg, _messages = _chat(tmp_path, turns=1)
@@ -1364,27 +1341,6 @@ def test_a_quoted_payload_marker_does_not_displace_its_reply(tmp_path):
         engine.ingest(first)
         _resume(cfg, tmp_path, first + _ids(first, "b"))
         assert first[1]["content"] in _leaf_contents(engine, first, _turn(3))
-    finally:
-        engine.shutdown()
-
-
-def test_an_annotated_request_after_rows_of_an_older_build_does_not_repeat(tmp_path):
-    """The opening messages are known only by adoption; their rows carry no ID."""
-    cfg = _config(tmp_path)
-    old, live = [m for k in (1, 2) for m in _turn(k)], [m for k in (3, 4) for m in _turn(k)]
-    engine = _engine(cfg, tmp_path)
-    engine._store.append_batch(SID, old, conversation_id=CHAT)
-    engine.shutdown()
-    _resume(cfg, tmp_path, old)
-    saved = _annotate(live)
-    _resume(cfg, tmp_path, old + live)
-    assert _stored(cfg, tmp_path) == _expected(old + live)
-    replay = [*old, saved, *live[1:]]
-    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
-    engine = _engine(cfg, tmp_path)
-    try:
-        rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
-        assert engine._get_store_ids_for_messages(replay) == rows[:len(replay)]
     finally:
         engine.shutdown()
 
@@ -1607,7 +1563,8 @@ def test_a_corrected_notice_leaves_the_full_reply_to_the_next_leaf(tmp_path):
         engine.shutdown()
 
 
-def test_a_saved_notice_does_not_move_the_next_leaf_onto_another_reply(tmp_path):
+@pytest.mark.parametrize("tail", [[], _pair("z", "Third?", "Underway.")])
+def test_a_saved_notice_does_not_move_the_next_leaf_onto_another_reply(tmp_path, tail):
     live = _pair("x", "Background job finished.", "Done.")
     saved = _annotate(live)
     size = count_message_tokens(saved)
@@ -1619,7 +1576,7 @@ def test_a_saved_notice_does_not_move_the_next_leaf_onto_another_reply(tmp_path)
         engine.ingest(live[:1])
         other = _engine(cfg, tmp_path)
         try:
-            other.ingest(_pair("y", "Earlier status?", "<think>Valve is broken.</think>Done."))
+            other.ingest(_pair("y", "Earlier status?", "<think>Valve is broken.</think>Done.") + tail)
         finally:
             other.shutdown()
         engine.ingest(live)
@@ -1654,3 +1611,60 @@ def test_a_blank_row_does_not_hide_an_edited_opening(tmp_path, role):
     finally:
         other.shutdown()
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [edited, objective, *turn, *_turn(29)])
+
+
+@pytest.mark.parametrize("missing_payload", [True, False])
+def test_a_resume_keeps_every_message_before_a_run(tmp_path, missing_payload):
+    cfg = _config(tmp_path)
+    objective = {"role": "user", "message_uid": "objective",
+                 "content": "[Current user objective preserved from compacted history]\n" + "Inspect valve A. " * 200}
+    engine = _engine(cfg, tmp_path)
+    try:
+        summary = _stored_summary(engine)
+        if missing_payload:
+            size = len(objective["content"])
+            marker = f"[Externalized payload: kind=raw_payload; role=user; chars={size}; bytes={size}; ref=missing.json]"
+            engine._store._append_protected_batch(
+                SID, [dict(objective, content=marker)], conversation_id=CHAT, host_ids=[host_message_identity(objective)])
+        else:
+            engine.ingest([objective])
+    finally:
+        engine.shutdown()
+    turn = _turn(1)[1:]
+    _store_without_ids(cfg, tmp_path, [turn[0], dict(turn[1], content="prior result"), turn[2]])
+    _resume(cfg, tmp_path, turn)
+    other = _engine(cfg, tmp_path)
+    try:
+        other.on_session_start(SID, conversation_id="other-chat", platform="desktop")
+        other.ingest([BLANK])
+    finally:
+        other.shutdown()
+    engine = _engine(cfg, tmp_path)
+    try:
+        if missing_payload:
+            engine.ingest([objective, *turn])
+            assert objective["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+        else:
+            engine.ingest([summary, objective, dict(summary, message_uid="client-copy"), *turn])
+            assert engine._store.recorded_host_uids(SID, CHAT, ["client-copy"])
+    finally:
+        engine.shutdown()
+
+
+def test_a_second_leaf_keeps_fresh_reasoning_after_redaction(tmp_path):
+    a = _pair("a", "Status?", "<think>First</think>Done.")
+    saved = _annotate(a)
+    b = _pair("b", "Continue", "<think>Second</think>Done.")
+    size = count_message_tokens(saved) + count_message_tokens(a[1])
+    opts = dict(fresh_tail_count=2, dynamic_leaf_chunk_enabled=True, leaf_chunk_tokens=size, dynamic_leaf_chunk_max=size)
+    _resume(_config(tmp_path, **opts), tmp_path, [
+        *a, *_pair("d", "Status?", "Unknown."), *_pair("c", "Continue", "<think>Old</think>Done.")])
+    engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, **opts), tmp_path)
+    try:
+        window = [saved, a[1], *b]
+        engine.ingest(window)
+        engine.compress(window + _pair("z", "Now?", "Final."), force=True, current_tokens=50_000)
+        leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
+        assert engine._store.get(leaf.source_ids[-1])["content"] == b[1]["content"]
+    finally:
+        engine.shutdown()

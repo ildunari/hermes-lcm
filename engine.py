@@ -6353,10 +6353,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "[Externalized payload: kind=raw_payload;"
         )
 
-    def _get_store_ids_for_messages(
-        self, messages: List[Dict[str, Any]], following: List[Dict[str, Any]] | None = None,
-    ) -> List[int]:
-        ids_by_message_id = self._get_store_id_map_for_messages(messages, following)
+    def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
+        ids_by_message_id = self._get_store_id_map_for_messages(messages)
         return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
 
     # -- Internal: summarization -------------------------------------------
