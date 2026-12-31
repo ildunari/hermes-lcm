@@ -1947,19 +1947,47 @@ class ReconcileMixin:
         can win there and push a neighbour out of range. A message after the run
         is about to be stored, so it must not already match an older row, now or
         later: behind the last cited row there may only be copies of this run.
+        Compaction drops the opening scaffolds and looks up a part of the window
+        again, so both views must hold, and no other reply may read like one here.
         """
-        cited = self._get_store_id_map_for_messages(replay_messages)
-        if any(id(view) in cited for view in replay_messages[end:]):
-            return False
-        for at, row in pairs:
-            store_id = cited.get(id(replay_messages[at]))
-            source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
-            if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
+        first = next((at for at, view in enumerate(replay_messages)
+                      if not self._is_replayed_context_scaffold_message(view)), 0)
+        for begin in sorted({0, first}):
+            cited = self._get_store_id_map_for_messages(replay_messages[begin:])
+            if any(id(view) in cited for view in replay_messages[max(begin, end):]):
                 return False
-        last = cited[id(replay_messages[pairs[0][0]])]
-        if rows[-1]["store_id"] > last:
-            return False  # not all rows behind it were read
-        return all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last)
+            here = [(at, row) for at, row in pairs if at >= begin]
+            for at, row in here:
+                store_id = cited.get(id(replay_messages[at]))
+                source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
+                if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
+                    return False
+            if not here:
+                continue
+            last = cited[id(replay_messages[here[0][0]])]
+            if rows[-1]["store_id"] > last:
+                return False  # not all rows behind it were read
+            if not all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last):
+                return False
+        return not self._another_reply_reads_the_same([row for _at, row in pairs if row["role"] == "assistant"])
+
+    def _another_reply_reads_the_same(self, replies: list) -> bool:
+        """True when the store holds a reply that differs from one of ``replies`` only in its reasoning."""
+        def shown(row):
+            return self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
+
+        contents: dict[tuple, set] = {}
+        for row in replies:
+            contents.setdefault(shown(row), set()).add(row["content"])
+        if any(len(kept) > 1 for kept in contents.values()):
+            return True
+        after = self._last_compacted_store_id
+        while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
+            after = page[-1]["store_id"]
+            for row in page:
+                if row["role"] == "assistant" and (kept := contents.get(shown(row))) and row["content"] not in kept:
+                    return True
+        return False
 
     def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when a reply is the stored text, or that text without its reasoning."""

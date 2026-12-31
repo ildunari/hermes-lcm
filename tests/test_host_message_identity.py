@@ -1686,3 +1686,24 @@ def test_a_resend_after_a_saved_image_cites_the_fresh_reply(tmp_path):
         assert _leaf_contents(engine, saved + retry, _turn(3))[-1] == retry[1]["content"]
     finally:
         engine.shutdown()
+
+
+def test_a_leaf_after_a_saved_screenshot_cites_the_retried_answer(tmp_path):
+    cfg = _config(tmp_path)
+    first = _turn(1)
+    _with_image(first)
+    first[-1]["content"] = "<think>Valve A is broken.</think>Done."
+    answer = dict(first[-1], message_uid="retry", content="<think>Valve B is sealed.</think>Done.")
+    retry = [*first[:-1], answer]
+    objective = {"role": "user", "message_uid": "objective",
+                 "content": "[Current user objective preserved from compacted history]\nInspect the valve."}
+    _resume(cfg, tmp_path, first)
+    _store_with_ids(cfg, tmp_path, [objective, *retry])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        window = [objective, *_with_image(retry)]
+        engine.ingest(window)
+        assert _leaf_contents(engine, window, _pair("tail", "Next?", "Waiting."))[-1] == answer["content"]
+    finally:
+        engine.shutdown()
