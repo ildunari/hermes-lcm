@@ -1959,8 +1959,11 @@ class ReconcileMixin:
             return isinstance(sent, str) and kept.startswith(saved + "\n\n") and sent.startswith(kept)
         if msg.get("role") != "tool" or not msg.get("tool_call_id") or msg.get("tool_call_id") != row.get("tool_call_id"):
             return False
+        if (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name"):
+            return False
         if saved == _HOST_CLEARED_RESULT:
-            return True
+            # The host can add a reload rule to a loaded skill before clearing it.
+            return row.get("tool_name") != "skill_view"
         if is_externalized_placeholder(kept):
             kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
         return bool(kept) and _host_durable_parts_text(kept) == saved
@@ -1971,8 +1974,25 @@ class ReconcileMixin:
         for _store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, sorted(set(uids))):
             found.setdefault(uid, set()).add((digest, conversation))
         here = _normalize_conversation_id_value(self._conversation_id)
+        # Includes versions known only from rows an older build stored without IDs.
+        known = self._store.recorded_host_uids(self._session_id, here, sorted(found))
         return {uid for uid, kinds in found.items()
-                if len(kinds) == 1 and all(digest[:1] not in ("", "~") and chat == here for digest, chat in kinds)}
+                if len(kinds) == 1 and len(known.get(uid, ())) == 1
+                and all(digest[:1] not in ("", "~") and chat == here for digest, chat in kinds)}
+
+    def _is_own_summary(self, msg: Dict[str, Any]) -> bool:
+        """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
+        text = msg.get("content")
+        identity = host_message_identity(msg)
+        if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
+                self._session_id, self._conversation_id, [identity[0]]):
+            return False
+        nodes = re.findall(r"^\[([\w -]+ Summary \(d\d+, node (\d+)\))\]$", text, re.MULTILINE)
+        for label, node_id in nodes:
+            node = self._dag.get_node(int(node_id))
+            if node is not None and node.session_id == self._session_id:
+                text = text.replace(f"[{label}]\n{node.summary}\n[Expand for details: {node.expand_hint}]", "", 1)
+        return bool(nodes) and not text.replace("\n\n---\n\n", "").strip()
 
     def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
         """Advance a live cursor past messages a second engine on this chat has stored.
@@ -1983,7 +2003,7 @@ class ReconcileMixin:
         """
         try:
             start = cursor
-            while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
+            while start < len(messages) and self._is_own_summary(messages[start]):
                 start += 1
             first = host_message_identity(messages[start]) if start < len(messages) else None
             if first is None or not self._store.recorded_host_uids(self._session_id, self._conversation_id, [first[0]]):

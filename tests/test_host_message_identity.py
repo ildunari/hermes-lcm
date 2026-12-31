@@ -19,6 +19,7 @@ import pytest
 
 from hermes_lcm import command, message_patterns, tools
 from hermes_lcm.command import _delete_clean_candidates_atomically
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import host_message_identity
@@ -781,12 +782,19 @@ def test_a_store_row_with_content_still_stops_the_run(tmp_path):
         engine.shutdown()
 
 
+def _stored_summary(engine, extra=""):
+    """A summary as LCM renders it from a node this session really has."""
+    node = engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Work so far.", expand_hint="earlier work"))
+    return dict(_lcm_summary(), content=(
+        f"[Recent Summary (d0, node {node})]\nWork so far.\n[Expand for details: earlier work]{extra}"))
+
+
 def test_an_engine_closed_with_no_messages_does_not_repeat_the_window(tmp_path):
     """The host closes a temporary compaction agent with an empty list, then its engine serves the chat."""
     cfg, messages = _chat(tmp_path)
-    window = [_lcm_summary(), *_host_view(messages)]
     engine = _engine(cfg, tmp_path)
     try:
+        window = [_stored_summary(engine), *_host_view(messages)]
         engine.on_session_end(SID, [])
         engine.ingest(window + _host_view(_turn(20)))
     finally:
@@ -1041,3 +1049,47 @@ def test_a_note_the_host_adds_to_a_pruned_result_is_kept(tmp_path):
     ruled = dict(turn[2], content="[skill_view] name=x (4 chars) \u2014 full result: ~/.hermes/cache/pruned/x.txt\n\n## Skill Safety Rule\nReload it.")
     rows = _resume(cfg, tmp_path, [_lcm_summary(), *turn[:2], ruled, turn[3]])
     assert any("Skill Safety Rule" in row[3] for row in rows)
+
+
+def test_an_empty_close_keeps_an_edit_that_opens_like_a_scaffold(tmp_path):
+    cfg, turn = _chat(tmp_path, turns=1)
+    edited = dict(turn[0], content="[Current user objective preserved from compacted history]\nShip Friday.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([edited, *turn[1:]])
+        assert edited["content"] in [r["content"] for r in engine._store.get_session_messages(SID)]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("extra", ["", "\n\nAnd ship it Friday."], ids=["summary-only", "with-new-text"])
+def test_a_closed_engine_skips_only_a_summary_it_can_rebuild(tmp_path, extra):
+    cfg, messages = _chat(tmp_path)
+    engine = _engine(cfg, tmp_path)
+    try:
+        summary = _stored_summary(engine, extra)
+        before = engine._store.get_session_count(SID)
+        engine.on_session_end(SID, [])
+        engine.ingest([summary, *_host_view(messages)])
+        added = engine._store.get_session_count(SID) - before
+        assert (added == 0) is (extra == "")
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("why", ["adopted-original", "skill-rule", "tool-name"])
+def test_a_cleared_result_that_may_stand_for_another_version_is_not_mapped(tmp_path, why):
+    cfg, turn = _config(tmp_path), _turn(1)
+    name = {"skill-rule": "skill_view", "tool-name": None}.get(why, "terminal")
+    turn[2]["tool_name"] = name
+    if why == "adopted-original":
+        engine = _engine(cfg, tmp_path)
+        engine._store.append_batch(SID, turn[:3], conversation_id=CHAT)
+        engine.shutdown()
+        _resume(cfg, tmp_path, turn[:3])
+        _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content="corrected"), turn[3]])
+    else:
+        _resume(cfg, tmp_path, turn)
+    cleared = dict(turn[2], content=CLEARED, tool_name=name or "terminal")
+    assert _cited_results(cfg, tmp_path, [*turn[:2], cleared, turn[3]]) == []
