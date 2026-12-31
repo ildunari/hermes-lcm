@@ -5900,6 +5900,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return self._redact_active_replay_messages(messages)
 
         n = len(messages)
+        if not n and self._ingest_cursor_needs_reconcile:
+            # Nothing to compare with the store yet. The host closes a temporary
+            # compaction agent with an empty list and its engine can still serve
+            # the chat, so the check stays due for the first real list.
+            return self._redact_active_replay_messages(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor
         ignored_original_messages = [False] * n
@@ -5968,6 +5973,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     messages, self._ingest_cursor, replay_messages=reconcile_messages, ignored=ignored_original_messages,
                 )
             self._ingest_cursor_needs_reconcile = False
+        elif cursor < n:
+            self._ingest_cursor = self._skip_rows_another_engine_stored(messages, cursor, replay_messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
             cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)

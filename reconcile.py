@@ -169,6 +169,19 @@ def _host_durable_parts_text(content: Any) -> str | None:
     return "\n".join(rendered) if saw_media else None
 
 
+def _is_host_result_stub(content: Any, tool_name: Any) -> bool:
+    """True for the text Hermes leaves when it shortens an old tool result.
+
+    Mirrors hermes-agent ``agent/compaction/stubs.py``: a cleared result, a
+    pointer to a newer identical result, or one line opening with the tool name.
+    """
+    if not isinstance(content, str):
+        return False
+    return (content == "[Old tool output cleared to save context space]"
+            or content.startswith("[Duplicate tool output")
+            or bool(tool_name) and content.startswith(f"[{tool_name}] "))
+
+
 def host_message_identity(
     msg: Dict[str, Any], *, comparable: bool = True, redacted: Dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
@@ -1801,7 +1814,8 @@ class ReconcileMixin:
         content, up to the last row. Anything else keeps the text match's answer.
         """
         try:
-            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
+            # Twice the replay leaves room for stored rows the run steps over.
+            rows = self._store.get_session_tail_host_ids(self._session_id, 2 * len(messages) + 64)
             if not rows:
                 return cursor
             # Judge scaffolds on the view the text match used: a quarantined
@@ -1867,10 +1881,21 @@ class ReconcileMixin:
         return replaced and self._is_ignored_active_replay_placeholder(view, text)
 
     def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
-        """End of the run of messages that equals the newest stored rows, or ``cursor``."""
+        """End of the run of messages that equals the newest stored rows, or ``cursor``.
+
+        No message is ever stepped over. Two kinds of stored row are: a reply
+        with nothing visible in it, which compaction drops from the chat, and a
+        second copy of a row this run already matched.
+        """
+        def blank(row) -> bool:
+            return (row["role"] == "assistant"
+                    and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
+
         identities = [host_message_identity(msg) for msg in messages]
         uids = [identity[0] if identity else None for identity in identities]
-        newest = rows[0]["identity"]
+        while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and blank(rows[0]):
+            rows = rows[1:]
+        newest = rows[0]["identity"] if rows else None
         if newest is None or uids.count(newest[0]) != 1:
             return cursor
         end = uids.index(newest[0]) + 1
@@ -1879,23 +1904,69 @@ class ReconcileMixin:
             return cursor
         conversation = _normalize_conversation_id_value(self._conversation_id)
         stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
+        matched: set[tuple[str, str]] = set()
         for row in rows:
             if at <= floor:
                 break
             msg, identity = messages[at - 1], identities[at - 1]
+            if not (row["identity"] and identity and row["identity"][0] == identity[0]) and (
+                    row["identity"] in matched or blank(row)):
+                continue
+            resaved = False
             if row["identity"] is None:
                 # A row from before the IDs, or a message the host never named.
                 same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
             else:
                 # Without a comparable digest the text comparison below decides.
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
-                same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
+                same = identity is not None and identity[0] == row["identity"][0]
+                if same and len(known) > 1:
+                    same = resaved = self._host_saved_form(msg, row)
             if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
-                    or not self._compaction_finds_row(replay_messages[at - 1], row)):
+                    or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
                 return cursor
+            if row["identity"] is not None and row["identity"][1]:
+                matched.add(row["identity"])
             at -= 1
         return end if at <= floor else cursor
+
+    def _host_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when ``msg`` is how the host saved the message in ``row``, whose text differs.
+
+        The caller has matched the host ID, so only the kind of change is judged:
+        a tool result the host shortened, or a request stored with a note the
+        host added for the model. The host keeps the text it sent, and an edit
+        discards it, so sent text that opens with the stored row proves the note.
+        """
+        if msg.get("role") != row.get("role"):
+            return False
+        if msg.get("role") == "user":
+            saved, sent, kept = msg.get("content"), msg.get("api_content"), row.get("content")
+            return (all(isinstance(text, str) and text for text in (saved, sent, kept))
+                    and kept.startswith(saved + "\n\n") and sent.startswith(kept))
+        if msg.get("role") != "tool" or not msg.get("tool_call_id") or msg.get("tool_call_id") != row.get("tool_call_id"):
+            return False
+        if _is_host_result_stub(msg.get("content"), msg.get("tool_name") or row.get("tool_name")):
+            return True
+        shown, kept = self._ordered_replay_key(msg, stored=False), self._ordered_replay_key(row, stored=True)
+        return shown is not None and kept is not None and self._same_replay_payload(shown, kept)
+
+    def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
+        """Advance a live cursor past messages a second engine on this chat has stored.
+
+        Hermes compacts a chat in the background with an engine of its own, which
+        can then serve a turn while the chat's first engine is still open.
+        """
+        try:
+            first = host_message_identity(messages[cursor])
+            if first is None or not self._store.recorded_host_uids(self._session_id, self._conversation_id, [first[0]]):
+                return cursor
+            rows = self._store.get_session_tail_host_ids(self._session_id, 2 * (len(messages) - cursor) + 64)
+            return self._host_id_run_end(messages, 0, cursor, rows, replay_messages)
+        except Exception as exc:
+            logger.warning("LCM check for rows of another engine failed; storing the messages: %s", exc)
+            return cursor
 
     def _compaction_finds_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when the compaction mapping matches ``view`` to ``row``; otherwise a leaf would omit the message."""
@@ -2318,4 +2389,35 @@ class ReconcileMixin:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
+        self._map_host_saved_forms(messages, candidates, ids_by_message_id)
         return ids_by_message_id
+
+    def _map_host_saved_forms(self, messages, candidates: list, ids_by_message_id: dict[int, int]) -> None:
+        """Map messages the host saved in another form, by host ID, between their mapped neighbours."""
+        pending = {}
+        for at, msg in enumerate(messages):
+            if msg.get("role") in ("tool", "user") and id(msg) not in ids_by_message_id:
+                identity = host_message_identity(msg)
+                if identity is not None:
+                    pending[at] = identity[0]
+        if not pending or not candidates:
+            return
+        rows = {row["store_id"]: row for row in candidates if row["role"] in ("tool", "user")}
+        by_uid: dict[str, list[int]] = {}
+        for store_id, uid in self._store.host_id_rows(self._session_id, sorted(set(pending.values()))):
+            if store_id in rows:
+                by_uid.setdefault(uid, []).append(store_id)
+        if not by_uid:
+            return
+        ceilings, ceiling = [0] * len(messages), candidates[-1]["store_id"] + 1
+        for at in range(len(messages) - 1, -1, -1):
+            ceilings[at] = ceiling
+            ceiling = ids_by_message_id.get(id(messages[at]), ceiling)
+        floor = 0
+        for at, msg in enumerate(messages):
+            if at in pending:
+                for store_id in by_uid.get(pending[at], ()):
+                    if floor < store_id < ceilings[at] and self._host_saved_form(msg, rows[store_id]):
+                        ids_by_message_id[id(msg)] = store_id
+                        break
+            floor = ids_by_message_id.get(id(msg), floor)

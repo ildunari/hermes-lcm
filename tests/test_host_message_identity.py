@@ -671,3 +671,196 @@ def test_identity_covers_what_was_said_and_not_the_clock():
         assert host_message_identity(dict(msg, **change)) != host_message_identity(msg)
     assert host_message_identity(dict(msg, content=object())) == ("a", "")
     assert host_message_identity(dict(msg, content="\ud800"))
+
+
+# -- a background compaction between resumes ----------------------------------
+
+BLANK = {"role": "assistant", "content": "", "message_uid": "blank"}
+PARTS = [{"type": "text", "text": "Image loaded"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+
+
+def _lcm_summary(uid="lcm-summary"):
+    return {"role": "user", "message_uid": uid, "timestamp": LIVE + 5000,
+            "content": "[Durable Summary (d2, node 1)]\nWork so far.\n[Expand for details: earlier work]"}
+
+
+def _older_copy(cfg, tmp_path, messages):
+    """Rows an older build stored for these messages: no IDs, and one result that differs."""
+    rows = deepcopy(messages)
+    rows[2]["content"] = "an earlier form of this result"
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, rows, conversation_id=CHAT, source="desktop")
+    engine.shutdown()
+
+
+def _store_with_ids(cfg, tmp_path, messages):
+    engine = _engine(cfg, tmp_path)
+    engine._store._append_protected_batch(
+        SID, deepcopy(messages), [1] * len(messages), source="desktop", conversation_id=CHAT,
+        host_ids=[host_message_identity(m) for m in messages])
+    engine.shutdown()
+
+
+def _resumes_add_only_new_turns(cfg, tmp_path, window, resumes=4):
+    stored = _stored(cfg, tmp_path)
+    for k in range(30, 30 + resumes):
+        window = window + _host_view(_turn(k))
+        stored = stored + _expected(_turn(k))
+        assert _resume(cfg, tmp_path, window) == stored
+
+
+@pytest.mark.parametrize("at", [8, 24], ids=["middle", "newest"])
+def test_a_blank_reply_the_compaction_dropped_does_not_repeat_the_window(tmp_path, at):
+    """Compaction removes a reply with no visible content; its row stays in the store."""
+    cfg = _config(tmp_path)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    _older_copy(cfg, tmp_path, live)
+    _store_with_ids(cfg, tmp_path, [*live[:at], BLANK, *live[at:]])
+    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(live)])
+
+
+@pytest.mark.parametrize("saved", [
+    "Image loaded\n[screenshot]", "[Old tool output cleared to save context space]",
+    "[Duplicate tool output \u2014 same content as a more recent call]", "[terminal] ran `step 2` -> exit 0",
+], ids=["image", "cleared", "duplicate", "one-line"])
+def test_a_tool_result_the_host_shortened_does_not_repeat_the_window(tmp_path, saved):
+    cfg = _config(tmp_path)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    live[6]["tool_name"] = "terminal"
+    if saved.startswith("Image"):
+        live[6]["content"] = PARTS
+    _resume(cfg, tmp_path, [*live[:8], BLANK, *live[8:]])
+    replay = deepcopy(live)
+    replay[6]["content"] = saved
+    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
+
+
+def test_a_partial_copy_at_the_end_of_the_store_does_not_repeat_the_window(tmp_path):
+    cfg = _config(tmp_path)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    _older_copy(cfg, tmp_path, live)
+    _store_with_ids(cfg, tmp_path, live)
+    _store_with_ids(cfg, tmp_path, live[-4:])
+    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(live)])
+
+
+def test_a_different_tool_result_under_the_same_id_is_kept(tmp_path):
+    cfg, messages = _chat(tmp_path, turns=2)
+    replay = deepcopy(messages)
+    replay[6]["content"] = "another result"
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, replay, 0) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_a_store_row_with_content_still_stops_the_run(tmp_path):
+    """Only a blank row or a copy may be stepped over."""
+    cfg = _config(tmp_path)
+    messages = _turn(1) + _turn(2)
+    _resume(cfg, tmp_path, [*messages[:4], {"role": "assistant", "content": "Said", "message_uid": "x"}, *messages[4:]])
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, messages, 0) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_closing_with_no_messages_keeps_the_pending_check(tmp_path):
+    """The host closes a temporary compaction agent with an empty list, then its engine serves the chat."""
+    cfg, messages = _chat(tmp_path)
+    window = [_lcm_summary(), *_host_view(messages)]
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest(window + _host_view(_turn(20)))
+    finally:
+        engine.shutdown()
+    assert _stored(cfg, tmp_path) == _expected(messages + _turn(20))
+
+
+def test_two_engines_on_one_chat_store_each_turn_once(tmp_path):
+    cfg, messages = _chat(tmp_path)
+    window = [_lcm_summary(), *_host_view(messages)]
+    live, background = _engine(cfg, tmp_path), _engine(cfg, tmp_path)
+    try:
+        live.ingest(window)
+        background.ingest(window)
+        for k, (first, second) in enumerate([(background, live), (live, background)] * 2, start=20):
+            window = window + _host_view(_turn(k))
+            first.ingest(deepcopy(window))
+            second.ingest(deepcopy(window))
+            messages = messages + _turn(k)
+        # One engine is a turn ahead when the other brings a newer one.
+        background.ingest(deepcopy(window + _host_view(_turn(40))))
+        live.ingest(deepcopy(window + _host_view(_turn(40)) + _host_view(_turn(41))))
+    finally:
+        live.shutdown()
+        background.shutdown()
+    assert _stored(cfg, tmp_path) == _expected(messages + _turn(40) + _turn(41))
+
+
+def test_the_second_engine_keeps_a_message_the_first_never_saw(tmp_path):
+    cfg, messages = _chat(tmp_path)
+    window = _host_view(messages)
+    one, two = _engine(cfg, tmp_path), _engine(cfg, tmp_path)
+    resent = dict(_host_view(_turn(20))[0], message_uid="resent")
+    try:
+        one.ingest(window)
+        two.ingest(window)
+        one.ingest(deepcopy(window + _host_view(_turn(20))))
+        two.ingest(deepcopy(window + [resent] + _host_view(_turn(20))[1:]))
+    finally:
+        one.shutdown()
+        two.shutdown()
+    assert _stored(cfg, tmp_path).count(_expected([resent])[0]) == 2
+
+
+def test_compaction_cites_the_row_of_a_shortened_result(tmp_path):
+    """The summary's sources must include the original, not skip it."""
+    cfg, messages = _chat(tmp_path, turns=3)
+    replay = _host_view(messages)
+    replay[6]["content"] = "[Old tool output cleared to save context space]"
+    engine = _engine(cfg, tmp_path)
+    try:
+        rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
+        assert engine._get_store_ids_for_messages(replay) == rows
+        replay[6]["content"] = "another result"
+        assert engine._get_store_ids_for_messages(replay) == rows[:6] + rows[7:]
+    finally:
+        engine.shutdown()
+
+
+NOTE = "\n\n[Check these results against your last answer.]"
+
+
+def test_a_request_the_host_annotated_does_not_repeat_the_window(tmp_path):
+    """Hermes adds a note to a background-job turn, saves it without, and keeps the text it sent."""
+    cfg = _config(tmp_path)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    replay = deepcopy(live)
+    live[8]["content"] += NOTE
+    replay[8]["api_content"] = live[8]["content"] + "\n\n<context>recalled</context>"
+    _resume(cfg, tmp_path, live)
+    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
+    engine = _engine(cfg, tmp_path)
+    try:
+        rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
+        assert engine._get_store_ids_for_messages(replay) == rows[:len(replay)]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("sent", [None, "Request 1", "something else"])
+def test_a_trimmed_request_without_proof_of_a_host_note_is_kept(tmp_path, sent):
+    cfg = _config(tmp_path)
+    live = _turn(1)
+    live[0]["content"] += NOTE
+    _resume(cfg, tmp_path, live)
+    edited = dict(live[0], content="Request 1", **({} if sent is None else {"api_content": sent}))
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert _check(engine, [edited, *live[1:]], 0) == 0
+    finally:
+        engine.shutdown()

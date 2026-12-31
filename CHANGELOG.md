@@ -21,6 +21,12 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A chat Hermes compacted in the background no longer stores its history again.
+  The host message ID check now steps over stored rows with nothing visible in
+  them and second copies, recognises tool results the host shortened and
+  requests it annotated for the model, stays due when the temporary compaction
+  agent closes with an empty list, and lets two engines on one chat see each
+  other's rows. Messages that cannot be proven stored are still stored.
 - A resumed chat (gateway restart, nightly update or scale-to-zero eviction of
   a compacted chat) is no longer stored again when the store already holds
   copies from earlier resumes. The ordered replay walk verified the replay
