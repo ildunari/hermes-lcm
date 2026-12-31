@@ -1940,8 +1940,9 @@ class ReconcileMixin:
         """True for a reply with reasoning inside its text that the row lacks. The digest leaves reasoning out."""
         if view.get("role") != "assistant":
             return False
-        shown = self._message_replay_identity(view)
-        return self._active_cleanup_replay_identity(shown) not in (None, shown) and not self._reply_adds_nothing(view, row)
+        # The reply's own text: a payload marker it quotes must not stand in for it.
+        shown = ("assistant", normalize_content_value(view.get("content")) or "", "", "")
+        return self._active_cleanup_replay_identity(shown) != shown and not self._reply_adds_nothing(view, row)
 
     def _is_blank_reply(self, row: Dict[str, Any]) -> bool:
         """True for a stored reply with nothing visible in it."""
@@ -2044,7 +2045,8 @@ class ReconcileMixin:
             if kind[:1] in ("", "~") or conversation != here or row is None or row["role"] != msg["role"]:
                 continue
             original = self._original_of_saved_form(msg, row)
-            if original is not None:
+            # A string that looks like a list of parts has another digest than the list.
+            if original is not None and host_message_identity(original) == (uid, kind):
                 found[key] = original
         return found
 

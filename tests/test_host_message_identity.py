@@ -12,8 +12,10 @@ moves the cursor only over an unbroken run of messages that equals the newest
 stored rows one for one. An affected chat repeats its window once, then never.
 """
 
+import json
 import threading
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 
@@ -22,6 +24,7 @@ from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import classify_version_mismatch
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.externalize import maybe_externalize_tool_output
 from hermes_lcm.ingest_protection import extract_all_externalized_payload_refs
 from hermes_lcm.reconcile import host_message_identity
 from hermes_lcm.store import MESSAGE_UID_TABLE
@@ -1775,9 +1778,14 @@ def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
         engine.shutdown()
 
 
-def test_a_live_image_replay_keeps_a_fuller_reply_after_a_saved_replay(tmp_path):
+@pytest.mark.parametrize("quotes_marker", [False, True])
+def test_a_live_image_replay_keeps_a_fuller_reply_after_a_saved_replay(tmp_path, quotes_marker):
     cfg = _config(tmp_path, fresh_tail_count=4)
     live = _turn(1)
+    if quotes_marker:
+        live[-1]["content"] = "See the attached log: " + maybe_externalize_tool_output(
+            "Valve A closed. Valve B open.", tool_call_id="log_view", session_id=SID,
+            config=replace(cfg, large_output_externalization_enabled=True), force=True)["placeholder"]
     saved = _with_image(live)
     engine = _engine(cfg, tmp_path)
     try:
@@ -1794,3 +1802,12 @@ def test_a_live_image_replay_keeps_a_fuller_reply_after_a_saved_replay(tmp_path)
     edited = dict(live[-1], content="<think>The valve leaked.</think>" + live[-1]["content"])
     window = [summary, *live[:-1], edited, *_pair("new", "Next?", "Ready.")]
     assert _expected([edited])[0] in _resume(cfg, tmp_path, window)
+
+
+def test_an_edited_tool_text_does_not_inherit_the_ignore_match_of_json_text(tmp_path, ignore_rules):
+    live = _turn(1)
+    edited = _with_image(live)
+    live[2]["content"] = json.dumps(PARTS)
+    _resume(_config(tmp_path), tmp_path, live)
+    cfg = _config(tmp_path, ignore_message_patterns=[r"^\[\{"])
+    assert _expected([edited[2]])[0] in _resume(cfg, tmp_path, edited)
