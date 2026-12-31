@@ -1132,3 +1132,54 @@ def test_an_image_result_does_not_change_which_reply_a_leaf_cites(tmp_path):
         assert rows[sources[id(replay[3])]] == turn[3]["content"]
     finally:
         engine.shutdown()
+
+
+def _leaf_contents(engine, window, tail):
+    """What the published summary of ``window`` cites."""
+    engine._config.fresh_tail_count = len(tail)
+    engine.compress(window + tail, force=True, current_tokens=50_000)
+    leaf, = engine._dag.get_session_nodes(SID)
+    return [engine._store.get(i)["content"] for i in leaf.source_ids]
+
+
+def test_a_summary_the_host_merged_a_tool_call_into_is_kept(tmp_path):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, turn[2:])
+    engine = _engine(cfg, tmp_path)
+    try:
+        carrier = dict(_stored_summary(engine), role="assistant", tool_calls=turn[1]["tool_calls"],
+                       _absorbed_message_uids=[turn[1]["message_uid"]])
+        engine.on_session_end(SID, [])
+        engine.ingest([carrier, *turn[2:]])
+        assert any(r["tool_calls"] == carrier["tool_calls"] for r in engine._store.get_session_messages(SID))
+    finally:
+        engine.shutdown()
+
+
+def test_a_retry_after_the_run_is_cited_by_its_own_row(tmp_path):
+    """The retry reads like an older turn once its reasoning is removed."""
+    cfg = _config(tmp_path)
+    ask, ready, again, old = _ids([
+        {"role": "user", "content": "Status?"}, {"role": "assistant", "content": "Ready."},
+        {"role": "user", "content": "Continue"}, {"role": "assistant", "content": "<think>Old</think>Done."}])
+    saved = _annotate([ask])
+    _resume(cfg, tmp_path, [ask, ready, again, old])
+    _store_with_ids(cfg, tmp_path, [ask, ready])
+    new = dict(old, message_uid="retry-a", content="<think>New</think>Done.")
+    window = [saved, ready, dict(again, message_uid="retry-u"), new]
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        assert new["content"] in _leaf_contents(engine, window, _turn(3))
+    finally:
+        engine.shutdown()
+
+
+def test_an_image_text_is_not_mapped_when_an_older_build_stored_another_image(tmp_path):
+    cfg, turn = _config(tmp_path), _turn(1)
+    replay = _with_image(turn)
+    engine = _engine(cfg, tmp_path)
+    engine._store.append_batch(SID, turn[:3], conversation_id=CHAT)
+    engine.shutdown()
+    _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
+    assert _cited_results(cfg, tmp_path, replay) == []

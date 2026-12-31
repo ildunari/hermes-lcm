@@ -1900,7 +1900,6 @@ class ReconcileMixin:
         stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
         matched: set[tuple[str, str]] = set()
         pairs: list[tuple[int, dict]] = []
-        changed = False
         for row in rows:
             if at <= floor:
                 break
@@ -1922,7 +1921,7 @@ class ReconcileMixin:
                 same = identity is not None and identity[0] == row["identity"][0]
                 if same and len(known) > 1:
                     same = resaved = identity[0] in self._single_versions([identity[0]]) and self._host_saved_form(msg, row)
-                    strict, changed = strict or resaved, changed or resaved
+                    strict = strict or resaved
             if (not same or (strict and unproven) or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
                     or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
@@ -1931,21 +1930,24 @@ class ReconcileMixin:
                 matched.add(row["identity"])
             pairs.append((at - 1, row))
             at -= 1
-        if at > floor or (changed and not self._compaction_cites(messages, replay_messages, pairs)):
+        if at > floor or (strict and not self._compaction_cites(messages, replay_messages, pairs, end)):
             return cursor
         return end
 
-    def _compaction_cites(self, messages, replay_messages, pairs: list) -> bool:
+    def _compaction_cites(self, messages, replay_messages, pairs: list, end: int) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
 
         Compaction maps messages by text on its own, so an older copy of a reply
-        can win there and push a neighbour out of range.
+        can win there and push a neighbour out of range. A message after the run
+        is about to be stored, so it must not already match an older row.
         """
         views = list(replay_messages)
         for at, row in pairs:
             if normalize_content_value(messages[at].get("content")) != row["content"]:
                 views[at] = messages[at]  # a saved form is recognised on the host's own message
         cited = self._get_store_id_map_for_messages(views)
+        if any(id(view) in cited for view in views[end:]):
+            return False
         for at, row in pairs:
             source = row if cited.get(id(views[at])) == row["store_id"] else self._store.get(cited.get(id(views[at])) or 0)
             if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
@@ -1980,6 +1982,9 @@ class ReconcileMixin:
             return False
         if (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name"):
             return False
+        # Different images are saved as the same text, and an older build's row has no ID to tell them apart.
+        if self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) != 1:
+            return False
         if is_externalized_placeholder(kept):
             kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
         return bool(kept) and _host_durable_parts_text(kept) == saved
@@ -2000,6 +2005,8 @@ class ReconcileMixin:
         """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
         text = msg.get("content")
         identity = host_message_identity(msg)
+        if msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
+            return False  # the host merged a message into it
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False

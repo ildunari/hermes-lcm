@@ -649,6 +649,13 @@ class MessageStore:
                     f"WHERE u.uid IN ({','.join('?' * len(chunk))}) AND m.session_id = ?", (*chunk, session_id)).fetchall()
         return sorted(tuple(row) for row in found)
 
+    def count_tool_result_versions(self, session_id: str, tool_call_id: str) -> int:
+        """How many different results this session stored for one tool call, with or without a host ID."""
+        with self._write_lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(DISTINCT COALESCE(content, '')) FROM messages "
+                "WHERE session_id = ? AND role = 'tool' AND tool_call_id = ?", (session_id, tool_call_id)).fetchone()[0])
+
     def chat_has_host_ids(self, session_id: str, conversation_id: str) -> bool:
         """True once any row of this chat was stored, or adopted, with a host ID."""
         chat = (session_id, _normalize_conversation_id_value(conversation_id))
