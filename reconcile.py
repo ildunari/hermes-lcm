@@ -217,6 +217,7 @@ def host_message_identity(
 
 
 # What Hermes adds for the model to a turn started by background results. It saves the turn without it.
+_HOST_NOTICE_KINDS = ("process_complete", "async_delegation_complete")
 _HOST_RESULTS_NOTE = (
     "\n\n[Check these results against your last answer. Continue any outstanding work and report "
     "new findings, failures or corrections. If you already verified and reported every result "
@@ -2023,7 +2024,8 @@ class ReconcileMixin:
             return None
         if msg["role"] == "user":
             sent = msg.get("api_content")
-            if kept != saved + _HOST_RESULTS_NOTE or not isinstance(sent, str) or not sent.startswith(kept):
+            if (msg.get("display_kind") not in _HOST_NOTICE_KINDS or kept != saved + _HOST_RESULTS_NOTE
+                    or not isinstance(sent, str) or not sent.startswith(kept)):
                 return None
             return {**msg, "content": kept}
         if (msg["tool_call_id"] != row.get("tool_call_id")
@@ -2278,16 +2280,19 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
-    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _get_store_id_map_for_messages(
+        self, messages: List[Dict[str, Any]], following: List[Dict[str, Any]] | None = None,
+    ) -> dict[int, int]:
         """Map messages to store_ids: by text, then corrected for each message whose own row is proven.
 
         The correction never moves another message's match. It needs a row with
         the message's host ID and the same content, or the original of a form
-        only the host saves.
+        only the host saves. ``following`` are the messages after these in the
+        chat: a correction takes no row from behind theirs.
         """
         matched = self._match_store_ids(messages)
         try:
-            matched.update(self._own_rows(messages, matched))
+            matched.update(self._own_rows(messages, matched, following or []))
         except Exception as exc:
             logger.warning("LCM lookup of rows by host ID failed; keeping the text match: %s", exc)
         return matched
@@ -2314,7 +2319,23 @@ class ReconcileMixin:
 
         return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
 
-    def _own_rows(self, messages: List[Dict[str, Any]], matched: dict[int, int]) -> dict[int, int]:
+    def _first_row_of(self, messages: List[Dict[str, Any]], before: List[Dict[str, Any]]) -> int | None:
+        """The first row not yet compacted of ``messages``, which come after ``before``.
+
+        By host ID, and by text for a message that has no row with its ID.
+        """
+        uids = {id(msg): identity[0] for msg in messages if (identity := host_message_identity(msg)) is not None}
+        own: dict[str, int] = {}
+        for store_id, uid, _digest, _conversation in self._store.host_id_rows(self._session_id, sorted(set(uids.values()))):
+            if store_id > self._last_compacted_store_id:
+                own.setdefault(uid, store_id)
+        matched = self._match_store_ids([*before, *messages])
+        found = [own.get(uids.get(id(msg), ""), matched.get(id(msg))) for msg in messages]
+        return min((store_id for store_id in found if store_id is not None), default=None)
+
+    def _own_rows(
+        self, messages: List[Dict[str, Any]], matched: dict[int, int], following: List[Dict[str, Any]],
+    ) -> dict[int, int]:
         """The stored row of each message that has one with its host ID and content, by ``id``."""
         originals = self._stored_originals(messages)
         named = {}
@@ -2340,7 +2361,7 @@ class ReconcileMixin:
         # From the end, so that no row is taken from behind the next message's
         # row: a leaf's newest source marks everything before it as compacted.
         own: dict[int, int] = {}
-        ceiling = None
+        ceiling = self._first_row_of(following, messages) if following else None
         for msg in reversed(messages):
             key, current = id(msg), matched.get(id(msg))
             if key in named and (current is None or key in originals or msg.get("role") == "assistant"):

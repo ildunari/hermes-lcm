@@ -2131,9 +2131,9 @@ class CompactionMixin:
             source_lineage_chunk = [
                 message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
             ]
-            source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk)
+            source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, remaining_messages)
             source_store_ids = sorted(dict.fromkeys(source_store_ids))
-            consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk)
+            consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk, remaining_messages)
             consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids))
             if source_lineage_chunk and not source_store_ids:
                 # A summary of real messages with no raw lineage would be an

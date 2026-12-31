@@ -864,6 +864,7 @@ def test_a_request_the_host_annotated_does_not_repeat_the_window(tmp_path):
     """Hermes adds a note to a background-job turn, saves it without, and keeps the text it sent."""
     cfg = _config(tmp_path)
     live = [m for k in range(1, 7) for m in _turn(k)]
+    live[8]["display_kind"] = "process_complete"
     replay = deepcopy(live)
     live[8]["content"] += NOTE
     replay[8]["api_content"] = live[8]["content"] + "\n\n<context>recalled</context>"
@@ -1018,6 +1019,7 @@ def test_the_second_engine_keeps_a_reply_with_its_reasoning(tmp_path):
 
 def _annotate(turn):
     """Add the host's note to the live request; return the request as the host saves it."""
+    turn[0]["display_kind"] = "process_complete"
     saved = dict(turn[0])
     turn[0]["content"] += NOTE
     return dict(saved, api_content=turn[0]["content"])
@@ -1537,5 +1539,32 @@ def test_a_later_copy_does_not_mark_the_fresh_tail_as_compacted(tmp_path):
         engine.compress(active + retry, force=True, current_tokens=50_000)
         leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
         assert [engine._store.get(i)["content"] for i in leaf.source_ids] == ["Inspect.", "Done."]
+    finally:
+        engine.shutdown()
+
+
+def test_an_edit_that_removes_a_quoted_host_note_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    turn = _pair("chat", "Please review the wording below." + NOTE, "Reviewed.")
+    turn[0]["api_content"] = turn[0]["content"] + "\n\n<context>attached</context>"
+    _resume(cfg, tmp_path, turn)
+    edited = dict(turn[0], content="Please review the wording below.")
+    assert _expected([edited])[0] in _resume(cfg, tmp_path, [edited, turn[1]])
+
+
+def test_a_fuller_replay_does_not_mark_the_fresh_tail_as_compacted(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=2)
+    first, second = _pair("a", "Check.", "OK."), _pair("c", "Continue.", "Done.")
+    full = [first[0], dict(first[1], content="<think>Checked.</think>OK.")]
+    retry = _pair("e", "Continue.", "<think>Seal broken.</think>Done.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(first + second)
+        _resume(cfg, tmp_path, full)
+        active = engine.compress(full + second, force=True, current_tokens=50_000)
+        engine.ingest(active + retry)
+        engine.compress(active + retry, force=True, current_tokens=50_000)
+        leaf = max(engine._dag.get_session_nodes(SID), key=lambda n: n.node_id)
+        assert [engine._store.get(i)["content"] for i in leaf.source_ids] == ["Continue.", "Done."]
     finally:
         engine.shutdown()
