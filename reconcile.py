@@ -169,35 +169,8 @@ def _host_durable_parts_text(content: Any) -> str | None:
     return "\n".join(rendered) if saw_media else None
 
 
-# hermes-agent ``agent/compaction``: a cleared result, and a pointer to a newer identical one.
-_HOST_CONTENT_FREE_RESULTS = (
-    "[Old tool output cleared to save context space]",
-    "[Duplicate tool output \u2014 same content as a more recent call]",
-)
-
-
-def _host_result_line(messages: list, at: int, original: str) -> set[str]:
-    """The one-line forms Hermes itself would give ``original`` as the result ``messages[at]``.
-
-    Built by the running host, so a changed format or a missing function only
-    means no proof. An edited result cannot equal the line for the stored one
-    unless it says nothing else.
-    """
-    try:
-        from agent.compaction.stubs import _summarize_tool_result
-    except ImportError:
-        return set()
-    msg = messages[at]
-    for earlier in reversed(messages[:at]):
-        for call in earlier.get("tool_calls") or () if earlier.get("role") == "assistant" else ():
-            function = call.get("function") if isinstance(call, dict) else None
-            if isinstance(function, dict) and msg.get("tool_call_id") in (call.get("id"), call.get("call_id")):
-                name, arguments = function.get("name"), function.get("arguments")
-                if not isinstance(name, str) or not isinstance(arguments, str):
-                    return set()
-                return {_summarize_tool_result(name, arguments, original, disposition)
-                        for disposition in {None, msg.get("effect_disposition")}}
-    return set()
+# hermes-agent ``agent/compaction``: an old result the host emptied. It says nothing.
+_HOST_CLEARED_RESULT = "[Old tool output cleared to save context space]"
 
 
 def host_message_identity(
@@ -1905,12 +1878,13 @@ class ReconcileMixin:
 
         No message is ever stepped over. Two kinds of stored row are: a reply
         with nothing visible in it, which compaction drops from the chat, and a
-        second copy of a row this run already matched. After such a step, or with
-        ``exact``, every row needs a digest that proves equal content; redacted
-        text and a marker of output kept in a file have none. With ``exact`` a
-        reply must also match with its reasoning.
+        second copy of a row this run already matched. After such a step, after
+        a form only the host saves, or with ``exact``, every row must prove that
+        nothing is lost: redacted text and a marker of output kept in a file
+        have no such digest, and a reply may not bring reasoning the row lacks.
         """
-        stepped, unproven = False, False
+        strict, unproven = exact, False
+
         def blank(row) -> bool:
             return (row["role"] == "assistant"
                     and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
@@ -1918,7 +1892,7 @@ class ReconcileMixin:
         identities = [host_message_identity(msg) for msg in messages]
         uids = [identity[0] if identity else None for identity in identities]
         while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and blank(rows[0]):
-            rows, stepped = rows[1:], True
+            rows, strict = rows[1:], True
         newest = rows[0]["identity"] if rows else None
         if newest is None or uids.count(newest[0]) != 1:
             return cursor
@@ -1935,13 +1909,12 @@ class ReconcileMixin:
             msg, identity = messages[at - 1], identities[at - 1]
             if not (row["identity"] and identity and row["identity"][0] == identity[0]) and (
                     row["identity"] in matched or blank(row)):
-                stepped = True
+                strict = True
                 continue
             resaved = False
             unproven = unproven or not (
-                row["identity"] and identity and all(i[1][:1] not in ("", "~") for i in (row["identity"], identity)))
-            if unproven and (exact or stepped):
-                return cursor
+                row["identity"] and identity and all(i[1][:1] not in ("", "~") for i in (row["identity"], identity))
+            ) or (msg.get("role") == "assistant" and not self._reply_adds_nothing(msg, row))
             if row["identity"] is None:
                 # A row from before the IDs, or a message the host never named.
                 same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
@@ -1950,61 +1923,73 @@ class ReconcileMixin:
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
                 same = identity is not None and identity[0] == row["identity"][0]
                 if same and len(known) > 1:
-                    same = resaved = (len(stored.get(identity[0], set()) - {identity[1]}) == 1
-                                      and self._host_saved_form(messages, at - 1, row))
-                elif same and exact and msg.get("role") == "assistant":
-                    same = (normalize_content_value(msg.get("content")) or "") == (row["content"] or "")
-            if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+                    same = resaved = identity[0] in self._single_versions([identity[0]]) and self._host_saved_form(msg, row)
+                    strict = strict or resaved
+            if (not same or (strict and unproven) or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
                     or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
                 return cursor
             if row["identity"] is not None and row["identity"][1]:
                 matched.add(row["identity"])
             at -= 1
-        return end if at <= floor and not (unproven and stepped) else cursor
+        return end if at <= floor else cursor
 
-    def _host_saved_form(self, messages: list, at: int, row: Dict[str, Any]) -> bool:
-        """True when ``messages[at]`` is how the host saved the message in ``row``, whose text differs.
+    def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when a reply is the stored text, or that text without its reasoning."""
+        said, kept = normalize_content_value(msg.get("content")) or "", row.get("content") or ""
+        if said == kept:
+            return True
+        cleaned = self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True))
+        return cleaned is not None and said == cleaned[1]
 
-        The caller has matched the host ID, so only the kind of change is judged:
-        a tool result the host shortened, or a request stored with a note the
-        host added for the model. A one-line result must equal the line the host
-        builds from the stored original. The host keeps the text it sent, and an
-        edit discards it, so sent text that opens with the stored row proves the note.
+    def _host_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when ``msg`` adds nothing to ``row``, the only stored version of that message.
+
+        Three forms the host saves are certain: a cleared tool result, a result
+        with images saved as text, and a request without the note the host added
+        for the model. The host keeps the text it sent and an edit discards it,
+        so sent text that opens with the stored row proves the note. Any other
+        difference, one-line results included, can carry something new.
         """
-        msg = messages[at]
-        if msg.get("role") != row.get("role"):
+        saved, kept = msg.get("content"), row.get("content")
+        if msg.get("role") != row.get("role") or not isinstance(saved, str) or not isinstance(kept, str) or not saved:
             return False
         if msg.get("role") == "user":
-            saved, sent, kept = msg.get("content"), msg.get("api_content"), row.get("content")
-            return (all(isinstance(text, str) and text for text in (saved, sent, kept))
-                    and kept.startswith(saved + "\n\n") and sent.startswith(kept))
+            sent = msg.get("api_content")
+            return isinstance(sent, str) and kept.startswith(saved + "\n\n") and sent.startswith(kept)
         if msg.get("role") != "tool" or not msg.get("tool_call_id") or msg.get("tool_call_id") != row.get("tool_call_id"):
             return False
-        if msg.get("content") in _HOST_CONTENT_FREE_RESULTS:
+        if saved == _HOST_CLEARED_RESULT:
             return True
-        shown, kept = self._ordered_replay_key(msg, stored=False), self._ordered_replay_key(row, stored=True)
-        if shown is None or kept is None:
-            return False
-        if self._same_replay_payload(shown, kept):
-            return True
-        original = kept.content
-        if is_externalized_placeholder(original):
-            original = self._open_replay_payload(original, role="tool", call_id=kept.call_id)
-        return bool(original) and shown.content in _host_result_line(messages, at, original)
+        if is_externalized_placeholder(kept):
+            kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
+        return bool(kept) and _host_durable_parts_text(kept) == saved
+
+    def _single_versions(self, uids) -> set[str]:
+        """Those of ``uids`` whose rows in this session all hold one provable version, in this conversation."""
+        found: dict[str, set] = {}
+        for _store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, sorted(set(uids))):
+            found.setdefault(uid, set()).add((digest, conversation))
+        here = _normalize_conversation_id_value(self._conversation_id)
+        return {uid for uid, kinds in found.items()
+                if len(kinds) == 1 and all(digest[:1] not in ("", "~") and chat == here for digest, chat in kinds)}
 
     def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
         """Advance a live cursor past messages a second engine on this chat has stored.
 
         Hermes compacts a chat in the background with an engine of its own, which
-        can then serve a turn while the chat's first engine is still open.
+        can then serve a turn while the chat's first engine is still open. That
+        engine starts at zero when it was closed once with an empty list.
         """
         try:
-            first = host_message_identity(messages[cursor])
+            start = cursor
+            while start < len(messages) and self._is_replayed_context_scaffold_message(replay_messages[start]):
+                start += 1
+            first = host_message_identity(messages[start]) if start < len(messages) else None
             if first is None or not self._store.recorded_host_uids(self._session_id, self._conversation_id, [first[0]]):
                 return cursor
             rows = self._store.get_session_tail_host_ids(self._session_id, 2 * (len(messages) - cursor) + 64)
-            return self._host_id_run_end(messages, 0, cursor, rows, replay_messages, exact=True)
+            return self._host_id_run_end(messages, start, cursor, rows, replay_messages, exact=True)
         except Exception as exc:
             logger.warning("LCM check for rows of another engine failed; storing the messages: %s", exc)
             return cursor
@@ -2440,16 +2425,14 @@ class ReconcileMixin:
             if msg.get("role") in ("tool", "user") and id(msg) not in ids_by_message_id:
                 identity = host_message_identity(msg)
                 if identity is not None:
-                    pending[at] = identity
+                    pending[at] = identity[0]
         if not pending or not candidates:
             return
-        # With several stored versions nothing says which one the host shortened.
-        versions = self._store.recorded_host_uids(
-            self._session_id, self._conversation_id, sorted({uid for uid, _digest in pending.values()}))
-        pending = {at: uid for at, (uid, digest) in pending.items() if len(versions.get(uid, set()) - {digest}) == 1}
+        # With several stored versions nothing says which one the host saved.
+        single = self._single_versions(pending.values())
         rows = {row["store_id"]: row for row in candidates if row["role"] in ("tool", "user")}
         by_uid: dict[str, list[int]] = {}
-        for store_id, uid in self._store.host_id_rows(self._session_id, sorted(set(pending.values()))):
+        for store_id, uid, _digest, _chat in self._store.host_id_rows(self._session_id, sorted(single)):
             if store_id in rows:
                 by_uid.setdefault(uid, []).append(store_id)
         if not by_uid:
@@ -2462,7 +2445,7 @@ class ReconcileMixin:
         for at, msg in enumerate(messages):
             if at in pending:
                 for store_id in by_uid.get(pending[at], ()):
-                    if floor < store_id < ceilings[at] and self._host_saved_form(messages, at, rows[store_id]):
+                    if floor < store_id < ceilings[at] and self._host_saved_form(msg, rows[store_id]):
                         ids_by_message_id[id(msg)] = store_id
                         break
             floor = ids_by_message_id.get(id(msg), floor)

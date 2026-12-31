@@ -12,10 +12,7 @@ moves the cursor only over an unbroken run of messages that equals the newest
 stored rows one for one. An affected chat repeats its window once, then never.
 """
 
-import json
-import sys
 import threading
-import types
 from copy import deepcopy
 
 import pytest
@@ -722,32 +719,34 @@ def test_a_blank_reply_the_compaction_dropped_does_not_repeat_the_window(tmp_pat
     _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(live)])
 
 
-def _host_shortens(monkeypatch):
-    """Stand in for the host function that turns an old result into one line."""
-    stubs = types.ModuleType("agent.compaction.stubs")
-    stubs._summarize_tool_result = lambda name, args, content, disposition=None: (
-        f"[terminal] exit {json.loads(content)['exit_code']}" if content.startswith("{") else f"[terminal] {len(content)} chars")
-    monkeypatch.setitem(sys.modules, "agent.compaction", types.ModuleType("agent.compaction"))
-    monkeypatch.setitem(sys.modules, "agent.compaction.stubs", stubs)
+CLEARED = "[Old tool output cleared to save context space]"
+DUPLICATE = "[Duplicate tool output \u2014 same content as a more recent call]"
 
 
-@pytest.mark.parametrize("saved", [
-    "Image loaded\n[screenshot]", "[Old tool output cleared to save context space]",
-    "[Duplicate tool output \u2014 same content as a more recent call]", "[terminal] 4 chars",
-], ids=["image", "cleared", "duplicate", "one-line"])
-def test_a_tool_result_the_host_shortened_does_not_repeat_the_window(tmp_path, monkeypatch, saved):
-    _host_shortens(monkeypatch)
-    cfg = _config(tmp_path)
+def _shortened_chat(cfg, tmp_path, saved):
     live = [m for k in range(1, 7) for m in _turn(k)]
     live[6]["tool_name"] = "terminal"
     if saved.startswith("Image"):
         live[6]["content"] = PARTS
-    elif saved.startswith("[terminal]"):
-        live[6]["content"] = "done"
     _resume(cfg, tmp_path, [*live[:8], BLANK, *live[8:]])
     replay = deepcopy(live)
     replay[6]["content"] = saved
-    _resumes_add_only_new_turns(cfg, tmp_path, [_lcm_summary(), *_host_view(replay)])
+    return [_lcm_summary(), *_host_view(replay)]
+
+
+@pytest.mark.parametrize("saved", ["Image loaded\n[screenshot]", CLEARED], ids=["image", "cleared"])
+def test_a_tool_result_the_host_emptied_does_not_repeat_the_window(tmp_path, saved):
+    cfg = _config(tmp_path)
+    _resumes_add_only_new_turns(cfg, tmp_path, _shortened_chat(cfg, tmp_path, saved))
+
+
+@pytest.mark.parametrize("saved", [DUPLICATE, "[terminal] ran `step 2` -> exit 0"], ids=["duplicate", "one-line"])
+def test_a_shortened_result_that_may_say_something_new_is_stored_once(tmp_path, saved):
+    """The window repeats one time, with the new form in it, and then settles."""
+    cfg = _config(tmp_path)
+    window = _shortened_chat(cfg, tmp_path, saved) + _host_view(_turn(29))
+    assert sum(saved in row for row in _resume(cfg, tmp_path, window)) == 1
+    _resumes_add_only_new_turns(cfg, tmp_path, window)
 
 
 def test_a_partial_copy_at_the_end_of_the_store_does_not_repeat_the_window(tmp_path):
@@ -782,7 +781,7 @@ def test_a_store_row_with_content_still_stops_the_run(tmp_path):
         engine.shutdown()
 
 
-def test_closing_with_no_messages_keeps_the_pending_check(tmp_path):
+def test_an_engine_closed_with_no_messages_does_not_repeat_the_window(tmp_path):
     """The host closes a temporary compaction agent with an empty list, then its engine serves the chat."""
     cfg, messages = _chat(tmp_path)
     window = [_lcm_summary(), *_host_view(messages)]
@@ -881,11 +880,8 @@ def test_a_trimmed_request_without_proof_of_a_host_note_is_kept(tmp_path, sent):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("host", [True, False], ids=["host-function", "no-host-function"])
-@pytest.mark.parametrize("edit", ["[terminal] corrected result\nfailed checks: 3", "[terminal] 5 chars"])
-def test_an_edited_result_that_looks_shortened_is_kept(tmp_path, monkeypatch, edit, host):
-    if host:
-        _host_shortens(monkeypatch)
+@pytest.mark.parametrize("edit", ["[terminal] corrected result\nfailed checks: 3", "[terminal] INTERRUPTED, not run", DUPLICATE])
+def test_a_result_that_only_looks_shortened_is_kept(tmp_path, edit):
     cfg, turn = _config(tmp_path), _turn(1)
     turn[2].update(tool_name="terminal", content="done")
     _resume(cfg, tmp_path, turn)
@@ -893,24 +889,39 @@ def test_an_edited_result_that_looks_shortened_is_kept(tmp_path, monkeypatch, ed
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [*turn[:2], edited, turn[3]])
 
 
-@pytest.mark.parametrize("first", [3, 4], ids=["cut-off-turn", "whole-turn"])
-@pytest.mark.parametrize("saved", ["[terminal] exit 1", "[Old tool output cleared to save context space]"])
-def test_a_shortened_result_never_cites_an_older_version(tmp_path, monkeypatch, saved, first):
-    _host_shortens(monkeypatch)
-    cfg, turn = _config(tmp_path), _turn(1)
-    turn[2].update(tool_name="terminal", content='{"output":"OK","exit_code":0}')
-    _resume(cfg, tmp_path, turn[:first])
-    turn[2]["content"] = '{"output":"fatal","exit_code":1}'
-    _resume(cfg, tmp_path, turn)
-    replay = [*turn[:2], dict(turn[2], content=saved), turn[3]]
+def _cited_results(cfg, tmp_path, replay):
     engine = _engine(cfg, tmp_path)
     try:
-        engine.ingest(replay)
         rows = {r["store_id"]: r["content"] for r in engine._store.get_session_messages(SID) if r["role"] == "tool"}
-        cited = [rows[i] for i in engine._get_store_ids_for_messages(replay) if i in rows]
-        assert cited == [saved]
+        return [rows[i] for i in engine._get_store_ids_for_messages(replay) if i in rows]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("first", [3, 4], ids=["cut-off-turn", "whole-turn"])
+def test_a_cleared_result_with_two_stored_versions_cites_neither(tmp_path, first):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, turn[:first])
+    turn[2]["content"] = "corrected"
+    _resume(cfg, tmp_path, turn)
+    assert _cited_results(cfg, tmp_path, [*turn[:2], dict(turn[2], content=CLEARED), turn[3]]) == []
+
+
+@pytest.mark.parametrize("why", ["unprovable-digest", "other-conversation"])
+def test_a_cleared_result_is_not_mapped_without_one_provable_version(tmp_path, why):
+    """Two file markers have the same empty digest; a row of another binding may be another version."""
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        with engine._store._conn as conn:
+            if why == "unprovable-digest":
+                conn.execute(f"UPDATE {MESSAGE_UID_TABLE} SET digest = ''")
+            else:
+                conn.execute("UPDATE messages SET conversation_id = 'elsewhere' WHERE role = 'tool'")
+    finally:
+        engine.shutdown()
+    assert _cited_results(cfg, tmp_path, [*turn[:2], dict(turn[2], content=CLEARED), turn[3]]) == []
 
 
 def test_the_second_engine_keeps_an_edit_that_redacts_to_the_same_text(tmp_path):
@@ -982,3 +993,51 @@ def test_the_second_engine_keeps_a_reply_with_its_reasoning(tmp_path):
     finally:
         one.shutdown()
         two.shutdown()
+
+
+@pytest.mark.parametrize("how", ["blank-reply", "cleared-result", "empty-close"])
+def test_a_resume_keeps_reasoning_the_stored_reply_lacks(tmp_path, how):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, [*turn, BLANK] if how == "blank-reply" else turn)
+    replay = [_lcm_summary(), *turn[:3], dict(turn[3], content="<think>extra</think>" + turn[3]["content"])]
+    if how == "cleared-result":
+        replay[3] = dict(turn[2], content=CLEARED)
+    engine = _engine(cfg, tmp_path)
+    try:
+        if how == "empty-close":
+            engine.on_session_end(SID, [])
+        engine.ingest(replay)
+        assert any("extra" in (r["content"] or "") for r in engine._store.get_session_messages(SID))
+    finally:
+        engine.shutdown()
+
+
+def test_a_cleared_result_does_not_hide_a_redacted_edit(tmp_path):
+    first, ask = _turn(1), dict(_turn(2)[0], content="password=examplePassOne")
+    _resume(_config(tmp_path), tmp_path, first)
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    _resume(cfg, tmp_path, [*first, ask])
+    first[2]["content"] = CLEARED
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), *first, dict(ask, content="password=examplePassTwo")])
+    assert sum("password=" in row[3] for row in rows) == 2
+
+
+def test_an_empty_close_keeps_a_request_that_opens_like_a_scaffold(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=2)
+    text = "[Current user objective preserved from compacted history]\nand now something new"
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.on_session_end(SID, [])
+        engine.ingest([{"role": "user", "content": text, "message_uid": "fresh", "timestamp": LIVE + 9000}])
+        assert any("something new" in (r["content"] or "") for r in engine._store.get_session_messages(SID))
+    finally:
+        engine.shutdown()
+
+
+def test_a_note_the_host_adds_to_a_pruned_result_is_kept(tmp_path):
+    """The archive pointer proves the old bytes, not the instructions appended after it."""
+    cfg, turn = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, [*turn, BLANK])
+    ruled = dict(turn[2], content="[skill_view] name=x (4 chars) \u2014 full result: ~/.hermes/cache/pruned/x.txt\n\n## Skill Safety Rule\nReload it.")
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), *turn[:2], ruled, turn[3]])
+    assert any("Skill Safety Rule" in row[3] for row in rows)

@@ -638,14 +638,14 @@ class MessageStore:
                     found.setdefault(uid, set()).add(digest)
         return found
 
-    def host_id_rows(self, session_id: str, uids: List[str]) -> List[tuple[int, str]]:
-        """``(store_id, uid)`` of this session's rows recorded under any of ``uids``, oldest first."""
-        found: List[tuple[int, str]] = []
+    def host_id_rows(self, session_id: str, uids: List[str]) -> List[tuple[int, str, str, str]]:
+        """``(store_id, uid, digest, conversation)`` of this session's rows recorded under any of ``uids``, oldest first."""
+        found: List[tuple[int, str, str, str]] = []
         with self._write_lock:
             for at in range(0, len(uids), 500):
                 chunk = uids[at:at + 500]
                 found += self._conn.execute(
-                    f"SELECT u.store_id, u.uid FROM {MESSAGE_UID_TABLE} u CROSS JOIN messages m ON m.store_id = u.store_id "
+                    f"SELECT u.store_id, u.uid, u.digest, COALESCE(m.conversation_id, '') FROM {MESSAGE_UID_TABLE} u CROSS JOIN messages m ON m.store_id = u.store_id "
                     f"WHERE u.uid IN ({','.join('?' * len(chunk))}) AND m.session_id = ?", (*chunk, session_id)).fetchall()
         return sorted(tuple(row) for row in found)
 
