@@ -1183,3 +1183,37 @@ def test_an_image_text_is_not_mapped_when_an_older_build_stored_another_image(tm
     engine.shutdown()
     _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
     assert _cited_results(cfg, tmp_path, replay) == []
+
+
+def test_a_leaf_cites_the_first_answer_to_a_repeated_question(tmp_path):
+    """The repeat equals the saved form of the first question word for word."""
+    cfg = _config(tmp_path)
+    ask, first = _ids([{"role": "user", "content": "Status?"}, {"role": "assistant", "content": "<think>First</think>Done."}])
+    saved = _annotate([ask])
+    _resume(cfg, tmp_path, [ask, first])
+    retry = dict(_turn(2)[0], content="Status?")
+    second = dict(first, message_uid="second", content="<think>Second</think>Done.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest([saved, first, retry, second])
+        assert _stored(cfg, tmp_path) == _expected([ask, first, retry, second])
+        sources = engine._get_store_id_map_for_messages([saved, first, retry, second])
+        assert len(set(sources.values())) == 4
+        assert _leaf_contents(engine, [saved, first], [retry, second]) == [ask["content"], first["content"]]
+    finally:
+        engine.shutdown()
+
+
+def test_a_reply_that_quotes_the_summary_is_kept(tmp_path):
+    cfg, _messages = _chat(tmp_path, turns=1)
+    engine = _engine(cfg, tmp_path)
+    try:
+        summary = _stored_summary(engine)
+        echo = {"role": "assistant", "content": summary["content"], "message_uid": "echo"}
+        window = [summary, echo, *_turn(2)[::3]]
+        engine.on_session_end(SID, [])
+        _resume(cfg, tmp_path, window)
+        engine.ingest(window)
+        assert engine._store.recorded_host_uids(SID, CHAT, ["echo"])
+    finally:
+        engine.shutdown()

@@ -2028,8 +2028,8 @@ class ReconcileMixin:
         """
         try:
             start = cursor
-            while start < len(messages) and self._is_own_summary(messages[start]):
-                start += 1
+            if cursor == 0 and self._is_own_summary(messages[0]):
+                start = 1  # LCM opens a chat with one summary; a second is somebody quoting it
             first = host_message_identity(messages[start]) if start < len(messages) else None
             if first is None or not self._store.recorded_host_uids(self._session_id, self._conversation_id, [first[0]]):
                 return cursor
@@ -2264,8 +2264,11 @@ class ReconcileMixin:
                 break
             candidates.extend(page)
             next_candidate_after = page[-1]["store_id"]
+        pinned = self._host_saved_form_rows(messages, candidates)
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
+            if id(msg) in pinned:
+                continue
             identity = self._message_replay_identity(msg)
             active_identity_counts[identity] = active_identity_counts.get(identity, 0) + 1
         stored_identity_counts: dict[tuple[Any, ...], int] = {}
@@ -2382,6 +2385,10 @@ class ReconcileMixin:
             local_surplus_skips = dict(surplus_skips)
             probe_idx = start_store_idx
             for remaining_msg in messages[message_start_idx:]:
+                if pinned.get(id(remaining_msg), -1) >= probe_idx:
+                    matched_message_ids.add(id(remaining_msg))
+                    probe_idx = pinned[id(remaining_msg)] + 1
+                    continue
                 msg_content = normalize_content_value(remaining_msg.get("content")) or ""
                 if (
                     remaining_msg.get("store_id") is None
@@ -2410,6 +2417,12 @@ class ReconcileMixin:
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
+            if id(msg) in pinned:
+                # Its text can equal a later message, so it is never matched by text.
+                if pinned[id(msg)] >= store_idx:
+                    ids_by_message_id[id(msg)] = candidates[pinned[id(msg)]]["store_id"]
+                    store_idx = pinned[id(msg)] + 1
+                continue
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
@@ -2460,37 +2473,27 @@ class ReconcileMixin:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
-        self._map_host_saved_forms(messages, candidates, ids_by_message_id)
         return ids_by_message_id
 
-    def _map_host_saved_forms(self, messages, candidates: list, ids_by_message_id: dict[int, int]) -> None:
-        """Map messages the host saved in another form, by host ID, between their mapped neighbours."""
-        pending = {}
-        for at, msg in enumerate(messages):
-            if msg.get("role") in ("tool", "user") and id(msg) not in ids_by_message_id:
-                identity = host_message_identity(msg)
-                if identity is not None:
-                    pending[at] = identity[0]
-        if not pending or not candidates:
-            return
+    def _host_saved_form_rows(self, messages, candidates: list) -> dict[int, int]:
+        """Index in ``candidates`` of the row of each message the host saved in another form, by host ID."""
+        named = {}
+        for msg in messages:
+            identity = host_message_identity(msg) if msg.get("role") in ("tool", "user") else None
+            if identity is not None:
+                named[id(msg)] = identity
+        if not named or not candidates:
+            return {}
         # With several stored versions nothing says which one the host saved.
-        single = self._single_versions(pending.values())
-        rows = {row["store_id"]: row for row in candidates if row["role"] in ("tool", "user")}
-        by_uid: dict[str, list[int]] = {}
-        for store_id, uid, _digest, _chat in self._store.host_id_rows(self._session_id, sorted(single)):
-            if store_id in rows:
-                by_uid.setdefault(uid, []).append(store_id)
-        if not by_uid:
-            return
-        ceilings, ceiling = [0] * len(messages), candidates[-1]["store_id"] + 1
-        for at in range(len(messages) - 1, -1, -1):
-            ceilings[at] = ceiling
-            ceiling = ids_by_message_id.get(id(messages[at]), ceiling)
-        floor = 0
-        for at, msg in enumerate(messages):
-            if at in pending:
-                for store_id in by_uid.get(pending[at], ()):
-                    if floor < store_id < ceilings[at] and self._host_saved_form(msg, rows[store_id]):
-                        ids_by_message_id[id(msg)] = store_id
-                        break
-            floor = ids_by_message_id.get(id(msg), floor)
+        single = self._single_versions(uid for uid, _digest in named.values())
+        index = {row["store_id"]: at for at, row in enumerate(candidates)}
+        rows: dict[str, tuple[int, str]] = {}
+        for store_id, uid, digest, _chat in self._store.host_id_rows(self._session_id, sorted(single)):
+            if store_id in index:
+                rows.setdefault(uid, (index[store_id], digest))
+        found = {}
+        for msg in messages:
+            uid, digest = named.get(id(msg), ("", ""))
+            if uid in rows and rows[uid][1] != digest and self._host_saved_form(msg, candidates[rows[uid][0]]):
+                found[id(msg)] = rows[uid][0]
+        return found
