@@ -140,7 +140,7 @@ def _host_durable_parts_text(content: Any) -> str | None:
         return None
     try:
         parts = json.loads(content)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(parts, list) or not parts:
         return None
@@ -1848,7 +1848,8 @@ class ReconcileMixin:
         # Text that reads like a saved image result, but whose stored row is no such image.
         shots = [messages[at] for at, (uid, digest) in named.items()
                  if messages[at].get("role") == "tool" and digest and digest not in recorded.get(uid, (digest,))
-                 and "[screenshot]" in (normalize_content_value(messages[at].get("content")) or "")]
+                 and any(mark in (normalize_content_value(messages[at].get("content")) or "")
+                         for mark in ("[screenshot", "[audio omitted"))]
         images = self._stored_originals(shots) if shots else {}
         not_images = set() if self._config.sensitive_patterns_enabled else {id(msg) for msg in shots if id(msg) not in images}
         for at, (uid, digest) in named.items():
@@ -1952,7 +1953,7 @@ class ReconcileMixin:
             at -= 1
         if at > floor or (strict and not (
                 (cursor >= start or (start == 1 and self._is_own_summary(messages[0])))
-                and self._compaction_cites(replay_messages, pairs, end, rows, matched))):
+                and self._compaction_cites(replay_messages, pairs, end, rows, matched, resaved))):
             return cursor
         return end
 
@@ -1969,7 +1970,7 @@ class ReconcileMixin:
         return (row["role"] == "assistant"
                 and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
 
-    def _compaction_cites(self, replay_messages, pairs: list, end: int, rows: list, matched: set) -> bool:
+    def _compaction_cites(self, replay_messages, pairs: list, end: int, rows: list, matched: set, resaved: list) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
 
         Compaction maps messages by text on its own, so an older copy of a reply
@@ -1978,7 +1979,8 @@ class ReconcileMixin:
         later: behind the last cited row there may only be copies of this run.
         Compaction drops the system prompt and the opening scaffolds and looks up
         a part of the window again, so each view must hold, and no stored
-        reply may have reasoning inside its text.
+        reply may have reasoning inside its text. A leaf may leave out an image
+        result saved as text: its row can hold an older image with that text.
         """
         prompt = int(bool(replay_messages) and replay_messages[0].get("role") == "system")
         first = next((at for at, view in enumerate(replay_messages)
@@ -1990,12 +1992,16 @@ class ReconcileMixin:
             here = [(at, row) for at, row in pairs if at >= begin]
             for at, row in here:
                 store_id = cited.get(id(replay_messages[at]))
+                if store_id is None and resaved[at]:
+                    continue
                 source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
                 if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
                     return False
-            if not here:
+            last = next((cited[id(replay_messages[at])] for at, _row in here if id(replay_messages[at]) in cited), None)
+            if last is None:
+                if here:
+                    return False
                 continue
-            last = cited[id(replay_messages[here[0][0]])]
             if rows[-1]["store_id"] > last:
                 return False  # not all rows behind it were read
             if not all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last):
@@ -2327,35 +2333,6 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
-    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
-        """Map messages to store_ids by text, then add the rows of image results the host saved as text.
-
-        An added row lies between the rows of the messages around it, so it
-        changes no other match and never becomes the newest source of a leaf.
-        """
-        matched = self._match_store_ids(messages)
-        try:
-            originals = self._stored_originals([msg for msg in messages if id(msg) not in matched])
-            if not originals:
-                return matched
-            uids = {id(msg): host_message_identity(msg)[0] for msg in messages if id(msg) in originals}
-            rows: dict[str, list[int]] = {}
-            for store_id, uid, _digest, _conversation in self._store.host_id_rows(self._session_id, sorted(set(uids.values()))):
-                rows.setdefault(uid, []).append(store_id)
-            added, before = {}, self._last_compacted_store_id
-            for at, msg in enumerate(messages):
-                if id(msg) in uids:
-                    after = next((matched[id(later)] for later in messages[at + 1:] if id(later) in matched), 0)
-                    own = next((store_id for store_id in rows.get(uids[id(msg)], ()) if before < store_id < after), None)
-                    if own is not None:
-                        added[id(msg)] = before = own
-                else:
-                    before = matched.get(id(msg), before)
-            return {**matched, **added}
-        except Exception as exc:
-            logger.warning("LCM lookup of saved image results failed; keeping the text match: %s", exc)
-            return matched
-
     def _without_other_messages_rows(self, messages, matched: dict[int, int]) -> dict[int, int]:
         """``matched`` without the rows that are not the message itself, for messages with a host ID.
 
@@ -2378,7 +2355,7 @@ class ReconcileMixin:
 
         return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
 
-    def _match_store_ids(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
+    def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
         Matching starts strictly after ``_last_compacted_store_id`` so repeated

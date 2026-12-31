@@ -844,8 +844,8 @@ def test_the_second_engine_keeps_a_message_the_first_never_saw(tmp_path):
     assert _stored(cfg, tmp_path).count(_expected([resent])[0]) == 2
 
 
-def test_compaction_cites_the_row_of_an_image_result_saved_as_text(tmp_path):
-    """The summary's sources must include the original, and nothing for a form that proves nothing."""
+def test_compaction_cites_no_row_for_an_image_result_saved_as_text(tmp_path):
+    """Its text fits an older image too, so a summary leaves that source out and keeps the others."""
     cfg, messages = _config(tmp_path), [m for k in range(1, 4) for m in _turn(k)]
     messages[6]["content"] = PARTS
     _resume(cfg, tmp_path, messages)
@@ -853,9 +853,7 @@ def test_compaction_cites_the_row_of_an_image_result_saved_as_text(tmp_path):
     engine = _engine(cfg, tmp_path)
     try:
         rows = [row["store_id"] for row in engine._store.get_session_messages(SID)]
-        replay[6]["content"] = IMAGE_TEXT
-        assert engine._get_store_ids_for_messages(replay) == rows
-        for other in (CLEARED, "another result"):
+        for other in (IMAGE_TEXT, CLEARED, "another result"):
             replay[6]["content"] = other
             assert engine._get_store_ids_for_messages(replay) == rows[:6] + rows[7:]
     finally:
@@ -902,11 +900,11 @@ def test_a_result_that_only_looks_shortened_is_kept(tmp_path, edit):
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [*turn[:2], edited, turn[3]])
 
 
-def _cited_results(cfg, tmp_path, replay):
+def _accepted_images(cfg, tmp_path, replay):
+    """The stored originals the resume check takes ``replay``'s image texts for."""
     engine = _engine(cfg, tmp_path)
     try:
-        rows = {r["store_id"]: r["content"] for r in engine._store.get_session_messages(SID) if r["role"] == "tool"}
-        return [rows[i] for i in engine._get_store_ids_for_messages(replay) if i in rows]
+        return [msg["content"] for msg in engine._stored_originals(replay).values()]
     finally:
         engine.shutdown()
 
@@ -921,16 +919,16 @@ def _with_image(turn):
 
 
 @pytest.mark.parametrize("first", [3, 4], ids=["cut-off-turn", "whole-turn"])
-def test_an_image_text_with_two_stored_versions_cites_neither(tmp_path, first):
+def test_an_image_text_with_two_stored_versions_stands_for_neither(tmp_path, first):
     cfg, turn = _config(tmp_path), _turn(1)
     replay = _with_image(turn)
     _resume(cfg, tmp_path, turn[:first])
     _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
-    assert _cited_results(cfg, tmp_path, replay) == []
+    assert _accepted_images(cfg, tmp_path, replay) == []
 
 
 @pytest.mark.parametrize("why", ["none", "unprovable-digest", "other-conversation"])
-def test_an_image_text_is_mapped_only_to_one_provable_version(tmp_path, why):
+def test_an_image_text_is_accepted_only_for_one_provable_version(tmp_path, why):
     """Two file markers have the same empty digest; a row of another binding may be another version."""
     cfg, turn = _config(tmp_path), _turn(1)
     replay = _with_image(turn)
@@ -944,7 +942,7 @@ def test_an_image_text_is_mapped_only_to_one_provable_version(tmp_path, why):
                 conn.execute("UPDATE messages SET conversation_id = 'elsewhere' WHERE role = 'tool'")
     finally:
         engine.shutdown()
-    assert len(_cited_results(cfg, tmp_path, replay)) == (why == "none")
+    assert len(_accepted_images(cfg, tmp_path, replay)) == (why == "none")
 
 
 def test_the_second_engine_keeps_an_edit_that_redacts_to_the_same_text(tmp_path):
@@ -1105,7 +1103,7 @@ def test_a_closed_engine_skips_only_a_summary_it_can_rebuild(tmp_path, extra):
 
 
 @pytest.mark.parametrize("why", ["adopted-original", "tool-name"])
-def test_an_image_text_that_may_stand_for_another_version_is_not_mapped(tmp_path, why):
+def test_an_image_text_that_may_stand_for_another_version_is_not_accepted(tmp_path, why):
     cfg, turn = _config(tmp_path), _turn(1)
     replay = _with_image(turn)
     if why == "adopted-original":
@@ -1116,7 +1114,7 @@ def test_an_image_text_that_may_stand_for_another_version_is_not_mapped(tmp_path
         _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
     else:
         _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], tool_name=None), turn[3]])
-    assert _cited_results(cfg, tmp_path, replay) == []
+    assert _accepted_images(cfg, tmp_path, replay) == []
 
 
 def test_an_image_result_does_not_change_which_reply_a_leaf_cites(tmp_path):
@@ -1181,14 +1179,14 @@ def test_a_retry_after_the_run_is_cited_by_its_own_row(tmp_path, split):
         engine.shutdown()
 
 
-def test_an_image_text_is_not_mapped_when_an_older_build_stored_another_image(tmp_path):
+def test_an_image_text_is_not_accepted_when_an_older_build_stored_another_image(tmp_path):
     cfg, turn = _config(tmp_path), _turn(1)
     replay = _with_image(turn)
     engine = _engine(cfg, tmp_path)
     engine._store.append_batch(SID, turn[:3], conversation_id=CHAT)
     engine.shutdown()
     _resume(cfg, tmp_path, [*turn[:2], dict(turn[2], content=_other_image()), turn[3]])
-    assert _cited_results(cfg, tmp_path, replay) == []
+    assert _accepted_images(cfg, tmp_path, replay) == []
 
 
 @pytest.mark.parametrize("first", [True, False], ids=["quote-first", "after-the-summary"])
@@ -1875,3 +1873,42 @@ def test_a_plain_resume_keeps_an_edited_tool_result(tmp_path, case):
     settled = _resume(cfg, tmp_path, window)  # the window can repeat once after such an edit
     assert _resume(cfg, tmp_path, window) == settled
     assert _resume(cfg, tmp_path, window) == settled
+
+
+def test_a_leaf_does_not_cite_the_image_from_before_a_live_edit(tmp_path):
+    cfg, first = _config(tmp_path), _turn(1)
+    _with_image(first)
+    edited = deepcopy(first)
+    edited[2]["content"] = _other_image()
+    later = _pair("later", "Next?", "Checking.")
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(first)
+        engine.ingest(edited + later)
+    finally:
+        engine.shutdown()
+    saved = deepcopy(edited)
+    saved[2]["content"] = IMAGE_TEXT
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(saved + later)
+        cited = _leaf_contents(engine, saved + later, _turn(3))
+        assert json.dumps(first[2]["content"], sort_keys=True) not in cited
+    finally:
+        engine.shutdown()
+
+
+def test_an_unparsable_tool_result_does_not_hide_a_retried_reply(tmp_path):
+    cfg, turn = _config(tmp_path), _turn(1)
+    body = "[" * 12_000 + "0" + "]" * 12_000
+    turn[1]["tool_calls"][0]["function"] = {"name": "inspect_tree", "arguments": '{"label":"[screenshot]"}'}
+    turn[2].update(tool_name="inspect_tree", content=body)
+    turn[3]["content"] = "<think>First attempt.</think>Done."
+    _resume(cfg, tmp_path, turn)
+    archive = tmp_path / "home/cache/pruned/tree.txt"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text(body)
+    replay = deepcopy(turn)
+    replay[2]["content"] = f"[inspect_tree] label=[screenshot] ({len(body):,} chars result) \u2014 full result: {archive}"
+    replay[3].update(message_uid="retry", content="Done.")
+    assert _expected([replay[3]])[0] in _resume(cfg, tmp_path, replay)
