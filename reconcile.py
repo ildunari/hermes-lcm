@@ -140,7 +140,7 @@ def _host_durable_parts_text(content: Any) -> str | None:
         return None
     try:
         parts = json.loads(content)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(parts, list) or not parts:
         return None
@@ -1801,7 +1801,8 @@ class ReconcileMixin:
         content, up to the last row. Anything else keeps the text match's answer.
         """
         try:
-            rows = self._store.get_session_tail_host_ids(self._session_id, len(messages))
+            # Twice the replay leaves room for stored rows the run steps over.
+            rows = self._store.get_session_tail_host_ids(self._session_id, 2 * len(messages) + 64)
             if not rows:
                 return cursor
             # Judge scaffolds on the view the text match used: a quarantined
@@ -1844,6 +1845,13 @@ class ReconcileMixin:
             return cursor
         recorded = self._store.recorded_host_uids(
             self._session_id, self._conversation_id, [uid for uid, _digest in named.values()])
+        # Text that reads like a saved image result, but whose stored row is no such image.
+        shots = [messages[at] for at, (uid, digest) in named.items()
+                 if messages[at].get("role") == "tool" and digest and digest not in recorded.get(uid, (digest,))
+                 and any(mark in (normalize_content_value(messages[at].get("content")) or "")
+                         for mark in ("[screenshot", "[audio omitted"))]
+        images = self._stored_originals(shots) if shots else {}
+        not_images = set() if self._config.sensitive_patterns_enabled else {id(msg) for msg in shots if id(msg) not in images}
         for at, (uid, digest) in named.items():
             digests = recorded.get(uid)
             if digests is None:
@@ -1852,11 +1860,25 @@ class ReconcileMixin:
                 continue
             # The host shortens stored tool results, which the text match knows.
             # Any other change under the same ID is a new version to store.
-            if at in scaffolds or (messages[at].get("role") != "tool" and "" not in digests):
+            if at in scaffolds or ("" not in digests and (
+                    messages[at].get("role") != "tool" or id(messages[at]) in not_images
+                    or self._says_more_than_its_reference(messages[at]))):
                 shown = host_message_identity(messages[at], redacted=replay_messages[at])
                 if shown is None or shown[1] not in digests:
                     return at
         return cursor
+
+    @staticmethod
+    def _says_more_than_its_reference(msg: Dict[str, Any]) -> bool:
+        """True for a tool result with text of its own around a payload marker, or after an archive pointer.
+
+        The text match reads the file such a reference names, so it cannot see a change in that text.
+        """
+        text = (normalize_content_value(msg.get("content")) or "").strip()
+        if extract_all_externalized_payload_refs(text) and (not is_externalized_placeholder(text) or "]" in text[:-1]):
+            return True  # the placeholder pattern also spans two markers and the text between them
+        _head, pointer, tail = text.rpartition("full result: ")
+        return bool(pointer) and "\n" in tail
 
     def _is_generated_replay_placeholder(self, msg: Dict[str, Any], view: Dict[str, Any]) -> bool:
         """True for a placeholder LCM put in place of ``msg``. Quoted placeholder text is a message."""
@@ -1866,11 +1888,30 @@ class ReconcileMixin:
             return replaced or self._active_replay_placeholder_digest(text) in self._load_generated_ignored_placeholder_hashes()
         return replaced and self._is_ignored_active_replay_placeholder(view, text)
 
-    def _host_id_run_end(self, messages, start: int, cursor: int, rows: list, replay_messages) -> int:
-        """End of the run of messages that equals the newest stored rows, or ``cursor``."""
+    def _host_id_run_end(
+        self, messages, start: int, cursor: int, rows: list, replay_messages, *, exact: bool = False,
+    ) -> int:
+        """End of the run of messages that equals the newest stored rows, or ``cursor``.
+
+        No message is ever stepped over. Two kinds of stored row are: a reply
+        with nothing visible in it, which compaction drops from the chat, and a
+        second copy of a row this run already matched. After such a step, or
+        with ``exact``, every row must prove that nothing is lost: redacted text
+        and a marker of output kept in a file have no such digest, and a reply
+        may not bring reasoning the row lacks. The same holds after a message in
+        a form only the host saves, which is judged as the original it stands for.
+        """
+        strict, unproven = exact, False
+        originals = self._stored_originals(messages)
+        resaved = [id(msg) in originals for msg in messages]
+        views = [originals.get(id(msg), view) for msg, view in zip(messages, replay_messages)]
+        messages = [originals.get(id(msg), msg) for msg in messages]
+
         identities = [host_message_identity(msg) for msg in messages]
         uids = [identity[0] if identity else None for identity in identities]
-        newest = rows[0]["identity"]
+        while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and self._is_blank_reply(rows[0]):
+            rows, strict = rows[1:], True
+        newest = rows[0]["identity"] if rows else None
         if newest is None or uids.count(newest[0]) != 1:
             return cursor
         end = uids.index(newest[0]) + 1
@@ -1879,10 +1920,20 @@ class ReconcileMixin:
             return cursor
         conversation = _normalize_conversation_id_value(self._conversation_id)
         stored = self._store.recorded_host_uids(self._session_id, conversation, [uid for uid in uids if uid])
+        matched: set[tuple[str, str]] = set()
+        pairs: list[tuple[int, dict]] = []
         for row in rows:
             if at <= floor:
                 break
             msg, identity = messages[at - 1], identities[at - 1]
+            if not (row["identity"] and identity and row["identity"][0] == identity[0]) and (
+                    row["identity"] in matched or self._is_blank_reply(row)):
+                strict = True
+                continue
+            strict = strict or resaved[at - 1]
+            unproven = unproven or not (
+                row["identity"] and identity and all(i[1][:1] not in ("", "~") for i in (row["identity"], identity))
+            ) or (msg.get("role") == "assistant" and not self._reply_adds_nothing(msg, row))
             if row["identity"] is None:
                 # A row from before the IDs, or a message the host never named.
                 same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
@@ -1890,12 +1941,194 @@ class ReconcileMixin:
                 # Without a comparable digest the text comparison below decides.
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
                 same = identity is not None and identity[0] == row["identity"][0] and len(known) < 2
-            if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
+            if (not same or (strict and unproven) or self._brings_reasoning(views[at - 1], row)
+                    or row["conversation_id"] != conversation
+                    or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
-                    or not self._compaction_finds_row(replay_messages[at - 1], row)):
+                    or not self._compaction_finds_row(views[at - 1], row)):
                 return cursor
+            if row["identity"] is not None and row["identity"][1]:
+                matched.add(row["identity"])
+            pairs.append((at - 1, row))
             at -= 1
-        return end if at <= floor else cursor
+        if at > floor or (strict and not (
+                (cursor >= start or (start == 1 and self._is_own_summary(messages[0])))
+                and self._compaction_cites(replay_messages, pairs, end, rows, matched, resaved))):
+            return cursor
+        return end
+
+    def _brings_reasoning(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True for a reply with reasoning inside its text that the row lacks. The digest leaves reasoning out."""
+        if view.get("role") != "assistant":
+            return False
+        # The reply's own text: a payload marker it quotes must not stand in for it.
+        shown = ("assistant", normalize_content_value(view.get("content")) or "", "", "")
+        return self._active_cleanup_replay_identity(shown) != shown and not self._reply_adds_nothing(view, row)
+
+    def _is_blank_reply(self, row: Dict[str, Any]) -> bool:
+        """True for a stored reply with nothing visible in it."""
+        return (row["role"] == "assistant"
+                and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
+
+    def _compaction_cites(self, replay_messages, pairs: list, end: int, rows: list, matched: set, resaved: list) -> bool:
+        """True when a leaf over this run would cite, for each message, the content of the row it matched.
+
+        Compaction maps messages by text on its own, so an older copy of a reply
+        can win there and push a neighbour out of range. A message after the run
+        is about to be stored, so it must not already match an older row, now or
+        later: behind the last cited row there may only be copies of this run.
+        Compaction drops the system prompt and the opening scaffolds and looks up
+        a part of the window again, so each view must hold, and no stored
+        reply may have reasoning inside its text. A leaf may leave out an image
+        result saved as text: its row can hold an older image with that text.
+        """
+        prompt = int(bool(replay_messages) and replay_messages[0].get("role") == "system")
+        first = next((at for at, view in enumerate(replay_messages)
+                      if at >= prompt and not self._is_replayed_context_scaffold_message(view)), 0)
+        for begin in sorted({0, prompt, first}):
+            cited = self._get_store_id_map_for_messages(replay_messages[begin:])
+            if any(id(view) in cited for view in replay_messages[max(begin, end):]):
+                return False
+            here = [(at, row) for at, row in pairs if at >= begin]
+            for at, row in here:
+                store_id = cited.get(id(replay_messages[at]))
+                if store_id is None and resaved[at]:
+                    continue
+                source = row if store_id == row["store_id"] else self._store.get(store_id or 0)
+                if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
+                    return False
+            last = next((cited[id(replay_messages[at])] for at, _row in here if id(replay_messages[at]) in cited), None)
+            if last is None:
+                if here:
+                    return False
+                continue
+            if rows[-1]["store_id"] > last:
+                return False  # not all rows behind it were read
+            if not all(row["identity"] in matched or self._is_blank_reply(row) for row in rows if row["store_id"] > last):
+                return False
+        return not self._holds_inline_reasoning()
+
+    def _holds_inline_reasoning(self) -> bool:
+        """True when a stored reply not yet compacted has reasoning inside its text.
+
+        Compaction matches replies without their reasoning, so two different
+        replies can read the same there, one that arrives later included.
+        """
+        after = self._last_compacted_store_id
+        while page := self._store.get_session_messages_after(self._session_id, after_store_id=after):
+            after = page[-1]["store_id"]
+            for row in page:
+                if row["role"] == "assistant":
+                    kept = self._message_replay_identity(row, stored_row=True)
+                    if self._active_cleanup_replay_identity(kept) not in (None, kept):
+                        return True
+        return False
+
+    def _reply_adds_nothing(self, msg: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when a reply is the stored text, or that text without its reasoning."""
+        said, kept = normalize_content_value(msg.get("content")) or "", row.get("content") or ""
+        if said == kept:
+            return True
+        opened = self._message_replay_identity(row, stored_row=True)  # reads a reply kept in a payload file
+        cleaned = self._active_cleanup_replay_identity(opened)
+        return said == opened[1] or (cleaned is not None and said == cleaned[1])
+
+    def _stored_originals(self, messages) -> Dict[int, Dict[str, Any]]:
+        """For each message in a form only the host saves, by ``id``, a copy with the content LCM stored.
+
+        Only one such form is accepted: a tool result with images saved as text,
+        which its call ID ties to one row. Any other difference can say something
+        new, a cleared or shortened result and an edited request included. All
+        rows with that host ID must hold one provable version, and redacted text
+        proves nothing.
+        """
+        if self._config.sensitive_patterns_enabled:
+            return {}
+        named = {}
+        for msg in messages:
+            content = msg.get("content")
+            if msg.get("role") != "tool" or not msg.get("tool_call_id") or not isinstance(content, str) or "[" not in content:
+                continue
+            identity = host_message_identity(msg)
+            if identity is not None and identity[1]:
+                named[id(msg)] = (msg, *identity)
+        if not named:
+            return {}
+        here = _normalize_conversation_id_value(self._conversation_id)
+        uids = sorted({uid for _msg, uid, _digest in named.values()})
+        versions = self._store.recorded_host_uids(self._session_id, here, uids)
+        rows: dict[str, list] = {}
+        for store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, uids):
+            rows.setdefault(uid, []).append((store_id, digest, conversation))
+        found = {}
+        for key, (msg, uid, digest) in named.items():
+            stored = rows.get(uid, [])
+            kinds = {(kind, conversation) for _store_id, kind, conversation in stored}
+            if len(kinds) != 1 or len(versions.get(uid, ())) != 1 or digest in versions[uid]:
+                continue
+            kind, conversation = kinds.pop()
+            row = self._store.get(stored[0][0])
+            if kind[:1] in ("", "~") or conversation != here or row is None or row["role"] != msg["role"]:
+                continue
+            original = self._original_of_saved_form(msg, row)
+            # A string that looks like a list of parts has another digest than the list.
+            if original is not None and host_message_identity(original) == (uid, kind):
+                found[key] = original
+        return found
+
+    def _original_of_saved_form(self, msg: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any] | None:
+        """``msg`` with the content of ``row`` when it is only the host's saved form of it."""
+        saved, kept = msg["content"], row.get("content")
+        if not isinstance(kept, str):
+            return None
+        if (msg["tool_call_id"] != row.get("tool_call_id")
+                or (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name")):
+            return None
+        if is_externalized_placeholder(kept):
+            kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
+        # Different images are saved as the same text, and an older build's row has no ID to tell them apart.
+        if (not kept or _host_durable_parts_text(kept) != saved
+                or self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) != 1):
+            return None
+        return {**msg, "content": json.loads(kept)}
+
+    def _is_own_summary(self, msg: Dict[str, Any]) -> bool:
+        """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
+        text = msg.get("content")
+        identity = host_message_identity(msg)
+        if msg.get("role") != "user" or msg.get("display_kind") != "hidden" or msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
+            return False  # somebody quoting it, or the host merged a message into it
+        if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
+                self._session_id, self._conversation_id, [identity[0]]):
+            return False
+        node_ids = {int(i) for i in re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)}
+        nodes = [node for i in node_ids if (node := self._dag.get_node(i)) is not None and node.session_id == self._session_id]
+        nodes.sort(key=lambda node: (-node.depth, node.created_at, node.node_id))  # the order LCM renders them in
+        labels = {0: "Recent", 1: "Session Arc", 2: "Durable"}
+        return bool(nodes) and text == "\n\n---\n\n".join(
+            f"[{labels.get(node.depth, f'Depth-{node.depth}')} "
+            f"Summary (d{node.depth}, node {node.node_id})]\n{node.summary}\n[Expand for details: {node.expand_hint}]"
+            for node in nodes)
+
+    def _skip_rows_another_engine_stored(self, messages, cursor: int, replay_messages) -> int:
+        """Advance a live cursor past messages a second engine on this chat has stored.
+
+        Hermes compacts a chat in the background with an engine of its own, which
+        can then serve a turn while the chat's first engine is still open. That
+        engine starts at zero when it was closed once with an empty list.
+        """
+        try:
+            start = cursor
+            if cursor == 0 and self._is_own_summary(messages[0]):
+                start = 1  # LCM opens a chat with one summary; a second is somebody quoting it
+            first = host_message_identity(messages[start]) if start < len(messages) else None
+            if first is None or not self._store.recorded_host_uids(self._session_id, self._conversation_id, [first[0]]):
+                return cursor
+            rows = self._store.get_session_tail_host_ids(self._session_id, 2 * (len(messages) - cursor) + 64)
+            return self._host_id_run_end(messages, start, cursor, rows, replay_messages, exact=True)
+        except Exception as exc:
+            logger.warning("LCM check for rows of another engine failed; storing the messages: %s", exc)
+            return cursor
 
     def _compaction_finds_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when the compaction mapping matches ``view`` to ``row``; otherwise a leaf would omit the message."""
@@ -2099,6 +2332,28 @@ class ReconcileMixin:
             self._stable_tool_calls_identity(msg.get("tool_calls")),
             str(msg.get("tool_call_id") or ""),
         )
+
+    def _without_other_messages_rows(self, messages, matched: dict[int, int]) -> dict[int, int]:
+        """``matched`` without the rows that are not the message itself, for messages with a host ID.
+
+        An ignore rule that matches a stored row drops the message mapped to it,
+        so equal text is not enough there: the row needs the same host ID, and a
+        reply may not bring reasoning the row lacks.
+        """
+        named = {id(msg): (msg, identity[0]) for msg in messages if (identity := host_message_identity(msg)) is not None}
+        if not named:
+            return matched
+        own = {(store_id, uid) for store_id, uid, _digest, _conversation in self._store.host_id_rows(
+            self._session_id, sorted({uid for _msg, uid in named.values()}))}
+
+        def is_own(key: int, store_id: int) -> bool:
+            msg, uid = named[key]
+            if (store_id, uid) not in own:
+                return False
+            row = self._store.get(store_id) if msg.get("role") == "assistant" else None
+            return msg.get("role") != "assistant" or (row is not None and self._reply_adds_nothing(msg, row))
+
+        return {key: store_id for key, store_id in matched.items() if key not in named or is_own(key, store_id)}
 
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
