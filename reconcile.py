@@ -1905,10 +1905,12 @@ class ReconcileMixin:
 
         No message is ever stepped over. Two kinds of stored row are: a reply
         with nothing visible in it, which compaction drops from the chat, and a
-        second copy of a row this run already matched. With ``exact``, a row whose
-        recorded digest cannot prove equal content (redacted text, a marker of
-        output kept in a file) ends the run.
+        second copy of a row this run already matched. After such a step, or with
+        ``exact``, every row needs a digest that proves equal content; redacted
+        text and a marker of output kept in a file have none. With ``exact`` a
+        reply must also match with its reasoning.
         """
+        stepped, unproven = False, False
         def blank(row) -> bool:
             return (row["role"] == "assistant"
                     and self._active_cleanup_replay_identity(self._message_replay_identity(row, stored_row=True)) is None)
@@ -1916,7 +1918,7 @@ class ReconcileMixin:
         identities = [host_message_identity(msg) for msg in messages]
         uids = [identity[0] if identity else None for identity in identities]
         while rows and not (rows[0]["identity"] and rows[0]["identity"][0] in uids) and blank(rows[0]):
-            rows = rows[1:]
+            rows, stepped = rows[1:], True
         newest = rows[0]["identity"] if rows else None
         if newest is None or uids.count(newest[0]) != 1:
             return cursor
@@ -1933,21 +1935,25 @@ class ReconcileMixin:
             msg, identity = messages[at - 1], identities[at - 1]
             if not (row["identity"] and identity and row["identity"][0] == identity[0]) and (
                     row["identity"] in matched or blank(row)):
+                stepped = True
                 continue
             resaved = False
-            if row["identity"] is None and exact:
-                same = False
-            elif row["identity"] is None:
+            unproven = unproven or not (
+                row["identity"] and identity and all(i[1][:1] not in ("", "~") for i in (row["identity"], identity)))
+            if unproven and (exact or stepped):
+                return cursor
+            if row["identity"] is None:
                 # A row from before the IDs, or a message the host never named.
                 same = _same_replay_stamp(msg, row) and (identity is None or identity[0] in stored)
             else:
                 # Without a comparable digest the text comparison below decides.
                 known = {digest for digest in (row["identity"][1], identity[1] if identity else "") if digest[:1] not in ("", "~")}
                 same = identity is not None and identity[0] == row["identity"][0]
-                if exact and (not known or row["identity"][1][:1] in ("", "~")):
-                    same = False
                 if same and len(known) > 1:
-                    same = resaved = self._host_saved_form(messages, at - 1, row)
+                    same = resaved = (len(stored.get(identity[0], set()) - {identity[1]}) == 1
+                                      and self._host_saved_form(messages, at - 1, row))
+                elif same and exact and msg.get("role") == "assistant":
+                    same = (normalize_content_value(msg.get("content")) or "") == (row["content"] or "")
             if (not same or row["conversation_id"] != conversation or row["store_id"] <= self._last_compacted_store_id
                     or not self._stored_payloads_verified(row, msg)
                     or not (resaved or self._compaction_finds_row(replay_messages[at - 1], row))):
@@ -1955,7 +1961,7 @@ class ReconcileMixin:
             if row["identity"] is not None and row["identity"][1]:
                 matched.add(row["identity"])
             at -= 1
-        return end if at <= floor else cursor
+        return end if at <= floor and not (unproven and stepped) else cursor
 
     def _host_saved_form(self, messages: list, at: int, row: Dict[str, Any]) -> bool:
         """True when ``messages[at]`` is how the host saved the message in ``row``, whose text differs.
@@ -2434,9 +2440,13 @@ class ReconcileMixin:
             if msg.get("role") in ("tool", "user") and id(msg) not in ids_by_message_id:
                 identity = host_message_identity(msg)
                 if identity is not None:
-                    pending[at] = identity[0]
+                    pending[at] = identity
         if not pending or not candidates:
             return
+        # With several stored versions nothing says which one the host shortened.
+        versions = self._store.recorded_host_uids(
+            self._session_id, self._conversation_id, sorted({uid for uid, _digest in pending.values()}))
+        pending = {at: uid for at, (uid, digest) in pending.items() if len(versions.get(uid, set()) - {digest}) == 1}
         rows = {row["store_id"]: row for row in candidates if row["role"] in ("tool", "user")}
         by_uid: dict[str, list[int]] = {}
         for store_id, uid in self._store.host_id_rows(self._session_id, sorted(set(pending.values()))):
@@ -2451,8 +2461,7 @@ class ReconcileMixin:
         floor = 0
         for at, msg in enumerate(messages):
             if at in pending:
-                # The host shortens its current version, so the newest proven row is the source.
-                for store_id in reversed(by_uid.get(pending[at], ())):
+                for store_id in by_uid.get(pending[at], ()):
                     if floor < store_id < ceilings[at] and self._host_saved_form(messages, at, rows[store_id]):
                         ids_by_message_id[id(msg)] = store_id
                         break

@@ -893,19 +893,22 @@ def test_an_edited_result_that_looks_shortened_is_kept(tmp_path, monkeypatch, ed
     assert _expected([edited])[0] in _resume(cfg, tmp_path, [*turn[:2], edited, turn[3]])
 
 
+@pytest.mark.parametrize("first", [3, 4], ids=["cut-off-turn", "whole-turn"])
 @pytest.mark.parametrize("saved", ["[terminal] exit 1", "[Old tool output cleared to save context space]"])
-def test_a_shortened_result_cites_its_newest_version(tmp_path, monkeypatch, saved):
+def test_a_shortened_result_never_cites_an_older_version(tmp_path, monkeypatch, saved, first):
     _host_shortens(monkeypatch)
     cfg, turn = _config(tmp_path), _turn(1)
     turn[2].update(tool_name="terminal", content='{"output":"OK","exit_code":0}')
-    _resume(cfg, tmp_path, turn[:3])
+    _resume(cfg, tmp_path, turn[:first])
     turn[2]["content"] = '{"output":"fatal","exit_code":1}'
     _resume(cfg, tmp_path, turn)
+    replay = [*turn[:2], dict(turn[2], content=saved), turn[3]]
     engine = _engine(cfg, tmp_path)
     try:
-        results = [r["store_id"] for r in engine._store.get_session_messages(SID) if r["role"] == "tool"]
-        cited = engine._get_store_ids_for_messages([*turn[:2], dict(turn[2], content=saved), turn[3]])
-        assert len(results) == 2 and results[1] in cited and results[0] not in cited
+        engine.ingest(replay)
+        rows = {r["store_id"]: r["content"] for r in engine._store.get_session_messages(SID) if r["role"] == "tool"}
+        cited = [rows[i] for i in engine._get_store_ids_for_messages(replay) if i in rows]
+        assert cited == [saved]
     finally:
         engine.shutdown()
 
@@ -942,3 +945,40 @@ def test_an_empty_close_does_not_adopt_a_resend_in_a_chat_without_ids(tmp_path):
         assert sum(r["content"] == "Continue" for r in engine._store.get_session_messages(SID)) == 2
     finally:
         engine.shutdown()
+
+
+def _password_edit(turn):
+    turn[0]["content"] = "password=examplePassOne"
+    return [dict(turn[0], content="password=examplePassTwo"), *turn[1:]]
+
+
+@pytest.mark.parametrize("how", ["empty-close", "blank-reply"])
+def test_an_edit_that_redacts_to_the_same_text_is_kept(tmp_path, how):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    turn = _turn(1)
+    edited = _password_edit(turn)
+    _resume(cfg, tmp_path, [turn[0], BLANK, *turn[1:], *_turn(2)] if how == "blank-reply" else turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        if how == "empty-close":
+            engine.on_session_end(SID, [])
+        engine.ingest(edited + (_turn(2) if how == "blank-reply" else []))
+        assert sum("password=" in (r["content"] or "") for r in engine._store.get_session_messages(SID)) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_the_second_engine_keeps_a_reply_with_its_reasoning(tmp_path):
+    cfg, prefix = _config(tmp_path), _turn(1)
+    _resume(cfg, tmp_path, prefix)
+    one, two = _engine(cfg, tmp_path), _engine(cfg, tmp_path)
+    ask, reply = _turn(2)[0], dict(_turn(2)[3], content="Done.")
+    try:
+        one.ingest(prefix)
+        two.ingest(prefix)
+        one.ingest([*prefix, ask, reply])
+        two.ingest([*prefix, ask, dict(reply, content="<think>Checked 4 candidates.</think>Done.")])
+        assert any("4 candidates" in (r["content"] or "") for r in two._store.get_session_messages(SID))
+    finally:
+        one.shutdown()
+        two.shutdown()
