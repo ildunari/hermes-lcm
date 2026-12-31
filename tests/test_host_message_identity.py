@@ -1156,7 +1156,8 @@ def test_a_summary_the_host_merged_a_tool_call_into_is_kept(tmp_path):
         engine.shutdown()
 
 
-def test_a_retry_after_the_run_is_cited_by_its_own_row(tmp_path):
+@pytest.mark.parametrize("split", [False, True], ids=["one-ingest", "retry-comes-later"])
+def test_a_retry_after_the_run_is_cited_by_its_own_row(tmp_path, split):
     """The retry reads like an older turn once its reasoning is removed."""
     cfg = _config(tmp_path)
     ask, ready, again, old = _ids([
@@ -1169,6 +1170,8 @@ def test_a_retry_after_the_run_is_cited_by_its_own_row(tmp_path):
     window = [saved, ready, dict(again, message_uid="retry-u"), new]
     engine = _engine(cfg, tmp_path)
     try:
+        if split:
+            engine.ingest(window[:2])
         engine.ingest(window)
         assert new["content"] in _leaf_contents(engine, window, _turn(3))
     finally:
@@ -1204,16 +1207,32 @@ def test_a_leaf_cites_the_first_answer_to_a_repeated_question(tmp_path):
         engine.shutdown()
 
 
-def test_a_reply_that_quotes_the_summary_is_kept(tmp_path):
+@pytest.mark.parametrize("first", [True, False], ids=["quote-first", "after-the-summary"])
+def test_a_reply_that_quotes_the_summary_is_kept(tmp_path, first):
     cfg, _messages = _chat(tmp_path, turns=1)
     engine = _engine(cfg, tmp_path)
     try:
         summary = _stored_summary(engine)
         echo = {"role": "assistant", "content": summary["content"], "message_uid": "echo"}
-        window = [summary, echo, *_turn(2)[::3]]
+        window = [*([] if first else [summary]), echo, *_turn(2)[::3]]
         engine.on_session_end(SID, [])
         _resume(cfg, tmp_path, window)
         engine.ingest(window)
         assert engine._store.recorded_host_uids(SID, CHAT, ["echo"])
+    finally:
+        engine.shutdown()
+
+
+def test_a_leaf_cites_the_right_turn_once_redaction_is_enabled(tmp_path):
+    old = _ids([{"role": "user", "content": "Earlier?"}, {"role": "assistant", "content": "<think>Old</think>Done."}], "o")
+    ask, new = _ids([{"role": "user", "content": "password=examplePassOne"},
+                     {"role": "assistant", "content": "<think>New</think>Done."}], "n")
+    saved = _annotate([ask])
+    _resume(_config(tmp_path), tmp_path, [*old, ask, new])
+    engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
+    window = [_lcm_summary(), saved, new]
+    try:
+        engine.ingest(window)
+        assert new["content"] in _leaf_contents(engine, window, _turn(3))
     finally:
         engine.shutdown()

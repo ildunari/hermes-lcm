@@ -1930,26 +1930,22 @@ class ReconcileMixin:
                 matched.add(row["identity"])
             pairs.append((at - 1, row))
             at -= 1
-        if at > floor or (strict and not self._compaction_cites(messages, replay_messages, pairs, end)):
+        if at > floor or (strict and not self._compaction_cites(replay_messages, pairs, end)):
             return cursor
         return end
 
-    def _compaction_cites(self, messages, replay_messages, pairs: list, end: int) -> bool:
+    def _compaction_cites(self, replay_messages, pairs: list, end: int) -> bool:
         """True when a leaf over this run would cite, for each message, the content of the row it matched.
 
         Compaction maps messages by text on its own, so an older copy of a reply
         can win there and push a neighbour out of range. A message after the run
         is about to be stored, so it must not already match an older row.
         """
-        views = list(replay_messages)
-        for at, row in pairs:
-            if normalize_content_value(messages[at].get("content")) != row["content"]:
-                views[at] = messages[at]  # a saved form is recognised on the host's own message
-        cited = self._get_store_id_map_for_messages(views)
-        if any(id(view) in cited for view in views[end:]):
+        cited = self._get_store_id_map_for_messages(replay_messages)
+        if any(id(view) in cited for view in replay_messages[end:]):
             return False
         for at, row in pairs:
-            source = row if cited.get(id(views[at])) == row["store_id"] else self._store.get(cited.get(id(views[at])) or 0)
+            source = row if cited.get(id(replay_messages[at])) == row["store_id"] else self._store.get(cited.get(id(replay_messages[at])) or 0)
             if source is None or (source["role"], source["content"]) != (row["role"], row["content"]):
                 return False
         return True
@@ -1972,6 +1968,8 @@ class ReconcileMixin:
         something new. That includes a cleared result: the host can add an
         instruction to a result before clearing it.
         """
+        if self._config.sensitive_patterns_enabled:
+            return False  # compaction gets the redacted text, which cannot be tied to the row
         saved, kept = msg.get("content"), row.get("content")
         if msg.get("role") != row.get("role") or not isinstance(saved, str) or not isinstance(kept, str) or not saved:
             return False
@@ -1982,31 +1980,30 @@ class ReconcileMixin:
             return False
         if (msg.get("tool_name") or row.get("tool_name")) != row.get("tool_name"):
             return False
-        # Different images are saved as the same text, and an older build's row has no ID to tell them apart.
-        if self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) != 1:
-            return False
         if is_externalized_placeholder(kept):
             kept = self._open_replay_payload(kept, role="tool", call_id=row["tool_call_id"])
-        return bool(kept) and _host_durable_parts_text(kept) == saved
+        # Different images are saved as the same text, and an older build's row has no ID to tell them apart.
+        return (bool(kept) and _host_durable_parts_text(kept) == saved
+                and self._store.count_tool_result_versions(self._session_id, row["tool_call_id"]) == 1)
 
     def _single_versions(self, uids) -> set[str]:
-        """Those of ``uids`` whose rows in this session all hold one provable version, in this conversation."""
-        found: dict[str, set] = {}
+        """Those of ``uids`` with one row in this session, of a provable version, in this conversation."""
+        found: dict[str, list] = {}
         for _store_id, uid, digest, conversation in self._store.host_id_rows(self._session_id, sorted(set(uids))):
-            found.setdefault(uid, set()).add((digest, conversation))
+            found.setdefault(uid, []).append((digest, conversation))
         here = _normalize_conversation_id_value(self._conversation_id)
         # Includes versions known only from rows an older build stored without IDs.
         known = self._store.recorded_host_uids(self._session_id, here, sorted(found))
-        return {uid for uid, kinds in found.items()
-                if len(kinds) == 1 and len(known.get(uid, ())) == 1
-                and all(digest[:1] not in ("", "~") and chat == here for digest, chat in kinds)}
+        return {uid for uid, rows in found.items()
+                if len(rows) == 1 and len(known.get(uid, ())) == 1
+                and rows[0][0][:1] not in ("", "~") and rows[0][1] == here}
 
     def _is_own_summary(self, msg: Dict[str, Any]) -> bool:
         """True when ``msg`` is nothing but summaries of this session, exactly as LCM renders them."""
         text = msg.get("content")
         identity = host_message_identity(msg)
-        if msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
-            return False  # the host merged a message into it
+        if msg.get("role") != "user" or msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
+            return False  # a reply quoting it, or the host merged a message into it
         if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
                 self._session_id, self._conversation_id, [identity[0]]):
             return False
