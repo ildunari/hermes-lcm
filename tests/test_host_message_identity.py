@@ -2254,3 +2254,35 @@ def test_a_row_from_before_redaction_is_still_cited(tmp_path):
         assert len(_leaf_contents(engine, pair, window[2:])) == 2
     finally:
         engine.shutdown()
+
+
+REDACTION = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+
+
+def test_an_edited_result_that_reads_like_a_saved_image_is_kept_with_redaction(tmp_path):
+    cfg = _config(tmp_path, **REDACTION)
+    live = _turn(1) + _turn(2)
+    live[2]["content"] = json.dumps(PARTS)  # text that looks like parts, not an image
+    _resume(cfg, tmp_path, live)
+    window = _host_view(deepcopy(live))
+    window[2]["content"] = IMAGE_TEXT
+    counts = [len(_resume(cfg, tmp_path, window)) for _ in range(3)]
+    assert _contents(cfg, tmp_path).count(IMAGE_TEXT) == 1
+    assert counts == [len(live) + 1] * 3
+
+
+@pytest.mark.parametrize("where", ["payload-file", "reasoning"])
+def test_rows_from_before_redaction_are_cited_from_files_and_reasoning(tmp_path, where):
+    files = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    turn, at = _turn(1), 2 if where == "payload-file" else 3
+    turn[at]["content"] = ("password=hunter2aaaa " + "x" * 5000 if where == "payload-file"
+                           else "<think>password=hunter2aaaa</think>Done.")
+    window = [*turn, *_turn(2)]
+    _resume(_config(tmp_path, **files), tmp_path, window)
+    engine = _engine(_config(tmp_path, **files, **REDACTION), tmp_path)
+    try:
+        view = engine.ingest(window) or engine._redact_active_replay_messages(deepcopy(window))
+        assert engine._store.get_session_count(SID) == len(window)
+        assert engine._get_store_id_map_for_messages(view).get(id(view[at])) == at + 1
+    finally:
+        engine.shutdown()

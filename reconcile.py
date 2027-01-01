@@ -1919,7 +1919,7 @@ class ReconcileMixin:
                  and any(mark in (normalize_content_value(messages[at].get("content")) or "")
                          for mark in ("[screenshot", "[audio omitted"))]
         images = self._stored_originals(shots) if shots else {}
-        not_images = set() if self._config.sensitive_patterns_enabled else {id(msg) for msg in shots if id(msg) not in images}
+        not_images = {id(msg) for msg in shots if id(msg) not in images}  # with redaction none is provable: keep it once
         missing = set()
         for at, (uid, digest) in named.items():
             digests = recorded.get(uid)
@@ -1984,13 +1984,14 @@ class ReconcileMixin:
                     continue
                 proven = (digest == kept and digest[:1] not in ("", "~")) or (
                     shown is not None and shown[1] == kept and kept[:1] == "~")
-                if not proven and not ((citing or digest == kept == "") and (
-                        self._compaction_finds_row(view, row)
-                        # A row from before redaction was turned on.
-                        or (citing and self._config.sensitive_patterns_enabled
-                            and self._compaction_finds_row(view, self._redact_active_replay_messages([dict(row)])[0])))):
+                reads = row
+                if citing and self._config.sensitive_patterns_enabled and not self._compaction_finds_row(view, row):
+                    # A row from before redaction was turned on, opened if its text is in a file.
+                    opened = dict(row, content=self._message_replay_identity(row, stored_row=True)[1])
+                    reads = self._redact_active_replay_messages([opened])[0]
+                if not proven and not ((citing or digest == kept == "") and self._compaction_finds_row(view, reads)):
                     continue
-                if self._brings_reasoning(view, row) or not (citing or self._stored_payloads_verified(row, msg)):
+                if self._brings_reasoning(view, reads) or not (citing or self._stored_payloads_verified(row, msg)):
                     continue
                 ranked.append((not proven, -store_id, row))
             if len(ranked) > 1 and citing:  # a copy whose payload file is gone comes last
