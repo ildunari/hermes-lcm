@@ -13,6 +13,7 @@ stored rows one for one. An affected chat repeats its window once, then never.
 """
 
 import json
+import random
 import threading
 from copy import deepcopy
 from dataclasses import replace
@@ -1980,3 +1981,191 @@ def test_a_changed_message_survives_compaction_and_the_next_resume(tmp_path, nam
     assert _stored(cfg, tmp_path) == before
     after = _resume(cfg, tmp_path, [*compacted, *_host_view(_turn(21))])
     assert after == before + _expected(_turn(21))
+
+
+def _plain(role, content, uid=None, **extra):
+    return {"role": role, "content": content, **({"message_uid": uid} if uid else {}), **extra}
+
+
+def _contents(cfg, tmp_path):
+    return [row[3] for row in _stored(cfg, tmp_path)]
+
+
+def test_a_new_reply_without_an_id_behind_a_retry_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    start = [_plain("user", "Start", "u0", timestamp=LIVE), _plain("assistant", "Ready", "u1")]
+    _resume(cfg, tmp_path, [*start, _plain("user", "Continue", "u2", timestamp=LIVE + 1), _plain("assistant", "OK")])
+    retry = [*start, _plain("user", "Continue", "again", timestamp=LIVE + 2), _plain("assistant", "OK")]
+    _resume(cfg, tmp_path, retry)
+    assert _contents(cfg, tmp_path).count("OK") == 2
+
+
+def test_an_edit_without_an_id_is_not_taken_for_an_older_message(tmp_path):
+    cfg = _config(tmp_path)
+    _resume(cfg, tmp_path, [_plain("user", "Continue", timestamp=LIVE), _plain("assistant", "One", "a1"),
+                            _plain("user", "Wait, stop.", timestamp=LIVE + 5), _plain("assistant", "Two", "a2")])
+    _resume(cfg, tmp_path, [_summary(), _plain("user", "Continue", timestamp=LIVE + 5), _plain("assistant", "Two", "a2")])
+    assert _contents(cfg, tmp_path).count("Continue") == 2
+
+
+def test_a_changed_secret_without_an_id_is_kept_once(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    last = _plain("user", "Next", "m1", timestamp=LIVE + 1)
+    _resume(cfg, tmp_path, [_plain("user", "password=hunter2aaaa", timestamp=LIVE), last])
+    for _ in range(3):
+        _resume(cfg, tmp_path, [_summary(), _plain("user", "password=hunter2bbbb", timestamp=LIVE), last])
+    assert sum("password=" in text for text in _contents(cfg, tmp_path)) == 2
+
+
+def test_a_last_reply_without_an_id_settles_after_a_changed_request(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "Task" + NOTE, "u0", timestamp=LIVE), _plain("assistant", "Working.", "u1"),
+            _plain("user", "Status?", "u2", timestamp=LIVE + 1), _plain("assistant", "Done.")]
+    _resume(cfg, tmp_path, live)
+    for _ in range(4):
+        _resume(cfg, tmp_path, [dict(live[0], content="Task"), *live[1:]])
+    assert _contents(cfg, tmp_path).count("Done.") == 1
+
+
+def _aborted_then_retried(cfg, tmp_path, window):
+    """A leaf was published, but the host kept its old window; then it compacts again. Returns each leaf's sources."""
+    for _ in range(2):
+        engine = _engine(cfg, tmp_path)
+        try:
+            engine.ingest(deepcopy(window))
+            engine.compress(deepcopy(window), force=True, current_tokens=50_000)
+            leaves = [node.source_ids for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages"]
+            raw = engine._get_store_id_map_for_messages(window[-cfg.fresh_tail_count:])
+            assert all(i > engine._last_compacted_store_id for i in raw.values())
+        finally:
+            engine.shutdown()
+        window = window + _host_view(_turn(50 + _))
+    return leaves
+
+
+@pytest.mark.parametrize("redaction", [False, True])
+def test_a_retried_compaction_does_not_summarize_a_message_twice(tmp_path, redaction):
+    extra = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]) if redaction else {}
+    cfg = _config(tmp_path, fresh_tail_count=8, **extra)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    live[0]["content"] = "password=hunter2aaaa" if redaction else live[0]["content"] + NOTE
+    _resume(cfg, tmp_path, live)
+    replay = _host_view(deepcopy(live))
+    if not redaction:
+        replay[0]["content"] = "Request 1"
+    _resume(cfg, tmp_path, [_lcm_summary(), *replay])
+    leaves = _aborted_then_retried(cfg, tmp_path, replay)
+    engine = _engine(cfg, tmp_path)
+    try:
+        uids = [uid for (uid,) in (engine._store._conn.execute(
+            f"SELECT uid FROM {MESSAGE_UID_TABLE} WHERE store_id = ?", (i,)).fetchone() for leaf in leaves for i in leaf)]
+    finally:
+        engine.shutdown()
+    assert len(leaves) == 2 and len(uids) == len(set(uids))
+
+
+def test_a_leaf_cites_the_copy_whose_payload_file_is_readable(tmp_path):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    turn = _turn(1)
+    _resume(cfg, tmp_path, turn)
+    for file in tmp_path.rglob("*.json"):
+        file.unlink()
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        row = engine._store.get(engine._get_store_id_map_for_messages(turn)[id(turn[2])])
+        assert engine._stored_payloads_verified(row, turn[2])
+    finally:
+        engine.shutdown()
+
+
+def test_messages_without_an_id_are_not_cited_by_rows_of_named_ones(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=2)
+    _resume(cfg, tmp_path, _pair("old", "Check status", "<think>Valve A leaked</think>OK"))
+    engine = _engine(cfg, tmp_path)
+    try:
+        unnamed = [_plain("user", "Check status", timestamp=LIVE + 9), _plain("assistant", "OK")]
+        engine._store.append_batch(SID, unnamed, conversation_id=CHAT)
+        cited = engine._get_store_ids_for_messages(unnamed)
+        assert [engine._store.get(i)["content"] for i in cited] == ["Check status", "OK"] and min(cited) > 2
+    finally:
+        engine.shutdown()
+
+
+def test_a_saved_image_is_not_cited_by_an_older_result_with_its_text(tmp_path):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _store_without_ids(cfg, tmp_path, [dict(turn[2], content=IMAGE_TEXT)])
+    turn[2]["content"] = PARTS
+    _resume(cfg, tmp_path, turn)
+    saved = dict(turn[2], content=IMAGE_TEXT)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert id(saved) not in engine._get_store_id_map_for_messages([*turn[:2], saved, turn[3]])
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_random_chats_store_each_version_once_and_summarize_it_once(tmp_path, seed):
+    """Turns, edits, saved notes and images, resends, undo, restarts, a second engine and compaction, in any order."""
+    rnd = random.Random(seed)
+    cfg = _config(tmp_path, fresh_tail_count=rnd.choice([4, 8]))
+    engine, window, done = _engine(cfg, tmp_path), [], []
+    try:
+        for step in range(rnd.randint(15, 30)):
+            op = rnd.choice(["turn", "turn", "turn", "restart", "edit", "image", "resend", "undo", "compact", "compact", "second"])
+            done.append(op)
+            requests = [i for i, m in enumerate(window) if m["role"] == "user" and m.get("message_uid", "-")[0] in "tr"]
+            if op == "turn":
+                window += _turn(step)
+                if rnd.random() < 0.3:
+                    window[-2]["content"] = [dict(PARTS[0], text=f"Image {step}"), PARTS[1]]
+            elif op == "resend" and requests:
+                window += [dict(m, message_uid=f"r{step}-{i}") for i, m in enumerate(deepcopy(window[requests[-1]:]))]
+            elif op == "edit" and requests:
+                at = rnd.choice(requests)
+                window[at] = dict(window[at], content=f"{window[at]['content']} ({step})")
+            elif op == "image":
+                window = [dict(m, content=m["content"][0]["text"] + "\n[screenshot]") if isinstance(m["content"], list) else m
+                          for m in window]
+            elif op == "undo" and len(requests) > 2:
+                window = window[:requests[-1]]
+            elif op == "second" and window:
+                other = _engine(cfg, tmp_path)
+                other.on_session_end(SID, [])
+                other.ingest(deepcopy(window))
+                other.shutdown()
+            if op in ("restart", "edit", "image", "undo"):  # the host saved a change; a new engine resumes the chat
+                engine.shutdown()
+                engine, window = _engine(cfg, tmp_path), _host_view(window)
+            if not window:
+                continue
+            engine.ingest(deepcopy(window))
+            before = {m.get("message_uid", "-") for m in window if "[screenshot]" not in str(m["content"])}
+            if op == "compact":
+                window = engine.compress(window, force=True, current_tokens=50_000)
+                engine.ingest(deepcopy(window))
+            rows = engine._store._conn.execute(f"SELECT store_id, uid, digest FROM {MESSAGE_UID_TABLE}").fetchall()
+            versions = [(uid, digest) for _id, uid, digest in rows]
+            assert len(versions) == len(set(versions)), ("stored twice", done)
+            live = [m for m in window if m.get("message_uid", "-")[0] in "tr"]
+            assert all(host_message_identity(m) in versions for m in live if "[screenshot]" not in str(m["content"])), ("lost", done)
+            cited = [i for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages" for i in node.source_ids]
+            assert len(cited) == len(set(cited)), ("summarized twice", done)
+            sources = {uid for store_id, uid, _digest in rows if store_id in cited}
+            left = {uid for uid in before - {m.get("message_uid") for m in window} if uid[0] in "tr"}
+            assert left <= sources, ("left out of the summary", done)
+    finally:
+        engine.shutdown()
+
+
+def test_a_retried_compaction_gets_past_a_saved_image(tmp_path):
+    """The first leaf cites no row for it, which must not reopen the messages behind it."""
+    cfg = _config(tmp_path, fresh_tail_count=8)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    live[6]["content"] = PARTS
+    _resume(cfg, tmp_path, live)
+    replay = _host_view(deepcopy(live))
+    replay[6]["content"] = IMAGE_TEXT
+    cited = [i for leaf in _aborted_then_retried(cfg, tmp_path, replay) for i in leaf]
+    assert len(cited) == len(set(cited))
