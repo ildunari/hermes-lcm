@@ -2008,13 +2008,15 @@ def test_an_edit_without_an_id_is_not_taken_for_an_older_message(tmp_path):
     assert _contents(cfg, tmp_path).count("Continue") == 2
 
 
-def test_a_changed_secret_without_an_id_is_kept_once(tmp_path):
+def test_a_changed_secret_without_an_id_is_kept_and_settles(tmp_path):
     cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
     last = _plain("user", "Next", "m1", timestamp=LIVE + 1)
     _resume(cfg, tmp_path, [_plain("user", "password=hunter2aaaa", timestamp=LIVE), last])
-    for _ in range(3):
+    counts = []
+    for _ in range(5):
         _resume(cfg, tmp_path, [_summary(), _plain("user", "password=hunter2bbbb", timestamp=LIVE), last])
-    assert sum("password=" in text for text in _contents(cfg, tmp_path)) == 2
+        counts.append(sum("password=" in text for text in _contents(cfg, tmp_path)))
+    assert counts[0] == 2 and counts[2:] == [3, 3, 3]
 
 
 def test_a_last_reply_without_an_id_settles_after_a_changed_request(tmp_path):
@@ -2169,3 +2171,86 @@ def test_a_retried_compaction_gets_past_a_saved_image(tmp_path):
     replay[6]["content"] = IMAGE_TEXT
     cited = [i for leaf in _aborted_then_retried(cfg, tmp_path, replay) for i in leaf]
     assert len(cited) == len(set(cited))
+
+
+def _sources(cfg, tmp_path, window, tail=2):
+    """Compact once and return (texts each leaf cites, rows still raw that the frontier passed)."""
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._config.fresh_tail_count = tail
+        rows = engine._get_store_id_map_for_messages(window)
+        engine.compress(window, force=True, current_tokens=50_000)
+        leaves = [n for n in engine._dag.get_session_nodes(SID) if n.source_type == "messages"]
+        passed = [m["content"] for m in window[-tail:] if rows.get(id(m), 0) <= engine._last_compacted_store_id]
+        return [engine._store.get(i)["content"] for n in leaves for i in n.source_ids], passed
+    finally:
+        engine.shutdown()
+
+
+def test_an_opening_summary_without_an_id_is_never_stored(tmp_path):
+    cfg, turn = _chat(tmp_path, turns=2)
+    system = _plain("system", "Be brief.", "sys")
+    engine = _engine(cfg, tmp_path)
+    summary = _stored_summary(engine)
+    engine.shutdown()
+    summary.pop("message_uid", None)
+    for window in ([system, summary, *turn], [system, summary, dict(turn[0], content="Changed"), *turn[1:]]):
+        for _ in range(3):
+            _resume(cfg, tmp_path, window)
+    assert summary["content"] not in _contents(cfg, tmp_path)
+
+
+def test_a_changed_message_without_an_id_does_not_orphan_the_next_ones(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "One?", "u0", timestamp=LIVE), _plain("assistant", "First"),
+            _plain("user", "Two?", "u1", timestamp=LIVE + 1), _plain("assistant", "Second"),
+            _plain("user", "Step 3", timestamp=LIVE + 2), _plain("assistant", "Third")]
+    _resume(cfg, tmp_path, live)
+    window = [live[0], _plain("assistant", "Edited"), *live[2:]]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path) == [m["content"] for m in live] + ["Edited"]
+    assert _sources(cfg, tmp_path, window) == (["One?", "Edited", "Two?", "Second"], [])
+
+
+def test_a_new_turn_without_ids_behind_a_changed_request_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "Task" + NOTE, "u0", timestamp=LIVE), _plain("assistant", "Working.", "a0"),
+            _plain("user", "Check A", timestamp=LIVE + 1), _plain("assistant", "OK")]
+    _resume(cfg, tmp_path, live)
+    window = [dict(live[0], content="Task"), live[1], _plain("user", "Check B", timestamp=LIVE + 2), _plain("assistant", "OK")]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path)[4:] == ["Task", "Check B", "OK"]
+
+
+def test_a_reply_edited_to_an_older_text_without_an_id_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "A?", "u1", timestamp=LIVE), _plain("assistant", "OK"), _plain("user", "B?", "u2", timestamp=LIVE + 1),
+            _plain("assistant", "Failed"), _plain("user", "C?", "u3", timestamp=LIVE + 2), _plain("assistant", "Done", "a3")]
+    _resume(cfg, tmp_path, live)
+    window = [_lcm_summary(), live[2], _plain("assistant", "OK"), *live[4:]]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path).count("OK") == 2
+
+
+def test_a_last_request_without_an_id_that_repeats_an_older_one_settles(tmp_path):
+    cfg = _config(tmp_path)
+    window = [dict(_turn(1)[0], content="Continue"), *_turn(1)[1:], _plain("user", "Continue", timestamp=LIVE + 105)]
+    for _ in range(4):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path).count("Continue") == 2
+
+
+def test_a_row_from_before_redaction_is_still_cited(tmp_path):
+    pair = [_plain("user", "password=hunter2aaaa", "u1", timestamp=LIVE), _plain("assistant", "password=hunter2aaaa", "a1")]
+    window = [*pair, *_pair("z", "Third?", "Underway.")]
+    _resume(_config(tmp_path), tmp_path, window)
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        assert len(_leaf_contents(engine, pair, window[2:])) == 2
+    finally:
+        engine.shutdown()

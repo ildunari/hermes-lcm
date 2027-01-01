@@ -1813,12 +1813,13 @@ class ReconcileMixin:
             unnamed = [at for at in (*doubted, *range(cursor, n)) if host_message_identity(messages[at]) is None
                        and not ignored[at] and not self._is_replayed_context_scaffold_message(replay_messages[at])
                        and not self._is_generated_replay_placeholder(messages[at], replay_messages[at])]
-            if unnamed and (missing or found):
-                known = self._unnamed_messages_with_rows(messages, replay_messages, unnamed)
-                found |= {at for at in known if at >= cursor}
-                missing |= {at for at in unnamed if at < cursor and at not in known}
-            if cursor == 0 and n and self._is_own_summary(messages[0]):
-                found.add(0)  # LCM opens a chat with one summary; a second is somebody quoting it
+            if unnamed and (resumed or found):
+                known = self._rows_of_unnamed_messages(messages, replay_messages)
+                found |= {at for at in unnamed if at >= cursor and id(messages[at]) in known}
+                missing |= {at for at in unnamed if at < cursor and id(messages[at]) not in known}
+            first = int(bool(n) and messages[0].get("role") == "system")
+            if cursor <= first < n and self._is_own_summary(messages[first]):
+                found.add(first)  # LCM opens a chat with one summary; a second is somebody quoting it
         except Exception as exc:
             logger.warning("LCM host message ID check failed; keeping the cursor: %s", exc)
             return list(range(cursor, n))
@@ -1829,42 +1830,58 @@ class ReconcileMixin:
             )
         return sorted(missing | (set(range(cursor, n)) - found))
 
-    def _unnamed_messages_with_rows(self, messages, replay_messages, unnamed: list[int]) -> set[int]:
-        """Those positions of messages without a host ID that a row without one holds, each row used once.
+    def _rows_of_unnamed_messages(self, messages, views) -> Dict[int, Dict[str, Any]]:
+        """For messages without a host ID, by ``id``, the row without one that holds each.
 
-        Ahead of a message that is stored, LCM saw the message before, so equal
-        text is enough. Right behind the last one, the row must also come after
-        that message's row. Behind a new message, or without any stored one,
-        nothing is known and the message is stored.
+        Only the place in the chat can tell equal texts apart. The stored
+        messages with an ID are fixed points: a row belongs to a message when it
+        follows the row of the message before it and precedes the next fixed
+        point. A message LCM stored late, after a change, has its row further
+        back. What follows a message that is not stored is new as well. Each row
+        is used once, and without a fixed point nothing is known.
         """
-        held = self._rows_of_messages(messages, replay_messages)
-        anchors = [at for at, msg in enumerate(messages) if held.get(id(msg))]
-        if not anchors:
-            return set()
-        last = max(anchors)
-        new = next((at for at in range(last + 1, len(messages)) if host_message_identity(messages[at]) is not None), len(messages))
-        behind = min(row["store_id"] for row in held[id(messages[last])])
+        if all(host_message_identity(msg) is not None for msg in messages):
+            return {}
+        held = self._rows_of_messages(messages, views)
+        if not held:
+            return {}
         named_rows = self._store.rows_with_host_ids(self._session_id)
         here = _normalize_conversation_id_value(self._conversation_id)
         free: dict[tuple, list] = {}
         for row in self._store.get_session_tail(self._session_id, limit=max(len(messages) * 4, 64)):
             if row["store_id"] not in named_rows and _normalize_conversation_id_value(row.get("conversation_id")) == here:
                 free.setdefault(self._message_replay_identity(row, stored_row=True), []).append(row)
-        found = set()
-        for at in reversed(unnamed):
-            if at > new:
-                continue  # it follows a message that was never stored
-            view = replay_messages[at]
-            rows = free.get(self._message_replay_identity(view), [])
-            fits = [row for row in rows if (at < last or row["store_id"] > behind)
-                    and _same_replay_stamp(messages[at], row) and self._stored_payloads_verified(row, messages[at])]
-            # The secret behind equal redacted text may differ: one row is no proof, two end the repeats.
-            changed = (view.get("content"), view.get("tool_calls")) != (messages[at].get("content"), messages[at].get("tool_calls"))
-            needed = 2 if changed and self._config.sensitive_patterns_enabled else 1
-            if len(fits) >= needed:
-                for row in fits[-needed:]:
+        redacting = self._config.sensitive_patterns_enabled
+        found: Dict[int, Dict[str, Any]] = {}
+        for late in (False, True):
+            after: int | None = self._last_compacted_store_id
+            for at, (msg, view) in enumerate(zip(messages, views)):
+                if id(msg) in held:
+                    after = min(row["store_id"] for row in held[id(msg)])
+                    continue
+                if host_message_identity(msg) is not None:
+                    after = None
+                    continue
+                if id(msg) in found:
+                    after = found[id(msg)]["store_id"]
+                    continue
+                if after is None or self._is_replayed_context_scaffold_message(view):
+                    continue
+                ahead = next((held[id(m)] for m in messages[at + 1:] if id(m) in held), [])
+                end = min((row["store_id"] for row in ahead if row["store_id"] > after), default=None)
+                rows = free.get(self._message_replay_identity(view), [])
+                fits = [row for row in rows if row["store_id"] > after and (late or end is None or row["store_id"] < end)
+                        and _same_replay_stamp(msg, row) and self._stored_payloads_verified(row, msg)]
+                # The secret behind equal redacted text may differ: one row is no proof, two end the repeats.
+                changed = (view.get("content"), view.get("tool_calls")) != (msg.get("content"), msg.get("tool_calls"))
+                needed = 2 if redacting and changed else 1
+                if len(fits) < needed:
+                    after = None
+                    continue
+                for row in fits[:needed]:
                     rows.remove(row)
-                found.add(at)
+                found[id(msg)] = fits[needed - 1]
+                after = found[id(msg)]["store_id"]
         return found
 
     def _unrecorded_messages(self, messages, cursor: int, replay_messages, ignored) -> set[int]:
@@ -1967,7 +1984,11 @@ class ReconcileMixin:
                     continue
                 proven = (digest == kept and digest[:1] not in ("", "~")) or (
                     shown is not None and shown[1] == kept and kept[:1] == "~")
-                if not proven and not ((citing or digest == kept == "") and self._compaction_finds_row(view, row)):
+                if not proven and not ((citing or digest == kept == "") and (
+                        self._compaction_finds_row(view, row)
+                        # A row from before redaction was turned on.
+                        or (citing and self._config.sensitive_patterns_enabled
+                            and self._compaction_finds_row(view, self._redact_active_replay_messages([dict(row)])[0])))):
                     continue
                 if self._brings_reasoning(view, row) or not (citing or self._stored_payloads_verified(row, msg)):
                     continue
@@ -2107,8 +2128,8 @@ class ReconcileMixin:
         identity = host_message_identity(msg)
         if msg.get("role") != "user" or msg.get("display_kind") != "hidden" or msg.get("tool_calls") or msg.get("_absorbed_message_uids"):
             return False  # somebody quoting it, or the host merged a message into it
-        if not isinstance(text, str) or identity is None or self._store.recorded_host_uids(
-                self._session_id, self._conversation_id, [identity[0]]):
+        if not isinstance(text, str) or (identity is not None and self._store.recorded_host_uids(
+                self._session_id, self._conversation_id, [identity[0]])):
             return False
         node_ids = {int(i) for i in re.findall(r"^\[[\w -]+ Summary \(d\d+, node (\d+)\)\]$", text, re.MULTILINE)}
         nodes = [node for i in node_ids if (node := self._dag.get_node(i)) is not None and node.session_id == self._session_id]
@@ -2372,6 +2393,8 @@ class ReconcileMixin:
                    and (identity := host_message_identity(msg)) is not None}
         recorded = {uid for _id, uid, _digest, _chat in self._store.host_id_rows(
             self._session_id, sorted(set(results.values())))} if results else set()
+        placed = self._rows_of_unnamed_messages(messages, messages)
+        own.update({key: row["store_id"] for key, row in placed.items()})
         messages = [msg for msg in messages if id(msg) not in own and results.get(id(msg)) not in recorded]
         candidates: list[Dict[str, Any]] = []
         next_candidate_after = self._last_compacted_store_id
@@ -2386,6 +2409,7 @@ class ReconcileMixin:
             next_candidate_after = page[-1]["store_id"]
         if candidates and (named or self._store.chat_has_host_ids(self._session_id, self._conversation_id)):
             others = self._store.rows_with_host_ids(self._session_id, self._last_compacted_store_id)
+            others |= set(own.values())
             candidates = [row for row in candidates if row["store_id"] not in others]
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
