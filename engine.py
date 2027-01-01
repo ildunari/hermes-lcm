@@ -5964,13 +5964,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 if restored_prefix is None else len(restored_prefix.text)
             )
-            if restored_prefix is None:
-                self._ingest_cursor = self._check_cursor_by_host_ids(
-                    messages, self._ingest_cursor, replay_messages=reconcile_messages, ignored=ignored_original_messages,
-                )
             self._ingest_cursor_needs_reconcile = False
-        elif cursor < n:
-            self._ingest_cursor = self._skip_rows_another_engine_stored(messages, cursor, replay_messages)
+            resumed, seen_messages = True, reconcile_messages
+        else:
+            resumed, seen_messages = False, replay_messages
+        already_stored: set[int] = set()
+        if restored_prefix is None and (resumed or cursor < n):
+            to_store = self._messages_to_store(
+                messages, min(max(self._ingest_cursor, 0), n), replay_messages=seen_messages,
+                ignored=ignored_original_messages, resumed=resumed,
+            )
+            self._ingest_cursor = to_store[0] if to_store else n
+            already_stored = set(range(self._ingest_cursor, n)).difference(to_store)
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
             cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
@@ -6217,6 +6222,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             "LCM ignore_message_patterns dropped %s message",
                             original_msg.get("role", "unknown"),
                         )
+                    continue
+                if absolute_idx in already_stored:
                     continue
                 store_msg = replay_msg
                 if (

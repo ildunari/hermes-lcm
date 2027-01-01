@@ -21,13 +21,15 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
-- A chat Hermes compacted in the background no longer stores its history again.
-  The host message ID check now steps over stored rows with nothing visible in
-  them and second copies, and accepts an image result saved as text when the
-  chat holds one provable version. Each such step needs exact proof for every
-  other row. Two engines on one chat see each other's rows. Anything unproven is
-  stored, so newly cleared or shortened tool results, and a request saved
-  without the host's note, can still repeat a window once.
+- One message the host changed no longer makes LCM store its neighbours again.
+  The host message ID check used to look for a single point where the chat
+  resumes, so a background-results request saved without the host's note, or an
+  image result saved as text, hid the IDs of everything around it. Each message
+  is now judged on its own: it is skipped when a row with the same host ID
+  provably holds the same content, wherever that row is, and stored otherwise.
+  The changed message itself is stored once. Two engines on one chat see each
+  other's rows. Summaries cite a message by its ID, in chat order, and the
+  compaction frontier never passes the row of a message still in the chat.
 - A resumed chat (gateway restart, nightly update or scale-to-zero eviction of
   a compacted chat) is no longer stored again when the store already holds
   copies from earlier resumes. The ordered replay walk verified the replay

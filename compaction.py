@@ -2132,7 +2132,8 @@ class CompactionMixin:
                 message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
             ]
             source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk)
-            source_store_ids = sorted(dict.fromkeys(source_store_ids))
+            # Chat order: a message the host changed is stored after its neighbours.
+            source_store_ids = list(dict.fromkeys(source_store_ids))
             consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk)
             consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids))
             if source_lineage_chunk and not source_store_ids:
@@ -2180,10 +2181,16 @@ class CompactionMixin:
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             # Never move the frontier backwards: a pass whose rows could not
-            # be mapped must not reopen already-compacted history.
+            # be mapped must not reopen already-compacted history. Never move it
+            # past the row of a message still in the chat either: rows are not
+            # in chat order once the host changed a message.
+            frontier = int(self._last_compacted_store_id or 0)
+            still_raw = [
+                store_id for msg in remaining_messages
+                if (store_id := self._current_compress_store_ids_by_message_id.get(id(msg)) or 0) > frontier
+            ]
             self._last_compacted_store_id = max(
-                int(self._last_compacted_store_id or 0),
-                max(consumed_store_ids) if consumed_store_ids else 0,
+                frontier, min([max(consumed_store_ids, default=0), *(store_id - 1 for store_id in still_raw)]),
             )
             self._persist_frontier_marker()
 

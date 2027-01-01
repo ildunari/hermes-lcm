@@ -676,18 +676,12 @@ class MessageStore:
                 [(session_id, conversation, *identity) for identity in identities],
             )
 
-    def get_session_tail_host_ids(self, session_id: str, limit: int) -> List[Dict[str, Any]]:
-        """The session's newest rows, newest first, each with its ``host_message_identity`` or None."""
-        rows = self.get_session_tail(session_id, limit)[::-1]
-        if not rows:
-            return rows
+    def rows_with_host_ids(self, session_id: str, after_store_id: int = 0) -> set[int]:
+        """The session's rows after a store_id that were recorded under a host ID."""
         with self._write_lock:
-            known = {row[0]: (row[1], row[2]) for row in self._conn.execute(
-                f"SELECT u.store_id, u.uid, u.digest FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
-                "WHERE m.session_id = ? AND u.store_id >= ?", (session_id, rows[-1]["store_id"]))}
-        for row in rows:
-            row["identity"] = known.get(row["store_id"])
-        return rows
+            return {row[0] for row in self._conn.execute(
+                f"SELECT u.store_id FROM {MESSAGE_UID_TABLE} u JOIN messages m ON m.store_id = u.store_id "
+                "WHERE m.session_id = ? AND u.store_id > ?", (session_id, after_store_id))}
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

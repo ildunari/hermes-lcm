@@ -46,8 +46,10 @@ def _ids(messages, prefix="m"):
 
 
 def _check(engine, messages, cursor, view=None):
-    return engine._check_cursor_by_host_ids(
-        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages))
+    """The first message a resume would store, or the end."""
+    to_store = engine._messages_to_store(
+        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages), resumed=True)
+    return to_store[0] if to_store else len(messages)
 
 
 def _turn(k):
@@ -186,19 +188,19 @@ def test_rows_whose_payload_file_is_unusable_do_not_count(tmp_path, damage):
                 file.unlink()
             elif damage != "none":
                 file.write_text(file.read_text()[:60] if damage == "truncated" else "{}")
-        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 0)
+        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 2)
     finally:
         engine.shutdown()
 
 
-def test_the_cursor_never_jumps_a_gap(tmp_path):
+def test_only_the_new_message_in_a_gap_is_stored(tmp_path):
     cfg, messages = _chat(tmp_path, turns=3)
     engine = _engine(cfg, tmp_path)
     try:
         gap = [*messages[:5], {"role": "user", "content": "new", "message_uid": "n"}, *messages[5:]]
-        assert _check(engine, gap, 2) == 2
+        assert _check(engine, gap, 2) == 5
         assert _check(engine, gap, 6) == 5  # the text match had passed the new message
-        assert _check(engine, messages[:-1], 1) == 1  # the store ends with a row the replay lacks
+        assert _check(engine, messages[:-1], 1) == 11  # a row the replay lacks says nothing about the others
     finally:
         engine.shutdown()
 
@@ -572,15 +574,15 @@ def test_operator_cleanup_waits_for_a_running_append(tmp_path):
         engine.shutdown()
 
 
-def test_a_row_compaction_could_not_find_is_stored_again(tmp_path):
-    """For example a reply stored inline whose view is now a quarantine placeholder."""
+def test_a_stored_reply_whose_view_is_now_a_placeholder_is_not_repeated(tmp_path):
+    """The store holds what the host sent; LCM's own view of it does not make it new."""
     cfg, messages = _chat(tmp_path, turns=1)
     view = deepcopy(messages)
     view[1]["content"] = "[quarantined]"
     engine = _engine(cfg, tmp_path)
     try:
         assert _check(engine, messages, 0) == 4
-        assert _check(engine, messages, 0, view) == 0
+        assert _check(engine, messages, 0, view) == 4
     finally:
         engine.shutdown()
 
@@ -596,14 +598,13 @@ def test_operator_cleanup_removes_the_ids_with_the_rows(tmp_path):
         engine.shutdown()
 
 
-def test_the_forward_step_does_not_pass_a_row_stored_before_redaction(tmp_path):
-    """Compaction maps from the redacted view, which that row does not match."""
+def test_turning_redaction_on_does_not_repeat_stored_messages(tmp_path):
     turn = _turn(1)
     turn[0]["content"] = "password=hunter2aaaa"
     _resume(_config(tmp_path), tmp_path, turn)
     engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
     try:
-        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 0
+        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 4
     finally:
         engine.shutdown()
 
@@ -770,19 +771,19 @@ def test_a_different_tool_result_under_the_same_id_is_kept(tmp_path):
     replay[6]["content"] = "another result"
     engine = _engine(cfg, tmp_path)
     try:
-        assert _check(engine, replay, 0) == 0
+        assert engine._messages_to_store(
+            replay, 0, replay_messages=replay, ignored=[False] * len(replay), resumed=True) == [6]
     finally:
         engine.shutdown()
 
 
-def test_a_store_row_with_content_still_stops_the_run(tmp_path):
-    """Only a blank row or a copy may be stepped over."""
+def test_a_stored_row_the_window_lacks_does_not_repeat_its_neighbours(tmp_path):
     cfg = _config(tmp_path)
     messages = _turn(1) + _turn(2)
     _resume(cfg, tmp_path, [*messages[:4], {"role": "assistant", "content": "Said", "message_uid": "x"}, *messages[4:]])
     engine = _engine(cfg, tmp_path)
     try:
-        assert _check(engine, messages, 0) == 0
+        assert _check(engine, messages, 0) == len(messages)
     finally:
         engine.shutdown()
 
@@ -1748,8 +1749,7 @@ def test_a_saved_screenshot_does_not_change_the_source_of_a_later_answer(tmp_pat
 
 @pytest.mark.parametrize("first", [
     "<think>Valve A failed.</think>Done.",
-    pytest.param("Done.", marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "known limit: the first reply with inline reasoning is stored, but a leaf can cite an older reply that reads the same"))),
+    "Done.",
 ])
 def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
     cfg = _config(tmp_path, fresh_tail_count=2)
@@ -1770,7 +1770,7 @@ def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
     try:
         engine.ingest(saved + latest)
         if latest[-1]["content"] not in [r["content"] for r in engine._store.get_session_messages(SID)]:
-            raise RuntimeError("the latest answer was not stored")  # never part of the known limit
+            raise RuntimeError("the latest answer was not stored")
         assert _leaf_contents(engine, saved + latest, _turn(3))[-1] == latest[-1]["content"]
     finally:
         engine.shutdown()
@@ -1912,3 +1912,71 @@ def test_an_unparsable_tool_result_does_not_hide_a_retried_reply(tmp_path):
     replay[2]["content"] = f"[inspect_tree] label=[screenshot] ({len(body):,} chars result) \u2014 full result: {archive}"
     replay[3].update(message_uid="retry", content="Done.")
     assert _expected([replay[3]])[0] in _resume(cfg, tmp_path, replay)
+
+
+def _burst(name):
+    """A resume of Dec 31, 2026 in small: (what LCM stored, what Hermes replayed, positions whose text changed).
+
+    Hermes saved a background-results request without the note it had sent, and
+    image results as text. Everything else in the window was stored already.
+    """
+    live = [m for k in range(1, 9) for m in _turn(k)]
+    replay = deepcopy(live)
+    changed = {"request-first": [0], "request-near-the-end": [24], "request-and-images": [8]}[name]
+    for at in changed:
+        replay[at] = _annotate(live[at:at + 1])
+    if name == "request-and-images":
+        for at in (14, 18, 22):
+            live[at]["content"], replay[at]["content"] = PARTS, IMAGE_TEXT
+    return live, _host_view(replay), changed
+
+
+BURSTS = ["request-first", "request-near-the-end", "request-and-images"]
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_changed_message_does_not_repeat_its_neighbours(tmp_path, name):
+    """The installed build stored 18, 66 and 103 rows here, all but two of them known by ID."""
+    cfg = _config(tmp_path)
+    live, replay, changed = _burst(name)
+    before = _resume(cfg, tmp_path, live)
+    window = [_lcm_summary(), *replay, *_host_view(_turn(20))]
+    after = _resume(cfg, tmp_path, window)
+    assert after == before + _expected([replay[at] for at in changed]) + _expected(_turn(20))
+    _resumes_add_only_new_turns(cfg, tmp_path, window)
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_genuine_repeat_next_to_a_changed_message_is_kept(tmp_path, name):
+    cfg = _config(tmp_path)
+    live, replay, _changed = _burst(name)
+    _resume(cfg, tmp_path, live)
+    again = [dict(m, message_uid=f"again-{i}") for i, m in enumerate(replay[-4:])]
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), *replay, *again])
+    assert rows[-4:] == _expected(again)
+    assert rows.count(_expected(again)[3]) == 2
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_changed_message_survives_compaction_and_the_next_resume(tmp_path, name):
+    """Its row comes after its neighbours', so neither sources nor frontier may follow store order."""
+    cfg = _config(tmp_path, fresh_tail_count=8)
+    live, replay, _changed = _burst(name)
+    _resume(cfg, tmp_path, live)
+    window = [*replay, *_host_view(_turn(20))]
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        before = _stored(cfg, tmp_path)
+        compacted = engine.compress(window, force=True, current_tokens=50_000)
+        cited = {i for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages" for i in node.source_ids}
+        kept = [m for m in compacted if m.get("message_uid") in {w["message_uid"] for w in window}]
+        assert cited and kept
+        own = engine._get_store_id_map_for_messages(kept)
+        assert not cited & set(own.values())
+        assert all(i > engine._last_compacted_store_id for i in own.values())
+    finally:
+        engine.shutdown()
+    assert _stored(cfg, tmp_path) == before
+    after = _resume(cfg, tmp_path, [*compacted, *_host_view(_turn(21))])
+    assert after == before + _expected(_turn(21))
