@@ -2382,3 +2382,31 @@ def test_rows_from_before_redaction_are_cited_whatever_their_form(tmp_path, case
         assert engine._get_store_id_map_for_messages(view).get(id(view[4 + at])) == 5 + at
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda text: text,
+    lambda text: [text],
+    lambda text: [{"type": "text", "text": text}],
+    lambda text: [{"type": "output_text", "content": text}],
+    lambda text: [{"type": "text", "text": {"value": text}}],
+    lambda text: [{"type": "text", "content": {"content": text}}],
+], ids=["text", "list", "part", "content-part", "nested-value", "nested-content"])
+def test_a_result_shortened_to_its_file_marker_is_cited(tmp_path, wrap):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=1_000_000,
+                  large_output_active_replay_stubbing_enabled=True, large_output_active_replay_stub_threshold_tokens=5)
+    window = _turn(1) + _turn(2)
+    window[2]["content"] = wrap("payload " * 40)
+    engine = _engine(cfg, tmp_path)
+    try:
+        view = engine._ingest_messages(window)
+        refs = extract_all_externalized_payload_refs(json.dumps(view[2]["content"]))
+        assert refs and "payload payload" not in str(view[2]["content"])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[2])) == 3
+        marker = view[2]["content"]
+        while not isinstance(marker, str):
+            marker = marker[0] if isinstance(marker, list) else next(v for k, v in marker.items() if k != "type")
+        edited = dict(view[2], content=wrap("Version B " + marker))
+        assert not engine._rows_of_messages([edited], citing=True)
+    finally:
+        engine.shutdown()

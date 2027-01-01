@@ -463,7 +463,7 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id)
         ref = extract_externalized_ref(content)
-        if ref and not open_quoted and self._says_more_than_its_reference({"content": content}):
+        if ref and not open_quoted and self._says_more_than_its_reference({"content": self._only_text_part(content)}):
             ref = None
         if ref and "quarantined_assistant_output" not in content:
             payload = load_externalized_payload(
@@ -2027,6 +2027,30 @@ class ReconcileMixin:
             else:
                 pending, before = [], None
         return found
+
+    @staticmethod
+    def _only_text_part(content: str) -> str:
+        """The text of a stored parts list that holds one text and nothing else, otherwise ``content``.
+
+        Covers every shape ``_active_tool_stub_content`` writes.
+        """
+        if not content.startswith("["):
+            return content
+        try:
+            part = json.loads(content)
+        except (ValueError, RecursionError):
+            return content
+        if not isinstance(part, list) or len(part) != 1:
+            return content
+        part = part[0]
+        for keys in (("text", "content"), ("value", "content")):
+            if not isinstance(part, dict):
+                break
+            values = [value for key, value in part.items() if key != "type"]
+            if len(values) != 1 or not any(key in part for key in keys):
+                return content
+            part = values[0]
+        return part if isinstance(part, str) else content
 
     @staticmethod
     def _says_more_than_its_reference(msg: Dict[str, Any]) -> bool:
