@@ -33,6 +33,9 @@ def _engine(tmp_path):
     )
 
 
+DEC_2026 = 1_796_500_000.0  # "this year" in a message means the year it was sent
+
+
 def _append(
     engine,
     content: str,
@@ -413,8 +416,8 @@ def test_five_days_ago_is_answer_sufficient_without_exhaustive_window_claim(tmp_
 
 def test_closed_and_open_vacation_counts_preserve_finite_coverage_boundary(tmp_path):
     engine = _engine(tmp_path)
-    bali = _append(engine, "I took a vacation to Bali this year.")
-    kyoto = _append(engine, "I took a vacation to Kyoto this year.")
+    bali = _append(engine, "I took a vacation to Bali this year.", observed_at=DEC_2026)
+    kyoto = _append(engine, "I took a vacation to Kyoto this year.", observed_at=DEC_2026)
     claims = [
         _claim("events", bali, "bali", entity="Bali", distinct_key="vacation bali"),
         _claim("events", kyoto, "kyoto", entity="Kyoto", distinct_key="vacation kyoto"),
@@ -447,7 +450,7 @@ def test_closed_and_open_vacation_counts_preserve_finite_coverage_boundary(tmp_p
 
 def test_duplicate_grounded_ref_cannot_certify_finite_coverage(tmp_path):
     engine = _engine(tmp_path)
-    bali = _append(engine, "I took a vacation to Bali this year.")
+    bali = _append(engine, "I took a vacation to Bali this year.", observed_at=DEC_2026)
     duplicate_claims = [
         _claim("events", bali, "bali-1", entity="Bali", distinct_key="vacation bali"),
         _claim("events", bali, "bali-2", entity="Bali", distinct_key="vacation bali"),

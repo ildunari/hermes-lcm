@@ -13,6 +13,7 @@ stored rows one for one. An affected chat repeats its window once, then never.
 """
 
 import json
+import random
 import threading
 from copy import deepcopy
 from dataclasses import replace
@@ -46,8 +47,10 @@ def _ids(messages, prefix="m"):
 
 
 def _check(engine, messages, cursor, view=None):
-    return engine._check_cursor_by_host_ids(
-        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages))
+    """The first message a resume would store, or the end."""
+    to_store = engine._messages_to_store(
+        messages, cursor, replay_messages=view or messages, ignored=[False] * len(messages), resumed=True)
+    return to_store[0] if to_store else len(messages)
 
 
 def _turn(k):
@@ -186,19 +189,19 @@ def test_rows_whose_payload_file_is_unusable_do_not_count(tmp_path, damage):
                 file.unlink()
             elif damage != "none":
                 file.write_text(file.read_text()[:60] if damage == "truncated" else "{}")
-        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 0)
+        assert _check(engine, messages, 0) == (len(messages) if damage == "none" else 2)
     finally:
         engine.shutdown()
 
 
-def test_the_cursor_never_jumps_a_gap(tmp_path):
+def test_only_the_new_message_in_a_gap_is_stored(tmp_path):
     cfg, messages = _chat(tmp_path, turns=3)
     engine = _engine(cfg, tmp_path)
     try:
         gap = [*messages[:5], {"role": "user", "content": "new", "message_uid": "n"}, *messages[5:]]
-        assert _check(engine, gap, 2) == 2
+        assert _check(engine, gap, 2) == 5
         assert _check(engine, gap, 6) == 5  # the text match had passed the new message
-        assert _check(engine, messages[:-1], 1) == 1  # the store ends with a row the replay lacks
+        assert _check(engine, messages[:-1], 1) == 11  # a row the replay lacks says nothing about the others
     finally:
         engine.shutdown()
 
@@ -572,15 +575,15 @@ def test_operator_cleanup_waits_for_a_running_append(tmp_path):
         engine.shutdown()
 
 
-def test_a_row_compaction_could_not_find_is_stored_again(tmp_path):
-    """For example a reply stored inline whose view is now a quarantine placeholder."""
+def test_a_stored_reply_whose_view_is_now_a_placeholder_is_not_repeated(tmp_path):
+    """The store holds what the host sent; LCM's own view of it does not make it new."""
     cfg, messages = _chat(tmp_path, turns=1)
     view = deepcopy(messages)
     view[1]["content"] = "[quarantined]"
     engine = _engine(cfg, tmp_path)
     try:
         assert _check(engine, messages, 0) == 4
-        assert _check(engine, messages, 0, view) == 0
+        assert _check(engine, messages, 0, view) == 4
     finally:
         engine.shutdown()
 
@@ -596,14 +599,13 @@ def test_operator_cleanup_removes_the_ids_with_the_rows(tmp_path):
         engine.shutdown()
 
 
-def test_the_forward_step_does_not_pass_a_row_stored_before_redaction(tmp_path):
-    """Compaction maps from the redacted view, which that row does not match."""
+def test_turning_redaction_on_does_not_repeat_stored_messages(tmp_path):
     turn = _turn(1)
     turn[0]["content"] = "password=hunter2aaaa"
     _resume(_config(tmp_path), tmp_path, turn)
     engine = _engine(_config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]), tmp_path)
     try:
-        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 0
+        assert _check(engine, turn, 0, engine._redact_active_replay_messages(deepcopy(turn))) == 4
     finally:
         engine.shutdown()
 
@@ -770,19 +772,19 @@ def test_a_different_tool_result_under_the_same_id_is_kept(tmp_path):
     replay[6]["content"] = "another result"
     engine = _engine(cfg, tmp_path)
     try:
-        assert _check(engine, replay, 0) == 0
+        assert engine._messages_to_store(
+            replay, 0, replay_messages=replay, ignored=[False] * len(replay), resumed=True) == [6]
     finally:
         engine.shutdown()
 
 
-def test_a_store_row_with_content_still_stops_the_run(tmp_path):
-    """Only a blank row or a copy may be stepped over."""
+def test_a_stored_row_the_window_lacks_does_not_repeat_its_neighbours(tmp_path):
     cfg = _config(tmp_path)
     messages = _turn(1) + _turn(2)
     _resume(cfg, tmp_path, [*messages[:4], {"role": "assistant", "content": "Said", "message_uid": "x"}, *messages[4:]])
     engine = _engine(cfg, tmp_path)
     try:
-        assert _check(engine, messages, 0) == 0
+        assert _check(engine, messages, 0) == len(messages)
     finally:
         engine.shutdown()
 
@@ -1748,8 +1750,7 @@ def test_a_saved_screenshot_does_not_change_the_source_of_a_later_answer(tmp_pat
 
 @pytest.mark.parametrize("first", [
     "<think>Valve A failed.</think>Done.",
-    pytest.param("Done.", marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "known limit: the first reply with inline reasoning is stored, but a leaf can cite an older reply that reads the same"))),
+    "Done.",
 ])
 def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
     cfg = _config(tmp_path, fresh_tail_count=2)
@@ -1770,7 +1771,7 @@ def test_a_retry_after_a_saved_image_cites_the_latest_answer(tmp_path, first):
     try:
         engine.ingest(saved + latest)
         if latest[-1]["content"] not in [r["content"] for r in engine._store.get_session_messages(SID)]:
-            raise RuntimeError("the latest answer was not stored")  # never part of the known limit
+            raise RuntimeError("the latest answer was not stored")
         assert _leaf_contents(engine, saved + latest, _turn(3))[-1] == latest[-1]["content"]
     finally:
         engine.shutdown()
@@ -1912,3 +1913,558 @@ def test_an_unparsable_tool_result_does_not_hide_a_retried_reply(tmp_path):
     replay[2]["content"] = f"[inspect_tree] label=[screenshot] ({len(body):,} chars result) \u2014 full result: {archive}"
     replay[3].update(message_uid="retry", content="Done.")
     assert _expected([replay[3]])[0] in _resume(cfg, tmp_path, replay)
+
+
+def _burst(name):
+    """A resume of Dec 31, 2026 in small: (what LCM stored, what Hermes replayed, positions whose text changed).
+
+    Hermes saved a background-results request without the note it had sent, and
+    image results as text. Everything else in the window was stored already.
+    """
+    live = [m for k in range(1, 9) for m in _turn(k)]
+    replay = deepcopy(live)
+    changed = {"request-first": [0], "request-near-the-end": [24], "request-and-images": [8]}[name]
+    for at in changed:
+        replay[at] = _annotate(live[at:at + 1])
+    if name == "request-and-images":
+        for at in (14, 18, 22):
+            live[at]["content"], replay[at]["content"] = PARTS, IMAGE_TEXT
+    return live, _host_view(replay), changed
+
+
+BURSTS = ["request-first", "request-near-the-end", "request-and-images"]
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_changed_message_does_not_repeat_its_neighbours(tmp_path, name):
+    """The installed build stored 18, 66 and 103 rows here, all but two of them known by ID."""
+    cfg = _config(tmp_path)
+    live, replay, changed = _burst(name)
+    before = _resume(cfg, tmp_path, live)
+    window = [_lcm_summary(), *replay, *_host_view(_turn(20))]
+    after = _resume(cfg, tmp_path, window)
+    assert after == before + _expected([replay[at] for at in changed]) + _expected(_turn(20))
+    _resumes_add_only_new_turns(cfg, tmp_path, window)
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_genuine_repeat_next_to_a_changed_message_is_kept(tmp_path, name):
+    cfg = _config(tmp_path)
+    live, replay, _changed = _burst(name)
+    _resume(cfg, tmp_path, live)
+    again = [dict(m, message_uid=f"again-{i}") for i, m in enumerate(replay[-4:])]
+    rows = _resume(cfg, tmp_path, [_lcm_summary(), *replay, *again])
+    assert rows[-4:] == _expected(again)
+    assert rows.count(_expected(again)[3]) == 2
+
+
+@pytest.mark.parametrize("name", BURSTS)
+def test_a_changed_message_survives_compaction_and_the_next_resume(tmp_path, name):
+    """Its row comes after its neighbours', so neither sources nor frontier may follow store order."""
+    cfg = _config(tmp_path, fresh_tail_count=8)
+    live, replay, _changed = _burst(name)
+    _resume(cfg, tmp_path, live)
+    window = [*replay, *_host_view(_turn(20))]
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        before = _stored(cfg, tmp_path)
+        compacted = engine.compress(window, force=True, current_tokens=50_000)
+        cited = {i for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages" for i in node.source_ids}
+        kept = [m for m in compacted if m.get("message_uid") in {w["message_uid"] for w in window}]
+        assert cited and kept
+        own = engine._get_store_id_map_for_messages(kept)
+        assert not cited & set(own.values())
+        assert all(i > engine._last_compacted_store_id for i in own.values())
+    finally:
+        engine.shutdown()
+    assert _stored(cfg, tmp_path) == before
+    after = _resume(cfg, tmp_path, [*compacted, *_host_view(_turn(21))])
+    assert after == before + _expected(_turn(21))
+
+
+def _plain(role, content, uid=None, **extra):
+    return {"role": role, "content": content, **({"message_uid": uid} if uid else {}), **extra}
+
+
+def _contents(cfg, tmp_path):
+    return [row[3] for row in _stored(cfg, tmp_path)]
+
+
+def test_a_new_reply_without_an_id_behind_a_retry_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    start = [_plain("user", "Start", "u0", timestamp=LIVE), _plain("assistant", "Ready", "u1")]
+    _resume(cfg, tmp_path, [*start, _plain("user", "Continue", "u2", timestamp=LIVE + 1), _plain("assistant", "OK")])
+    retry = [*start, _plain("user", "Continue", "again", timestamp=LIVE + 2), _plain("assistant", "OK")]
+    _resume(cfg, tmp_path, retry)
+    assert _contents(cfg, tmp_path).count("OK") == 2
+
+
+def test_an_edit_without_an_id_is_not_taken_for_an_older_message(tmp_path):
+    cfg = _config(tmp_path)
+    _resume(cfg, tmp_path, [_plain("user", "Continue", timestamp=LIVE), _plain("assistant", "One", "a1"),
+                            _plain("user", "Wait, stop.", timestamp=LIVE + 5), _plain("assistant", "Two", "a2")])
+    _resume(cfg, tmp_path, [_summary(), _plain("user", "Continue", timestamp=LIVE + 5), _plain("assistant", "Two", "a2")])
+    assert _contents(cfg, tmp_path).count("Continue") == 2
+
+
+def test_a_changed_secret_without_an_id_is_kept_and_settles(tmp_path):
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    last = _plain("user", "Next", "m1", timestamp=LIVE + 1)
+    _resume(cfg, tmp_path, [_plain("user", "password=hunter2aaaa", timestamp=LIVE), last])
+    counts = []
+    for _ in range(5):
+        _resume(cfg, tmp_path, [_summary(), _plain("user", "password=hunter2bbbb", timestamp=LIVE), last])
+        counts.append(sum("password=" in text for text in _contents(cfg, tmp_path)))
+    assert counts[0] == 2 and counts[2:] == [3, 3, 3]
+
+
+def test_a_last_reply_without_an_id_settles_after_a_changed_request(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "Task" + NOTE, "u0", timestamp=LIVE), _plain("assistant", "Working.", "u1"),
+            _plain("user", "Status?", "u2", timestamp=LIVE + 1), _plain("assistant", "Done.")]
+    _resume(cfg, tmp_path, live)
+    for _ in range(4):
+        _resume(cfg, tmp_path, [dict(live[0], content="Task"), *live[1:]])
+    assert _contents(cfg, tmp_path).count("Done.") == 1
+
+
+def _aborted_then_retried(cfg, tmp_path, window):
+    """A leaf was published, but the host kept its old window; then it compacts again. Returns each leaf's sources."""
+    for _ in range(2):
+        engine = _engine(cfg, tmp_path)
+        try:
+            engine.ingest(deepcopy(window))
+            engine.compress(deepcopy(window), force=True, current_tokens=50_000)
+            leaves = [node.source_ids for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages"]
+            raw = engine._get_store_id_map_for_messages(window[-cfg.fresh_tail_count:])
+            assert all(i > engine._last_compacted_store_id for i in raw.values())
+        finally:
+            engine.shutdown()
+        window = window + _host_view(_turn(50 + _))
+    return leaves
+
+
+@pytest.mark.parametrize("redaction", [False, True])
+def test_a_retried_compaction_does_not_summarize_a_message_twice(tmp_path, redaction):
+    extra = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"]) if redaction else {}
+    cfg = _config(tmp_path, fresh_tail_count=8, **extra)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    live[0]["content"] = "password=hunter2aaaa" if redaction else live[0]["content"] + NOTE
+    _resume(cfg, tmp_path, live)
+    replay = _host_view(deepcopy(live))
+    if not redaction:
+        replay[0]["content"] = "Request 1"
+    _resume(cfg, tmp_path, [_lcm_summary(), *replay])
+    leaves = _aborted_then_retried(cfg, tmp_path, replay)
+    engine = _engine(cfg, tmp_path)
+    try:
+        uids = [uid for (uid,) in (engine._store._conn.execute(
+            f"SELECT uid FROM {MESSAGE_UID_TABLE} WHERE store_id = ?", (i,)).fetchone() for leaf in leaves for i in leaf)]
+    finally:
+        engine.shutdown()
+    assert len(leaves) == 2 and len(uids) == len(set(uids))
+
+
+def test_a_leaf_cites_the_copy_whose_payload_file_is_readable(tmp_path):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    turn = _turn(1)
+    _resume(cfg, tmp_path, turn)
+    for file in tmp_path.rglob("*.json"):
+        file.unlink()
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    try:
+        row = engine._store.get(engine._get_store_id_map_for_messages(turn)[id(turn[2])])
+        assert engine._stored_payloads_verified(row, turn[2])
+    finally:
+        engine.shutdown()
+
+
+def test_messages_without_an_id_are_not_cited_by_rows_of_named_ones(tmp_path):
+    cfg = _config(tmp_path, fresh_tail_count=2)
+    _resume(cfg, tmp_path, _pair("old", "Check status", "<think>Valve A leaked</think>OK"))
+    engine = _engine(cfg, tmp_path)
+    try:
+        unnamed = [_plain("user", "Check status", timestamp=LIVE + 9), _plain("assistant", "OK")]
+        engine._store.append_batch(SID, unnamed, conversation_id=CHAT)
+        cited = engine._get_store_ids_for_messages(unnamed)
+        assert [engine._store.get(i)["content"] for i in cited] == ["Check status", "OK"] and min(cited) > 2
+    finally:
+        engine.shutdown()
+
+
+def test_a_saved_image_is_not_cited_by_an_older_result_with_its_text(tmp_path):
+    cfg, turn = _config(tmp_path), _turn(1)
+    _store_without_ids(cfg, tmp_path, [dict(turn[2], content=IMAGE_TEXT)])
+    turn[2]["content"] = PARTS
+    _resume(cfg, tmp_path, turn)
+    saved = dict(turn[2], content=IMAGE_TEXT)
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert id(saved) not in engine._get_store_id_map_for_messages([*turn[:2], saved, turn[3]])
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_random_chats_store_each_version_once_and_summarize_it_once(tmp_path, seed):
+    """Turns, edits, saved notes and images, resends, undo, restarts, a second engine and compaction, in any order."""
+    rnd = random.Random(seed)
+    cfg = _config(tmp_path, fresh_tail_count=rnd.choice([4, 8]))
+    engine, window, done = _engine(cfg, tmp_path), [], []
+    try:
+        for step in range(rnd.randint(15, 30)):
+            op = rnd.choice(["turn", "turn", "turn", "restart", "edit", "image", "resend", "undo", "compact", "compact", "second"])
+            done.append(op)
+            requests = [i for i, m in enumerate(window) if m["role"] == "user" and m.get("message_uid", "-")[0] in "tr"]
+            if op == "turn":
+                window += _turn(step)
+                if rnd.random() < 0.3:
+                    window[-2]["content"] = [dict(PARTS[0], text=f"Image {step}"), PARTS[1]]
+            elif op == "resend" and requests:
+                window += [dict(m, message_uid=f"r{step}-{i}") for i, m in enumerate(deepcopy(window[requests[-1]:]))]
+            elif op == "edit" and requests:
+                at = rnd.choice(requests)
+                window[at] = dict(window[at], content=f"{window[at]['content']} ({step})")
+            elif op == "image":
+                window = [dict(m, content=m["content"][0]["text"] + "\n[screenshot]") if isinstance(m["content"], list) else m
+                          for m in window]
+            elif op == "undo" and len(requests) > 2:
+                window = window[:requests[-1]]
+            elif op == "second" and window:
+                other = _engine(cfg, tmp_path)
+                other.on_session_end(SID, [])
+                other.ingest(deepcopy(window))
+                other.shutdown()
+            if op in ("restart", "edit", "image", "undo"):  # the host saved a change; a new engine resumes the chat
+                engine.shutdown()
+                engine, window = _engine(cfg, tmp_path), _host_view(window)
+            if not window:
+                continue
+            engine.ingest(deepcopy(window))
+            before = {m.get("message_uid", "-") for m in window if "[screenshot]" not in str(m["content"])}
+            if op == "compact":
+                window = engine.compress(window, force=True, current_tokens=50_000)
+                engine.ingest(deepcopy(window))
+            rows = engine._store._conn.execute(f"SELECT store_id, uid, digest FROM {MESSAGE_UID_TABLE}").fetchall()
+            versions = [(uid, digest) for _id, uid, digest in rows]
+            assert len(versions) == len(set(versions)), ("stored twice", done)
+            live = [m for m in window if m.get("message_uid", "-")[0] in "tr"]
+            assert all(host_message_identity(m) in versions for m in live if "[screenshot]" not in str(m["content"])), ("lost", done)
+            cited = [i for node in engine._dag.get_session_nodes(SID) if node.source_type == "messages" for i in node.source_ids]
+            assert len(cited) == len(set(cited)), ("summarized twice", done)
+            sources = {uid for store_id, uid, _digest in rows if store_id in cited}
+            left = {uid for uid in before - {m.get("message_uid") for m in window} if uid[0] in "tr"}
+            assert left <= sources, ("left out of the summary", done)
+    finally:
+        engine.shutdown()
+
+
+def test_a_retried_compaction_gets_past_a_saved_image(tmp_path):
+    """The first leaf cites no row for it, which must not reopen the messages behind it."""
+    cfg = _config(tmp_path, fresh_tail_count=8)
+    live = [m for k in range(1, 7) for m in _turn(k)]
+    live[6]["content"] = PARTS
+    _resume(cfg, tmp_path, live)
+    replay = _host_view(deepcopy(live))
+    replay[6]["content"] = IMAGE_TEXT
+    cited = [i for leaf in _aborted_then_retried(cfg, tmp_path, replay) for i in leaf]
+    assert len(cited) == len(set(cited))
+
+
+def _sources(cfg, tmp_path, window, tail=2):
+    """Compact once and return (texts each leaf cites, rows still raw that the frontier passed)."""
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._config.fresh_tail_count = tail
+        rows = engine._get_store_id_map_for_messages(window)
+        engine.compress(window, force=True, current_tokens=50_000)
+        leaves = [n for n in engine._dag.get_session_nodes(SID) if n.source_type == "messages"]
+        passed = [m["content"] for m in window[-tail:] if rows.get(id(m), 0) <= engine._last_compacted_store_id]
+        return [engine._store.get(i)["content"] for n in leaves for i in n.source_ids], passed
+    finally:
+        engine.shutdown()
+
+
+def test_an_opening_summary_without_an_id_is_never_stored(tmp_path):
+    cfg, turn = _chat(tmp_path, turns=2)
+    system = _plain("system", "Be brief.", "sys")
+    engine = _engine(cfg, tmp_path)
+    summary = _stored_summary(engine)
+    engine.shutdown()
+    summary.pop("message_uid", None)
+    for window in ([system, summary, *turn], [system, summary, dict(turn[0], content="Changed"), *turn[1:]]):
+        for _ in range(3):
+            _resume(cfg, tmp_path, window)
+    assert summary["content"] not in _contents(cfg, tmp_path)
+
+
+def test_a_changed_message_without_an_id_does_not_orphan_the_next_ones(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "One?", "u0", timestamp=LIVE), _plain("assistant", "First"),
+            _plain("user", "Two?", "u1", timestamp=LIVE + 1), _plain("assistant", "Second"),
+            _plain("user", "Step 3", timestamp=LIVE + 2), _plain("assistant", "Third")]
+    _resume(cfg, tmp_path, live)
+    window = [live[0], _plain("assistant", "Edited"), *live[2:]]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path) == [m["content"] for m in live] + ["Edited"]
+    assert _sources(cfg, tmp_path, window) == (["One?", "Edited", "Two?", "Second"], [])
+
+
+def test_a_new_turn_without_ids_behind_a_changed_request_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "Task" + NOTE, "u0", timestamp=LIVE), _plain("assistant", "Working.", "a0"),
+            _plain("user", "Check A", timestamp=LIVE + 1), _plain("assistant", "OK")]
+    _resume(cfg, tmp_path, live)
+    window = [dict(live[0], content="Task"), live[1], _plain("user", "Check B", timestamp=LIVE + 2), _plain("assistant", "OK")]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path)[4:] == ["Task", "Check B", "OK"]
+
+
+def test_a_reply_edited_to_an_older_text_without_an_id_is_kept(tmp_path):
+    cfg = _config(tmp_path)
+    live = [_plain("user", "A?", "u1", timestamp=LIVE), _plain("assistant", "OK"), _plain("user", "B?", "u2", timestamp=LIVE + 1),
+            _plain("assistant", "Failed"), _plain("user", "C?", "u3", timestamp=LIVE + 2), _plain("assistant", "Done", "a3")]
+    _resume(cfg, tmp_path, live)
+    window = [_lcm_summary(), live[2], _plain("assistant", "OK"), *live[4:]]
+    for _ in range(3):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path).count("OK") == 2
+
+
+def test_a_last_request_without_an_id_that_repeats_an_older_one_settles(tmp_path):
+    cfg = _config(tmp_path)
+    window = [dict(_turn(1)[0], content="Continue"), *_turn(1)[1:], _plain("user", "Continue", timestamp=LIVE + 105)]
+    for _ in range(4):
+        _resume(cfg, tmp_path, window)
+    assert _contents(cfg, tmp_path).count("Continue") == 2
+
+
+def test_a_row_from_before_redaction_is_still_cited(tmp_path):
+    pair = [_plain("user", "password=hunter2aaaa", "u1", timestamp=LIVE), _plain("assistant", "password=hunter2aaaa", "a1")]
+    window = [*pair, *_pair("z", "Third?", "Underway.")]
+    _resume(_config(tmp_path), tmp_path, window)
+    cfg = _config(tmp_path, sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine.ingest(window)
+        assert len(_leaf_contents(engine, pair, window[2:])) == 2
+    finally:
+        engine.shutdown()
+
+
+REDACTION = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
+
+
+def test_an_edited_result_that_reads_like_a_saved_image_is_kept_with_redaction(tmp_path):
+    cfg = _config(tmp_path, **REDACTION)
+    live = _turn(1) + _turn(2)
+    live[2]["content"] = json.dumps(PARTS)  # text that looks like parts, not an image
+    _resume(cfg, tmp_path, live)
+    window = _host_view(deepcopy(live))
+    window[2]["content"] = IMAGE_TEXT
+    counts = [len(_resume(cfg, tmp_path, window)) for _ in range(3)]
+    assert _contents(cfg, tmp_path).count(IMAGE_TEXT) == 1
+    assert counts == [len(live) + 1] * 3
+
+
+@pytest.mark.parametrize("where", ["payload-file", "reasoning", "reasoning-kept-tag"])
+def test_rows_from_before_redaction_are_cited_from_files_and_reasoning(tmp_path, where):
+    files = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    turn, at = _turn(1), 2 if where == "payload-file" else 3
+    turn[at]["content"] = ("password=hunter2aaaa " + "x" * 5000 if where == "payload-file"
+                           # Without the space, redaction takes the closing tag with the secret.
+                           else f"<think>password=hunter2aaaa{' ' if where == 'reasoning-kept-tag' else ''}</think>Done.")
+    window = [*turn, *_turn(2)]
+    _resume(_config(tmp_path, **files), tmp_path, window)
+    engine = _engine(_config(tmp_path, **files, **REDACTION), tmp_path)
+    try:
+        view = engine.ingest(window) or engine._redact_active_replay_messages(deepcopy(window))
+        assert engine._store.get_session_count(SID) == len(window)
+        assert engine._get_store_id_map_for_messages(view).get(id(view[at])) == at + 1
+    finally:
+        engine.shutdown()
+
+
+def test_an_edit_that_quotes_the_same_file_is_not_taken_for_the_older_version(tmp_path):
+    """Opening a stored row may show a quoted file reference, which must not be opened in turn."""
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500, **REDACTION)
+    turns = _turn(1) + _turn(2)
+    turns[2]["content"] = "log line " * 200
+    _resume(cfg, tmp_path, turns[:4])
+    engine = _engine(cfg, tmp_path)
+    marker = engine._store.get_session_messages(SID)[2]["content"]
+    engine.shutdown()
+    assert extract_all_externalized_payload_refs(marker)
+    turns[6]["content"] = f"Version A {marker} " + "x" * 5000
+    _resume(cfg, tmp_path, turns)
+    edited = dict(turns[6], content=f"Version B {marker}")
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert not engine._rows_of_messages([edited], citing=True)
+        engine.ingest([*turns[:6], edited, turns[7]])
+        row, = engine._rows_of_messages([edited], citing=True).values()
+        assert "Version B" in row[0]["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_a_tool_call_with_only_redacted_reasoning_is_cited_once_cleaned(tmp_path):
+    turn = _turn(1)
+    turn[1]["content"] = "<think>password=hunter2aaaa </think>"
+    window = [*turn, *_turn(2)]
+    _resume(_config(tmp_path), tmp_path, window)
+    engine = _engine(_config(tmp_path, **REDACTION), tmp_path)
+    try:
+        for content in ("", turn[1]["content"]):  # as LCM keeps it in context, and as the host replays it
+            view = engine._redact_active_replay_messages([dict(turn[1], content=content)])[0]
+            assert engine._reads_like_redacted_row(view, engine._store.get(2))
+    finally:
+        engine.shutdown()
+
+
+def _file_marker(cfg, tmp_path, turn):
+    """Store ``turn`` with its result in a file; return the marker that stands for it."""
+    turn[2]["content"] = "log line " * 200
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    marker = engine._store.get_session_messages(SID)[2]["content"]
+    engine.shutdown()
+    assert extract_all_externalized_payload_refs(marker)
+    return marker
+
+
+@pytest.mark.parametrize("extra", [{}, REDACTION], ids=["plain", "redaction"])
+@pytest.mark.parametrize("at", [4, 6, 7], ids=["request", "result", "reply"])
+def test_an_edit_next_to_a_quoted_file_is_not_covered_by_the_older_version(tmp_path, extra, at):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500, **extra)
+    turns = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, turns[:4])
+    turns[at]["content"] = f"Version A {marker}"
+    _resume(cfg, tmp_path, turns)
+    edited = dict(turns[at], content=f"Version B {marker}")
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert not engine._rows_of_messages([edited], citing=True)
+        engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Older.", source_ids=[at + 1], source_type="messages"))
+        engine.ingest([*turns[:at], edited, *turns[at + 1:]])
+        assert id(edited) not in engine._summarized_rows_of_messages([edited])
+        row = engine._store.get(engine._get_store_id_map_for_messages([edited])[id(edited)])
+        assert row["content"] == edited["content"]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("case", ["file-in-tool-call", "parts", "quoted-file"])
+def test_rows_from_before_redaction_are_cited_whatever_their_form(tmp_path, case):
+    files = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    before, turn = _config(tmp_path, **files), _turn(2)
+    marker = _file_marker(before, tmp_path, _turn(1))
+    at = {"file-in-tool-call": 1, "parts": 0, "quoted-file": 3}[case]
+    if case == "file-in-tool-call":
+        turn[1]["content"] = "password=hunter2aaaa"
+        turn[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"img": "data:image/png;base64," + "A" * 4000})
+    elif case == "parts":
+        turn[0]["content"] = [{"type": "text", "text": 'password="hunter2aaaa"'}]
+    else:
+        turn[3]["content"] = f"<think>password=hunter2aaaa </think>See {marker}"
+    first = _turn(1)
+    first[2]["content"] = "log line " * 200
+    window = [*first, *turn]
+    _resume(before, tmp_path, window)
+    engine = _engine(_config(tmp_path, **files, **REDACTION), tmp_path)
+    try:
+        view = engine.ingest(window) or engine._redact_active_replay_messages(deepcopy(window))
+        assert "hunter2aaaa" not in str(view[4 + at])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[4 + at])) == 5 + at
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda text: text,
+    lambda text: [text],
+    lambda text: [{"type": "text", "text": text}],
+    lambda text: [{"type": "output_text", "content": text}],
+    lambda text: [{"type": "text", "text": {"value": text}}],
+    lambda text: [{"type": "text", "content": {"content": text}}],
+], ids=["text", "list", "part", "content-part", "nested-value", "nested-content"])
+def test_a_result_shortened_to_its_file_marker_is_cited(tmp_path, wrap):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=1_000_000,
+                  large_output_active_replay_stubbing_enabled=True, large_output_active_replay_stub_threshold_tokens=5)
+    window = _turn(1) + _turn(2)
+    window[2]["content"] = wrap("payload " * 40)
+    engine = _engine(cfg, tmp_path)
+    try:
+        view = engine._ingest_messages(window)
+        refs = extract_all_externalized_payload_refs(json.dumps(view[2]["content"]))
+        assert refs and "payload payload" not in str(view[2]["content"])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[2])) == 3
+        marker = view[2]["content"]
+        while not isinstance(marker, str):
+            marker = marker[0] if isinstance(marker, list) else next(v for k, v in marker.items() if k != "type")
+        edited = dict(view[2], content=wrap("Version B " + marker))
+        assert not engine._rows_of_messages([edited], citing=True)
+    finally:
+        engine.shutdown()
+
+
+FILES = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+
+
+def test_a_reply_with_reasoning_a_quoted_file_and_an_image_matches_its_row(tmp_path):
+    cfg = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, window[:4])
+    window[7]["content"] = f"<think>plan</think>See {marker} data:image/png;base64," + "A" * 300
+    counts = [len(_resume(cfg, tmp_path, window)) for _ in range(3)]
+    assert counts == [len(window)] * 3
+    engine = _engine(cfg, tmp_path)
+    try:
+        for citing in (False, True):
+            rows = engine._rows_of_messages([window[7]], citing=citing)
+            assert [row["store_id"] for row in rows.get(id(window[7]), [])] == [8]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("at, wrap", [
+    (4, lambda text: text), (7, lambda text: text),
+    *((at, lambda text: [{"type": "text", "text": text}]) for at in (4, 6, 7)),
+], ids=["request", "reply", "request-part", "result-part", "reply-part"])
+def test_an_edit_down_to_a_file_marker_is_not_covered_by_the_older_version(tmp_path, at, wrap):
+    cfg = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, window[:4])
+    window[at]["content"] = "log line " * 200  # what the quoted file holds
+    _resume(cfg, tmp_path, window)
+    edited = dict(window[at], content=wrap(marker))
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Older.", source_ids=[at + 1], source_type="messages"))
+        engine.ingest([*window[:at], edited, *window[at + 1:]])
+        assert engine._store.get_session_count(SID) == len(window) + 1
+        assert id(edited) not in engine._summarized_rows_of_messages([edited])
+        assert engine._get_store_id_map_for_messages([edited])[id(edited)] == len(window) + 1
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("wrap", [lambda text: text, lambda text: [{"type": "text", "text": text}]], ids=["text", "part"])
+def test_a_row_from_before_redaction_that_is_only_a_quoted_marker_is_cited(tmp_path, wrap):
+    before = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(before, tmp_path, window[:4])
+    window[5]["content"] = wrap(marker)
+    window[5]["tool_calls"][0]["function"]["arguments"] = json.dumps({"command": "login password=hunter2aaaa"})
+    _resume(before, tmp_path, window)
+    engine = _engine(_config(tmp_path, **FILES, **REDACTION), tmp_path)
+    try:
+        view = engine._redact_active_replay_messages(deepcopy(window))
+        assert "hunter2aaaa" not in str(view[5])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[5])) == 6
+    finally:
+        engine.shutdown()
