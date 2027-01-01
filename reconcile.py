@@ -1984,14 +1984,10 @@ class ReconcileMixin:
                     continue
                 proven = (digest == kept and digest[:1] not in ("", "~")) or (
                     shown is not None and shown[1] == kept and kept[:1] == "~")
-                reads = row
-                if citing and self._config.sensitive_patterns_enabled and not self._compaction_finds_row(view, row):
-                    # A row from before redaction was turned on, opened if its text is in a file.
-                    opened = dict(row, content=self._message_replay_identity(row, stored_row=True)[1])
-                    reads = self._redact_active_replay_messages([opened])[0]
-                if not proven and not ((citing or digest == kept == "") and self._compaction_finds_row(view, reads)):
+                older = citing and self._config.sensitive_patterns_enabled and self._reads_like_redacted_row(view, row)
+                if not older and not proven and not ((citing or digest == kept == "") and self._compaction_finds_row(view, row)):
                     continue
-                if self._brings_reasoning(view, reads) or not (citing or self._stored_payloads_verified(row, msg)):
+                if (not older and self._brings_reasoning(view, row)) or not (citing or self._stored_payloads_verified(row, msg)):
                     continue
                 ranked.append((not proven, -store_id, row))
             if len(ranked) > 1 and citing:  # a copy whose payload file is gone comes last
@@ -2152,6 +2148,19 @@ class ReconcileMixin:
             return True
         cleaned = self._active_cleanup_replay_identity(shown)
         return cleaned is not None and cleaned == self._active_cleanup_replay_identity(kept)
+
+    def _reads_like_redacted_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
+        """True when ``view`` is what redaction makes of ``row``, stored before it was turned on.
+
+        The row's own file is opened once. A file reference quoted in its text,
+        or in ``view``, is compared as text.
+        """
+        opened = dict(row, content=self._message_replay_identity(row, stored_row=True)[1])
+        shown, kept = (
+            (str(msg.get("role") or "unknown"), normalize_content_value(msg.get("content")) or "",
+             str(msg.get("tool_call_id") or ""), self._stable_tool_calls_identity(msg.get("tool_calls")))
+            for msg in (view, self._redact_active_replay_messages([opened])[0]))
+        return shown == kept or shown == self._active_cleanup_replay_identity(kept)
 
     def _stored_payloads_verified(self, row: Dict[str, Any], msg: Dict[str, Any]) -> bool:
         """False when a stored row points at a payload file that is gone or damaged.

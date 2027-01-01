@@ -2271,12 +2271,13 @@ def test_an_edited_result_that_reads_like_a_saved_image_is_kept_with_redaction(t
     assert counts == [len(live) + 1] * 3
 
 
-@pytest.mark.parametrize("where", ["payload-file", "reasoning"])
+@pytest.mark.parametrize("where", ["payload-file", "reasoning", "reasoning-kept-tag"])
 def test_rows_from_before_redaction_are_cited_from_files_and_reasoning(tmp_path, where):
     files = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
     turn, at = _turn(1), 2 if where == "payload-file" else 3
     turn[at]["content"] = ("password=hunter2aaaa " + "x" * 5000 if where == "payload-file"
-                           else "<think>password=hunter2aaaa</think>Done.")
+                           # Without the space, redaction takes the closing tag with the secret.
+                           else f"<think>password=hunter2aaaa{' ' if where == 'reasoning-kept-tag' else ''}</think>Done.")
     window = [*turn, *_turn(2)]
     _resume(_config(tmp_path, **files), tmp_path, window)
     engine = _engine(_config(tmp_path, **files, **REDACTION), tmp_path)
@@ -2284,5 +2285,42 @@ def test_rows_from_before_redaction_are_cited_from_files_and_reasoning(tmp_path,
         view = engine.ingest(window) or engine._redact_active_replay_messages(deepcopy(window))
         assert engine._store.get_session_count(SID) == len(window)
         assert engine._get_store_id_map_for_messages(view).get(id(view[at])) == at + 1
+    finally:
+        engine.shutdown()
+
+
+def test_an_edit_that_quotes_the_same_file_is_not_taken_for_the_older_version(tmp_path):
+    """Opening a stored row may show a quoted file reference, which must not be opened in turn."""
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500, **REDACTION)
+    turns = _turn(1) + _turn(2)
+    turns[2]["content"] = "log line " * 200
+    _resume(cfg, tmp_path, turns[:4])
+    engine = _engine(cfg, tmp_path)
+    marker = engine._store.get_session_messages(SID)[2]["content"]
+    engine.shutdown()
+    assert extract_all_externalized_payload_refs(marker)
+    turns[6]["content"] = f"Version A {marker} " + "x" * 5000
+    _resume(cfg, tmp_path, turns)
+    edited = dict(turns[6], content=f"Version B {marker}")
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert not engine._rows_of_messages([edited], citing=True)
+        engine.ingest([*turns[:6], edited, turns[7]])
+        row, = engine._rows_of_messages([edited], citing=True).values()
+        assert "Version B" in row[0]["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_a_tool_call_with_only_redacted_reasoning_is_cited_once_cleaned(tmp_path):
+    turn = _turn(1)
+    turn[1]["content"] = "<think>password=hunter2aaaa </think>"
+    window = [*turn, *_turn(2)]
+    _resume(_config(tmp_path), tmp_path, window)
+    engine = _engine(_config(tmp_path, **REDACTION), tmp_path)
+    try:
+        for content in ("", turn[1]["content"]):  # as LCM keeps it in context, and as the host replays it
+            view = engine._redact_active_replay_messages([dict(turn[1], content=content)])[0]
+            assert engine._reads_like_redacted_row(view, engine._store.get(2))
     finally:
         engine.shutdown()
