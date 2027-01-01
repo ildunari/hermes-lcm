@@ -463,7 +463,10 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id)
         ref = extract_externalized_ref(content)
-        if ref and not open_quoted and self._says_more_than_its_reference({"content": self._only_text_part(content)}):
+        # LCM shortens a live tool result to its marker inside the result's own list. Nothing else gets that form.
+        stub = role == "tool" and not stored_row
+        if ref and not open_quoted and self._says_more_than_its_reference(
+                {"content": self._only_text_part(content) if stub else content}):
             ref = None
         if ref and "quarantined_assistant_output" not in content:
             payload = load_externalized_payload(
@@ -1995,6 +1998,9 @@ class ReconcileMixin:
                 if (not older and self._brings_reasoning(view, row)) or not (citing or self._stored_payloads_verified(row, msg)):
                     continue
                 ranked.append((not proven, -store_id, row))
+            if citing and any(not entry[0] for entry in ranked):
+                # The message is exactly one of its rows, so a row that only reads like it is another version.
+                ranked = [entry for entry in ranked if not entry[0]]
             if len(ranked) > 1 and citing:  # a copy whose payload file is gone comes last
                 ranked = [(not self._stored_payloads_verified(entry[-1], msg), *entry) for entry in ranked]
             if ranked:
@@ -2043,13 +2049,15 @@ class ReconcileMixin:
         if not isinstance(part, list) or len(part) != 1:
             return content
         part = part[0]
-        for keys in (("text", "content"), ("value", "content")):
-            if not isinstance(part, dict):
-                break
-            values = [value for key, value in part.items() if key != "type"]
-            if len(values) != 1 or not any(key in part for key in keys):
+        if isinstance(part, dict):
+            if part.pop("type", None) not in ("text", "input_text", "output_text"):
                 return content
-            part = values[0]
+            for keys in (("text", "content"), ("value", "content")):
+                if not isinstance(part, dict):
+                    break
+                if len(part) != 1 or not any(key in part for key in keys):
+                    return content
+                part, = part.values()
         return part if isinstance(part, str) else content
 
     @staticmethod
@@ -2085,7 +2093,7 @@ class ReconcileMixin:
         said, kept = normalize_content_value(msg.get("content")) or "", row.get("content") or ""
         if said == kept:
             return True
-        opened = self._message_replay_identity(row, stored_row=True)  # reads a reply kept in a payload file
+        opened = self._message_replay_identity(row, stored_row=True, open_quoted=False)  # reads a reply kept in a payload file
         cleaned = self._active_cleanup_replay_identity(opened)
         return said == opened[1] or (cleaned is not None and said == cleaned[1])
 
@@ -2192,11 +2200,14 @@ class ReconcileMixin:
         calls = self._restore_ingest_payload_placeholders_in_value(
             row.get("tool_calls"), session_id=str(row.get("session_id") or self._session_id or ""))
         forms: list[Any] = [text]
-        if not isinstance(view.get("content"), str) and text[:1] in "[{":
-            try:
-                forms.append(json.loads(text))  # parts are redacted one by one, not as JSON text
-            except (ValueError, RecursionError):
-                pass
+        if row.get("content") != text:
+            forms.append(row.get("content"))  # a message that is only a quoted marker
+        if not isinstance(view.get("content"), str):
+            for form in list(forms):
+                try:
+                    forms.append(json.loads(form or ""))  # parts are redacted one by one, not as JSON text
+                except (ValueError, RecursionError):
+                    pass
         shown = says(view)
         for content in forms:
             kept = says(self._redact_active_replay_messages([dict(row, content=content, tool_calls=calls)])[0])

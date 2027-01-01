@@ -2410,3 +2410,61 @@ def test_a_result_shortened_to_its_file_marker_is_cited(tmp_path, wrap):
         assert not engine._rows_of_messages([edited], citing=True)
     finally:
         engine.shutdown()
+
+
+FILES = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+
+
+def test_a_reply_with_reasoning_a_quoted_file_and_an_image_matches_its_row(tmp_path):
+    cfg = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, window[:4])
+    window[7]["content"] = f"<think>plan</think>See {marker} data:image/png;base64," + "A" * 300
+    counts = [len(_resume(cfg, tmp_path, window)) for _ in range(3)]
+    assert counts == [len(window)] * 3
+    engine = _engine(cfg, tmp_path)
+    try:
+        for citing in (False, True):
+            rows = engine._rows_of_messages([window[7]], citing=citing)
+            assert [row["store_id"] for row in rows.get(id(window[7]), [])] == [8]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("at, wrap", [
+    (4, lambda text: text), (7, lambda text: text),
+    *((at, lambda text: [{"type": "text", "text": text}]) for at in (4, 6, 7)),
+], ids=["request", "reply", "request-part", "result-part", "reply-part"])
+def test_an_edit_down_to_a_file_marker_is_not_covered_by_the_older_version(tmp_path, at, wrap):
+    cfg = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, window[:4])
+    window[at]["content"] = "log line " * 200  # what the quoted file holds
+    _resume(cfg, tmp_path, window)
+    edited = dict(window[at], content=wrap(marker))
+    engine = _engine(cfg, tmp_path)
+    try:
+        engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Older.", source_ids=[at + 1], source_type="messages"))
+        engine.ingest([*window[:at], edited, *window[at + 1:]])
+        assert engine._store.get_session_count(SID) == len(window) + 1
+        assert id(edited) not in engine._summarized_rows_of_messages([edited])
+        assert engine._get_store_id_map_for_messages([edited])[id(edited)] == len(window) + 1
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("wrap", [lambda text: text, lambda text: [{"type": "text", "text": text}]], ids=["text", "part"])
+def test_a_row_from_before_redaction_that_is_only_a_quoted_marker_is_cited(tmp_path, wrap):
+    before = _config(tmp_path, **FILES)
+    window = _turn(1) + _turn(2)
+    marker = _file_marker(before, tmp_path, window[:4])
+    window[5]["content"] = wrap(marker)
+    window[5]["tool_calls"][0]["function"]["arguments"] = json.dumps({"command": "login password=hunter2aaaa"})
+    _resume(before, tmp_path, window)
+    engine = _engine(_config(tmp_path, **FILES, **REDACTION), tmp_path)
+    try:
+        view = engine._redact_active_replay_messages(deepcopy(window))
+        assert "hunter2aaaa" not in str(view[5])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[5])) == 6
+    finally:
+        engine.shutdown()
