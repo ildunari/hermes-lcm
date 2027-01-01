@@ -2324,3 +2324,61 @@ def test_a_tool_call_with_only_redacted_reasoning_is_cited_once_cleaned(tmp_path
             assert engine._reads_like_redacted_row(view, engine._store.get(2))
     finally:
         engine.shutdown()
+
+
+def _file_marker(cfg, tmp_path, turn):
+    """Store ``turn`` with its result in a file; return the marker that stands for it."""
+    turn[2]["content"] = "log line " * 200
+    _resume(cfg, tmp_path, turn)
+    engine = _engine(cfg, tmp_path)
+    marker = engine._store.get_session_messages(SID)[2]["content"]
+    engine.shutdown()
+    assert extract_all_externalized_payload_refs(marker)
+    return marker
+
+
+@pytest.mark.parametrize("extra", [{}, REDACTION], ids=["plain", "redaction"])
+@pytest.mark.parametrize("at", [4, 6, 7], ids=["request", "result", "reply"])
+def test_an_edit_next_to_a_quoted_file_is_not_covered_by_the_older_version(tmp_path, extra, at):
+    cfg = _config(tmp_path, large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500, **extra)
+    turns = _turn(1) + _turn(2)
+    marker = _file_marker(cfg, tmp_path, turns[:4])
+    turns[at]["content"] = f"Version A {marker}"
+    _resume(cfg, tmp_path, turns)
+    edited = dict(turns[at], content=f"Version B {marker}")
+    engine = _engine(cfg, tmp_path)
+    try:
+        assert not engine._rows_of_messages([edited], citing=True)
+        engine._dag.add_node(SummaryNode(session_id=SID, depth=0, summary="Older.", source_ids=[at + 1], source_type="messages"))
+        engine.ingest([*turns[:at], edited, *turns[at + 1:]])
+        assert id(edited) not in engine._summarized_rows_of_messages([edited])
+        row = engine._store.get(engine._get_store_id_map_for_messages([edited])[id(edited)])
+        assert row["content"] == edited["content"]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("case", ["file-in-tool-call", "parts", "quoted-file"])
+def test_rows_from_before_redaction_are_cited_whatever_their_form(tmp_path, case):
+    files = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=500)
+    before, turn = _config(tmp_path, **files), _turn(2)
+    marker = _file_marker(before, tmp_path, _turn(1))
+    at = {"file-in-tool-call": 1, "parts": 0, "quoted-file": 3}[case]
+    if case == "file-in-tool-call":
+        turn[1]["content"] = "password=hunter2aaaa"
+        turn[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"img": "data:image/png;base64," + "A" * 4000})
+    elif case == "parts":
+        turn[0]["content"] = [{"type": "text", "text": 'password="hunter2aaaa"'}]
+    else:
+        turn[3]["content"] = f"<think>password=hunter2aaaa </think>See {marker}"
+    first = _turn(1)
+    first[2]["content"] = "log line " * 200
+    window = [*first, *turn]
+    _resume(before, tmp_path, window)
+    engine = _engine(_config(tmp_path, **files, **REDACTION), tmp_path)
+    try:
+        view = engine.ingest(window) or engine._redact_active_replay_messages(deepcopy(window))
+        assert "hunter2aaaa" not in str(view[4 + at])
+        assert engine._get_store_id_map_for_messages(view).get(id(view[4 + at])) == 5 + at
+    finally:
+        engine.shutdown()

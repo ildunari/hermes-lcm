@@ -358,7 +358,10 @@ class ReconcileMixin:
                 return False
         return True
 
-    def _message_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
+    def _message_replay_identity(
+        self, msg: Dict[str, Any], *, stored_row: bool = False, open_quoted: bool = True,
+    ) -> tuple[str, str, str, str]:
+        """What a message says, for comparing. Without ``open_quoted``, a file reference inside other text stays text."""
         role = str(msg.get("role") or "unknown")
         content = normalize_content_value(msg.get("content")) or ""
         if (
@@ -460,6 +463,8 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id)
         ref = extract_externalized_ref(content)
+        if ref and not open_quoted and self._says_more_than_its_reference({"content": content}):
+            ref = None
         if ref and "quarantined_assistant_output" not in content:
             payload = load_externalized_payload(
                 ref,
@@ -2143,7 +2148,8 @@ class ReconcileMixin:
         if self._content_has_externalized_placeholder_ref(text) and (
                 self._raw_externalized_placeholder_replay_identity(view) == self._raw_externalized_placeholder_replay_identity(row)):
             return True
-        shown, kept = self._message_replay_identity(view), self._message_replay_identity(row, stored_row=True)
+        shown = self._message_replay_identity(view, open_quoted=False)
+        kept = self._message_replay_identity(row, stored_row=True, open_quoted=False)
         if shown == kept:
             return True
         cleaned = self._active_cleanup_replay_identity(shown)
@@ -2152,15 +2158,27 @@ class ReconcileMixin:
     def _reads_like_redacted_row(self, view: Dict[str, Any], row: Dict[str, Any]) -> bool:
         """True when ``view`` is what redaction makes of ``row``, stored before it was turned on.
 
-        The row's own file is opened once. A file reference quoted in its text,
-        or in ``view``, is compared as text.
+        The row's own files are opened first. A file it only quotes is text.
         """
-        opened = dict(row, content=self._message_replay_identity(row, stored_row=True)[1])
-        shown, kept = (
-            (str(msg.get("role") or "unknown"), normalize_content_value(msg.get("content")) or "",
-             str(msg.get("tool_call_id") or ""), self._stable_tool_calls_identity(msg.get("tool_calls")))
-            for msg in (view, self._redact_active_replay_messages([opened])[0]))
-        return shown == kept or shown == self._active_cleanup_replay_identity(kept)
+        def says(msg: Dict[str, Any]) -> tuple[str, str, str, str]:
+            return (str(msg.get("role") or "unknown"), normalize_content_value(msg.get("content")) or "",
+                    str(msg.get("tool_call_id") or ""), self._stable_tool_calls_identity(msg.get("tool_calls")))
+
+        text = self._message_replay_identity(row, stored_row=True, open_quoted=False)[1]
+        calls = self._restore_ingest_payload_placeholders_in_value(
+            row.get("tool_calls"), session_id=str(row.get("session_id") or self._session_id or ""))
+        forms: list[Any] = [text]
+        if not isinstance(view.get("content"), str) and text[:1] in "[{":
+            try:
+                forms.append(json.loads(text))  # parts are redacted one by one, not as JSON text
+            except (ValueError, RecursionError):
+                pass
+        shown = says(view)
+        for content in forms:
+            kept = says(self._redact_active_replay_messages([dict(row, content=content, tool_calls=calls)])[0])
+            if shown in (kept, self._active_cleanup_replay_identity(kept)):
+                return True
+        return False
 
     def _stored_payloads_verified(self, row: Dict[str, Any], msg: Dict[str, Any]) -> bool:
         """False when a stored row points at a payload file that is gone or damaged.
